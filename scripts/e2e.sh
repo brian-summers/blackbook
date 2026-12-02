@@ -302,7 +302,8 @@ dock rm -f "$PROJECT-sync" >/dev/null
 
 echo "== K-of-N approval: the two-person rule"
 # request_of WHO ARGS...: the id of the approval request a refused get opens.
-request_of() { bbk "$@" 2>&1 | grep -oE 'request [0-9a-f]+' | head -n 1 | cut -d' ' -f2; }
+# The get is meant to fail, and pipefail must not end the script over it.
+request_of() { { bbk "$@" 2>&1 || true; } | grep -oE 'request [0-9a-f]+' | head -n 1 | cut -d' ' -f2 || true; }
 CAROL=$(bbk admin client create carol 2>/dev/null) || true
 expect "admin creates client carol" test -n "$CAROL"
 expect "carol logs in" login carol "$CAROL"
