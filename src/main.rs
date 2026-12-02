@@ -1111,6 +1111,17 @@ impl Database {
              ALTER TABLE blackbook_pages ADD COLUMN IF NOT EXISTS key_id CHAR(64)",
         )
         .await?;
+        // A K-of-N request names the exact item it was opened for (the
+        // secret's resource_id or the file's page id), so its approvals
+        // release that item and no other: not a same-named item in another
+        // domain, nor one deleted and created again under the same name.
+        // Requests opened before this have none, and release nothing.
+        self.migrate_once(
+            2,
+            "K-of-N requests bound to their item",
+            "ALTER TABLE blackbook_access_requests ADD COLUMN IF NOT EXISTS resource_id TEXT",
+        )
+        .await?;
         // A client's share identity: the public keys others encrypt key
         // shares to, signed by the certificate it was published with. Public
         // by design, so stored in the clear.

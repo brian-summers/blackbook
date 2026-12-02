@@ -378,7 +378,9 @@ bbk -P carol approve <REQUEST_ID>
 bbk -P alice get prod-rootkey --request-id <REQUEST_ID>   # now it's released
 ```
 
-Approvers can also **pre-authorize** a reader for a whole category of secrets ahead of time (with an expiry and optional use cap), so routine reads don't need live approval — see [`grants add`](https://brian-summers.github.io/blackbook/reference/commands/).
+A request is for one read of one item: it releases only the item it was opened for, once, and the secret's own policy decides whether it has enough approvals. Approvals count only from the secret's current signatories, and only while they're active clients. Nobody can approve their own read, so if alice is a signatory too she still needs K *other* people.
+
+Approvers can also **pre-authorize** a reader for a whole category of secrets ahead of time (with an expiry and optional use cap), so routine reads don't need live approval — see [`grants add`](https://brian-summers.github.io/blackbook/reference/commands/). A signatory can't pre-authorize themselves.
 
 **Encrypt it so even the server can't read it.** With `--external`, the value is encrypted *on your machine* before it's sent. The server stores only an opaque blob it has no way to open — yet you still can't read it without going through all the normal permission checks *and* holding the key. Two independent locks, neither enough alone:
 

@@ -71,9 +71,9 @@ pub struct AccessPolicy {
     /// Number of distinct signatories whose approval is required before the
     /// resource can be read. Must be 1..=signatories.len().
     pub threshold_k: i32,
-    /// Client *names* allowed to approve. The server resolves these to ids
-    /// at enforcement time so client renames don't silently invalidate
-    /// policies.
+    /// Who may approve. In a store request: client *names*. As stored with
+    /// the resource: the client ids those names resolved to at store time,
+    /// so the JSONB never holds plaintext identifiers.
     pub signatories: Vec<String>,
 }
 
@@ -663,6 +663,30 @@ fn actions_from_mask(mask: i32) -> Vec<String> {
     out
 }
 
+/// Checks a K-of-N policy in a store request: the threshold is between 1 and
+/// the number of *distinct* signatories. A repeated name is one signatory, so
+/// `--quorum 2 --signatories bob,bob` is refused here rather than stored as a
+/// quorum nobody can ever meet.
+fn invalid_policy(p: &AccessPolicy) -> Option<HttpResponse> {
+    let distinct: std::collections::HashSet<&str> =
+        p.signatories.iter().map(String::as_str).collect();
+    if distinct.is_empty() {
+        return Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "signatories list must not be empty",
+        ));
+    }
+    if p.threshold_k < 1 || (p.threshold_k as usize) > distinct.len() {
+        return Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "threshold_k must be 1..=the number of distinct signatories",
+        ));
+    }
+    None
+}
+
 /// Extract `(threshold_k, signatory_count)` from a stored `access_policy`
 /// JSONB blob, for list views. Returns `(None, None)` when there's no K-of-N
 /// policy. The signatory *ids* are never exposed — only the count — so the
@@ -1060,19 +1084,8 @@ pub async fn store_data(
         let flags_value = SqlxJson(req.flags.clone().unwrap_or_default());
         // Validate access policy if provided.
         if let Some(p) = &req.access_policy {
-            if p.threshold_k < 1 || (p.threshold_k as usize) > p.signatories.len() {
-                return Ok(err(
-                    StatusCode::BAD_REQUEST,
-                    "validation_error",
-                    "threshold_k must be 1..=signatories.len()",
-                ));
-            }
-            if p.signatories.is_empty() {
-                return Ok(err(
-                    StatusCode::BAD_REQUEST,
-                    "validation_error",
-                    "signatories list must not be empty",
-                ));
+            if let Some(resp) = invalid_policy(p) {
+                return Ok(resp);
             }
         }
         // Translate signatories (caller-supplied client *names*) into opaque
@@ -1083,14 +1096,19 @@ pub async fn store_data(
             Some(p) => {
                 let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
                 for name in &p.signatories {
-                    let row: Option<(String,)> =
-                        sqlx::query_as("SELECT id FROM blackbook_clients WHERE name_id = $1")
-                            .bind(client_name_id_hex(&state.name_index_key, name))
-                            .fetch_optional(&state.db)
-                            .await
-                            .map_err(actix_web::error::ErrorInternalServerError)?;
+                    let row: Option<(String,)> = sqlx::query_as(
+                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+                    )
+                    .bind(client_name_id_hex(&state.name_index_key, name))
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(actix_web::error::ErrorInternalServerError)?;
                     match row {
-                        Some((cid,)) => ids.push(cid),
+                        Some((cid,)) => {
+                            if !ids.contains(&cid) {
+                                ids.push(cid)
+                            }
+                        }
                         None => {
                             return Ok(err(
                                 StatusCode::BAD_REQUEST,
@@ -1395,6 +1413,7 @@ pub async fn retrieve_data(
             &client,
             "secret",
             &domain_id,
+            &res_id,
             &res_name,
             policy,
             request_id_hdr,
@@ -2076,12 +2095,8 @@ pub async fn upload_file(
         .access_policy()
         .map_err(|e| actix_web::error::ErrorBadRequest(e))?;
     if let Some(p) = &access_policy {
-        if p.threshold_k < 1 || (p.threshold_k as usize) > p.signatories.len() {
-            return Ok(err(
-                StatusCode::BAD_REQUEST,
-                "validation_error",
-                "threshold_k must be 1..=signatories.len()",
-            ));
+        if let Some(resp) = invalid_policy(p) {
+            return Ok(resp);
         }
     }
 
@@ -2374,14 +2389,19 @@ pub async fn upload_file(
             Some(p) => {
                 let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
                 for sig in &p.signatories {
-                    let row: Option<(String,)> =
-                        sqlx::query_as("SELECT id FROM blackbook_clients WHERE name_id = $1")
-                            .bind(client_name_id_hex(&state.name_index_key, sig))
-                            .fetch_optional(&mut *tx)
-                            .await
-                            .map_err(actix_web::error::ErrorInternalServerError)?;
+                    let row: Option<(String,)> = sqlx::query_as(
+                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+                    )
+                    .bind(client_name_id_hex(&state.name_index_key, sig))
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(actix_web::error::ErrorInternalServerError)?;
                     match row {
-                        Some((cid,)) => ids.push(cid),
+                        Some((cid,)) => {
+                            if !ids.contains(&cid) {
+                                ids.push(cid)
+                            }
+                        }
                         None => {
                             return Ok(err(
                                 StatusCode::BAD_REQUEST,
@@ -2700,6 +2720,7 @@ pub async fn download_file(
             &client,
             "file",
             &domain_id,
+            &page_id,
             &name,
             policy,
             request_id_hdr,
@@ -4459,6 +4480,7 @@ pub async fn create_access_request(
     requester: &AuthenticatedClient,
     resource_kind: &str,
     domain_id: &str,
+    resource_id: &str,
     resource_name: &str,
     policy: &AccessPolicy,
 ) -> std::result::Result<AccessRequestSummary, sqlx::Error> {
@@ -4490,7 +4512,7 @@ pub async fn create_access_request(
         "SELECT id, threshold_k, approvers, created_at, expires_at
          FROM blackbook_access_requests
          WHERE requester_id = $1 AND resource_kind = $2 AND domain_id = $3
-           AND resource_name_id = $4
+           AND resource_name_id = $4 AND resource_id = $5
            AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP
          ORDER BY created_at DESC LIMIT 1",
     )
@@ -4498,6 +4520,7 @@ pub async fn create_access_request(
     .bind(resource_kind)
     .bind(domain_id)
     .bind(&resource_name_id)
+    .bind(resource_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -4547,8 +4570,8 @@ pub async fn create_access_request(
     sqlx::query(
         "INSERT INTO blackbook_access_requests
             (id, requester_id, resource_kind, domain_id, resource_name_enc,
-             resource_name_id, threshold_k, signatory_ids, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             resource_name_id, threshold_k, signatory_ids, expires_at, resource_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&requester.id)
@@ -4559,6 +4582,7 @@ pub async fn create_access_request(
     .bind(policy.threshold_k)
     .bind(SqlxJson(&ids))
     .bind(expires_at)
+    .bind(resource_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -4579,16 +4603,14 @@ pub async fn create_access_request(
     })
 }
 
-/// Atomically check & mark-consumed an access request. Returns true iff:
-///   - the request matches the resource being read,
-///   - the requester is the caller,
-///   - it's not expired or already consumed,
-///   - approvers.len() >= threshold_k.
 /// Distinct signatories who have an *active advance grant* covering this read,
 /// restricted to the resource's own signatory set. Returns `(signatory_id,
 /// grant_id)` — one usable grant per signatory. A grant counts only if it's
 /// in-window, not revoked, under its use cap, and its encrypted pattern
-/// matches the resource name.
+/// matches the resource name. A signatory's grant to themself never counts:
+/// K-of-N is a rule about other people, so nobody pre-approves their own reads.
+/// [`effective_approvers`] makes the final cut (current signatories, active
+/// clients, not the reader).
 async fn advance_approvers(
     state: &AppState,
     grantee_id: &str,
@@ -4601,6 +4623,7 @@ async fn advance_approvers(
         "SELECT id, signatory_id, pattern_enc
          FROM blackbook_access_grants
          WHERE grantee_id = $1 AND domain_id = $2 AND resource_kind = $3
+           AND signatory_id <> grantee_id
            AND revoked_at IS NULL
            AND (not_before IS NULL OR not_before <= CURRENT_TIMESTAMP)
            AND expires_at > CURRENT_TIMESTAMP
@@ -4631,6 +4654,63 @@ async fn advance_approvers(
     Ok(out)
 }
 
+/// The approvals that count toward `policy` for a read by `requester_id`.
+/// Of the candidates (the live approvers on a request, and the signatories
+/// whose advance grants cover the read), a candidate counts once, and only
+/// if it is
+///   - one of the resource's signatories *now*: the policy stored with the
+///     item is the authority, never a copy kept with a request;
+///   - not the requester: K-of-N is a rule about other people, so a reader
+///     who is also a signatory can't approve their own read;
+///   - a client that is still active (not revoked, not expired): approvals
+///     and grants from a client that lost its access stop counting with it.
+async fn effective_approvers<'a>(
+    db: &PgPool,
+    requester_id: &str,
+    policy: &AccessPolicy,
+    candidates: impl IntoIterator<Item = &'a String>,
+) -> sqlx::Result<std::collections::HashSet<String>> {
+    let sigs: std::collections::HashSet<&str> =
+        policy.signatories.iter().map(String::as_str).collect();
+    let wanted: std::collections::HashSet<String> = candidates
+        .into_iter()
+        .filter(|c| c.as_str() != requester_id && sigs.contains(c.as_str()))
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let wanted: Vec<String> = wanted.into_iter().collect();
+    let active: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients
+         WHERE id = ANY($1) AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",
+    )
+    .bind(&wanted)
+    .fetch_all(db)
+    .await?;
+    Ok(active.into_iter().map(|(id,)| id).collect())
+}
+
+/// The advance grants to spend on a read that `effective` approved: grants
+/// only fill the gap the live approvals leave, so a grant is used up only by
+/// a read it was needed for.
+fn grants_to_spend(
+    advance: &[(String, String)],
+    effective: &std::collections::HashSet<String>,
+    live: &std::collections::HashSet<String>,
+    k: i32,
+) -> Vec<String> {
+    let from_live = effective.iter().filter(|a| live.contains(*a)).count();
+    let needed = (k.max(0) as usize).saturating_sub(from_live);
+    advance
+        .iter()
+        .filter(|(sig, _)| effective.contains(sig) && !live.contains(sig))
+        .take(needed)
+        .map(|(_, gid)| gid.clone())
+        .collect()
+}
+
 /// Increment `use_count` on each named advance grant (best-effort).
 async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
     for id in grant_ids {
@@ -4648,25 +4728,54 @@ async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
 
 /// The unified K-of-N gate for a read, shared by secrets and files.
 ///
-/// Approval credit is the union of (a) distinct live approvers on an open
-/// per-request request and (b) distinct signatories with a matching advance
-/// grant. If that union reaches `threshold_k` the read proceeds; advance
-/// grants relied upon have a use consumed.
+/// The item's own stored `policy` is the authority: the threshold is its
+/// `threshold_k`, and approval credit is [`effective_approvers`] over the
+/// union of (a) the live approvers on this reader's open request *for this
+/// item* and (b) signatories with a matching advance grant. If the credit
+/// reaches the threshold the read proceeds; advance grants relied upon have a
+/// use consumed.
+///
+/// A request id from `X-Blackbook-Request-Id` releases only the read it was
+/// opened for: same requester, kind, domain, name, and the same item
+/// (`resource_id`: the secret's resource id or the file's page id), so it
+/// can't release a same-named item in another domain or an item created
+/// again under the old name. A request's stored threshold and signatories
+/// are never used to decide.
 ///
 /// Returns `Ok(None)` to proceed with the read, or `Ok(Some(resp))` to
-/// short-circuit (412 / 404 / etc.). `request_id_hdr` carries the optional
-/// `X-Blackbook-Request-Id`.
+/// short-circuit (412 / 403 / etc.).
 async fn threshold_gate(
     state: &AppState,
     client: &AuthenticatedClient,
     kind: &str,
     domain_id: &str,
+    resource_id: &str,
     resource_name: &str,
     policy: &AccessPolicy,
     request_id_hdr: Option<String>,
 ) -> Result<Option<HttpResponse>> {
     let k = policy.threshold_k;
     let audit_action = if kind == "file" { "file.read" } else { "read" };
+    // The store path only writes 1..=signatories. A stored policy outside
+    // that was changed behind the server's back; it is not "no gate".
+    if k < 1 || policy.signatories.is_empty() {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&client.id),
+            audit_action,
+            Some(resource_name),
+            AuditStatus::Denied,
+            Some("malformed K-of-N policy"),
+        )
+        .await;
+        return Ok(Some(err(
+            StatusCode::FORBIDDEN,
+            "invalid_policy",
+            "this resource's approval policy is malformed; an administrator must store it again",
+        )));
+    }
     let advance = advance_approvers(
         state,
         &client.id,
@@ -4677,19 +4786,34 @@ async fn threshold_gate(
     )
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
+    let resource_name_id = name_id_hex(&state.name_index_key, domain_id, resource_name);
 
     match request_id_hdr {
         Some(rid) => {
-            let row: Option<(String, String, Vec<u8>, i32, SqlxJson<Vec<String>>, chrono::NaiveDateTime, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-                "SELECT requester_id, resource_kind, resource_name_enc, threshold_k, approvers, expires_at, consumed_at
+            let row: Option<(
+                String,
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                SqlxJson<Vec<String>>,
+                chrono::NaiveDateTime,
+                Option<chrono::NaiveDateTime>,
+            )> = sqlx::query_as(
+                "SELECT requester_id, resource_kind, domain_id, resource_name_id, resource_id,
+                        approvers, expires_at, consumed_at
                  FROM blackbook_access_requests WHERE id = $1",
-            ).bind(&rid).fetch_optional(&state.db).await
+            )
+            .bind(&rid)
+            .fetch_optional(&state.db)
+            .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
             let Some((
                 requester_id,
                 rkind,
-                rname_enc,
-                tk,
+                rdomain,
+                rname_id,
+                rresource,
                 SqlxJson(approvers),
                 expires_at,
                 consumed_at,
@@ -4701,14 +4825,14 @@ async fn threshold_gate(
                     "request is not yet fully approved (or expired/consumed)",
                 )));
             };
-            let rname = aead_open(&rname_enc, &state.metadata_enc_key)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
+            // Bound to this exact read. A request with no recorded item
+            // (opened before requests were bound) releases nothing.
             let valid = consumed_at.is_none()
                 && requester_id == client.id
                 && rkind == kind
-                && rname == resource_name
+                && rdomain.as_deref() == Some(domain_id)
+                && rname_id == resource_name_id
+                && rresource.as_deref() == Some(resource_id)
                 && expires_at > chrono::Utc::now().naive_utc();
             if !valid {
                 audit(
@@ -4719,26 +4843,27 @@ async fn threshold_gate(
                     audit_action,
                     Some(resource_name),
                     AuditStatus::Denied,
-                    Some("approval request not ready"),
+                    Some(&format!(
+                        "approval request {rid} is not for this read, or is not ready"
+                    )),
                 )
                 .await;
                 return Ok(Some(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
-                    "request is not yet fully approved (or expired/consumed)",
+                    "request is not yet fully approved (or expired/consumed), or was opened for a different item",
                 )));
             }
-            let mut approver_set: std::collections::HashSet<String> =
-                approvers.into_iter().collect();
-            let advance_used: Vec<String> = advance
-                .iter()
-                .filter(|(sig, _)| !approver_set.contains(sig))
-                .map(|(_, gid)| gid.clone())
-                .collect();
-            for (sig, _) in &advance {
-                approver_set.insert(sig.clone());
-            }
-            if (approver_set.len() as i32) < tk {
+            let live: std::collections::HashSet<String> = approvers.into_iter().collect();
+            let effective = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                live.iter().chain(advance.iter().map(|(sig, _)| sig)),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (effective.len() as i32) < k {
                 audit(
                     &state.db,
                     &state.audit_hmac_key,
@@ -4747,7 +4872,10 @@ async fn threshold_gate(
                     audit_action,
                     Some(resource_name),
                     AuditStatus::Denied,
-                    Some("approval request not ready"),
+                    Some(&format!(
+                        "approval request {rid} not ready ({}/{k})",
+                        effective.len()
+                    )),
                 )
                 .await;
                 return Ok(Some(err(
@@ -4767,17 +4895,36 @@ async fn threshold_gate(
                     "request was already consumed",
                 )));
             }
-            consume_grant_uses(&state.db, &advance_used).await;
+            consume_grant_uses(&state.db, &grants_to_spend(&advance, &effective, &live, k)).await;
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&client.id),
+                audit_action,
+                Some(resource_name),
+                AuditStatus::Ok,
+                Some(&format!(
+                    "approved via request {rid} ({}/{k})",
+                    effective.len()
+                )),
+            )
+            .await;
             Ok(None)
         }
         None => {
             // Advance grants alone satisfy the threshold → no request, no wait.
-            if (advance.len() as i32) >= k {
-                let used: Vec<String> = advance
-                    .iter()
-                    .take(k as usize)
-                    .map(|(_, g)| g.clone())
-                    .collect();
+            let no_live = std::collections::HashSet::new();
+            let from_grants = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                advance.iter().map(|(sig, _)| sig),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (from_grants.len() as i32) >= k {
+                let used = grants_to_spend(&advance, &from_grants, &no_live, k);
                 consume_grant_uses(&state.db, &used).await;
                 audit(
                     &state.db,
@@ -4792,8 +4939,8 @@ async fn threshold_gate(
                 .await;
                 return Ok(None);
             }
-            // Otherwise find-or-create the live request; advance grants give
-            // partial credit toward its threshold.
+            // Otherwise find-or-create this reader's live request for this
+            // item; advance grants give partial credit toward its threshold.
             let req = match create_access_request(
                 &state.db,
                 &state.metadata_enc_key,
@@ -4801,6 +4948,7 @@ async fn threshold_gate(
                 client,
                 kind,
                 domain_id,
+                resource_id,
                 resource_name,
                 policy,
             )
@@ -4815,23 +4963,23 @@ async fn threshold_gate(
                     .fetch_one(&state.db)
                     .await
                     .map_err(actix_web::error::ErrorInternalServerError)?;
-            let mut set: std::collections::HashSet<String> =
-                approver_ids.0 .0.into_iter().collect();
-            let advance_used: Vec<String> = advance
-                .iter()
-                .filter(|(sig, _)| !set.contains(sig))
-                .map(|(_, gid)| gid.clone())
-                .collect();
-            for (sig, _) in &advance {
-                set.insert(sig.clone());
-            }
-            if (set.len() as i32) >= k {
+            let live: std::collections::HashSet<String> = approver_ids.0 .0.into_iter().collect();
+            let effective = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                live.iter().chain(advance.iter().map(|(sig, _)| sig)),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (effective.len() as i32) >= k {
                 let affected = sqlx::query(
                     "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
                 ).bind(&req.id).execute(&state.db).await
                 .map_err(actix_web::error::ErrorInternalServerError)?.rows_affected();
                 if affected > 0 {
-                    consume_grant_uses(&state.db, &advance_used).await;
+                    consume_grant_uses(&state.db, &grants_to_spend(&advance, &effective, &live, k))
+                        .await;
                     audit(
                         &state.db,
                         &state.audit_hmac_key,
@@ -4840,13 +4988,17 @@ async fn threshold_gate(
                         audit_action,
                         Some(resource_name),
                         AuditStatus::Ok,
-                        Some("approved via advance grants + live approvals"),
+                        Some(&format!(
+                            "approved via request {} ({}/{k})",
+                            req.id,
+                            effective.len()
+                        )),
                     )
                     .await;
                     return Ok(None);
                 }
             }
-            let effective = set.len();
+            let effective = effective.len();
             let message = if (effective as i32) >= k {
                 format!(
                     "request {} is approved ({}/{}) — retry with --request-id {}",
@@ -4898,22 +5050,49 @@ pub async fn approve_access_request(
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
     let row: Option<(
+        String,
         SqlxJson<Vec<String>>,
         SqlxJson<Vec<String>>,
         chrono::NaiveDateTime,
         Option<chrono::NaiveDateTime>,
     )> = sqlx::query_as(
-        "SELECT signatory_ids, approvers, expires_at, consumed_at
+        "SELECT requester_id, signatory_ids, approvers, expires_at, consumed_at
          FROM blackbook_access_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(&request_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
-    let Some((SqlxJson(signatories), SqlxJson(mut approvers), expires_at, consumed_at)) = row
+    let Some((
+        requester_id,
+        SqlxJson(signatories),
+        SqlxJson(mut approvers),
+        expires_at,
+        consumed_at,
+    )) = row
     else {
         return Ok(err(StatusCode::NOT_FOUND, "not_found", "no such request"));
     };
+    // K-of-N is a rule about other people: a reader who is also a signatory
+    // can't approve their own read. (The gate wouldn't count it either.)
+    if requester_id == caller.id {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&caller.id),
+            "approval",
+            Some(&request_id),
+            AuditStatus::Denied,
+            Some("own request"),
+        )
+        .await;
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "you can't approve your own request: it needs approval from other signatories",
+        ));
+    }
     if consumed_at.is_some() {
         return Ok(err(
             StatusCode::CONFLICT,
@@ -5270,6 +5449,15 @@ pub async fn create_access_grant(
             format!("'{}' is not a known client", body.grantee),
         ));
     };
+    // An advance grant is a signatory's approval of *someone else's* reads.
+    // The gate never counts a grant to oneself; refuse to create one.
+    if grantee_id == caller.id {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "a signatory can't pre-approve their own reads; K-of-N needs other people",
+        ));
+    }
     // Resolve expiry: explicit RFC3339 wins, else now + ttl_hours. Required.
     let expires_at = match (&body.expires_at, body.ttl_hours) {
         (Some(s), _) => chrono::DateTime::parse_from_rfc3339(s)
@@ -6647,5 +6835,52 @@ mod tests {
             name_id_hex(b"key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "default", "api-key"),
             name_id_hex(b"key-bbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "default", "api-key")
         );
+    }
+
+    fn policy(k: i32, sigs: &[&str]) -> super::AccessPolicy {
+        super::AccessPolicy {
+            threshold_k: k,
+            signatories: sigs.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn policy_threshold_counts_distinct_signatories() {
+        use super::invalid_policy;
+        assert!(invalid_policy(&policy(2, &["bob", "carol"])).is_none());
+        assert!(invalid_policy(&policy(1, &["bob"])).is_none());
+        // A repeated name is one signatory: 2 of {bob, bob} could never be met.
+        assert!(invalid_policy(&policy(2, &["bob", "bob"])).is_some());
+        assert!(invalid_policy(&policy(0, &["bob"])).is_some());
+        assert!(invalid_policy(&policy(-1, &["bob"])).is_some());
+        assert!(invalid_policy(&policy(3, &["bob", "carol"])).is_some());
+        assert!(invalid_policy(&policy(1, &[])).is_some());
+    }
+
+    #[test]
+    fn grants_fill_only_the_gap_live_approvals_leave() {
+        use super::grants_to_spend;
+        use std::collections::HashSet;
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let advance = vec![
+            ("bob".to_string(), "g-bob".to_string()),
+            ("carol".to_string(), "g-carol".to_string()),
+            ("dave".to_string(), "g-dave".to_string()),
+        ];
+        // Live approvals already meet k = 2: no grant is spent.
+        let spent = grants_to_spend(
+            &advance,
+            &set(&["bob", "carol"]),
+            &set(&["bob", "carol"]),
+            2,
+        );
+        assert!(spent.is_empty());
+        // One live approval (bob): exactly one grant fills the gap, never bob's.
+        let spent = grants_to_spend(&advance, &set(&["bob", "carol", "dave"]), &set(&["bob"]), 2);
+        assert_eq!(spent.len(), 1);
+        assert!(!spent.contains(&"g-bob".to_string()));
+        // A grant whose signatory didn't count (not in `effective`) is never spent.
+        let spent = grants_to_spend(&advance, &set(&["carol"]), &set(&[]), 1);
+        assert_eq!(spent, vec!["g-carol".to_string()]);
     }
 }
