@@ -63,9 +63,13 @@ impl McpConfig {
 
 /// Run the stdio MCP server until stdin closes. Never returns an error to the
 /// caller for per-request problems — those are reported in-band as JSON-RPC.
+#[allow(unsafe_code)]
 pub async fn run(cfg: McpConfig) -> std::io::Result<()> {
     // Profile-unlock must never block on a console prompt: stdin is the wire.
-    std::env::set_var("BLACKBOOK_NO_PROMPT", "1");
+    unsafe {
+        // Unsafe block - E0133
+        std::env::set_var("BLACKBOOK_NO_PROMPT", "1");
+    };
 
     log::info!(
         "blackbook MCP server ready — online: {}, writes: {}",

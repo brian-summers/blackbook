@@ -86,7 +86,7 @@ impl Id {
     /// Create a new random ID
     pub fn new(length: usize) -> Self {
         let mut rng = rand::thread_rng();
-        let raw = (0..length).map(|_| rng.gen()).collect();
+        let raw = (0..length).map(|_| rng.r#gen()).collect();
         Self {
             raw,
             encoding: IdEncoding::Hex,
@@ -182,7 +182,7 @@ impl AsymmetricKey {
         let mut rng = rand::thread_rng();
         let mut seed = [0u8; 32];
         for byte in &mut seed {
-            *byte = rng.gen();
+            *byte = rng.r#gen();
         }
 
         let signing_key = SigningKey::from_bytes(&seed);
@@ -259,7 +259,7 @@ impl BaseKey {
     /// Create from random bytes
     pub fn new(length: usize) -> Self {
         let mut rng = rand::thread_rng();
-        let key: Vec<u8> = (0..length).map(|_| rng.gen()).collect();
+        let key: Vec<u8> = (0..length).map(|_| rng.r#gen()).collect();
 
         Self {
             id: Id::new(32),
@@ -1050,7 +1050,7 @@ pub mod crypto {
     /// Hash a password using Scrypt
     pub fn hash_password(password: &str) -> CryptoResult<String> {
         let mut rng = rand::thread_rng();
-        let salt: [u8; 32] = rng.gen();
+        let salt: [u8; 32] = rng.r#gen();
 
         let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, 32)
             .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;
