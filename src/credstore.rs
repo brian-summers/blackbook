@@ -171,15 +171,31 @@ impl EncryptedProfile {
 // Passphrase sourcing
 // ---------------------------------------------------------------------------
 
-/// True when interactive passphrase prompts are forbidden. Set by non-tty
-/// front-ends (the web console) so a child process can't grab the controlling
-/// terminal and hang — instead the passphrase sites return a clear error.
-/// `rpassword` on Windows reads the console device directly (not stdin), so
-/// closing the child's stdin is not enough; this flag is the reliable guard.
+/// Set once by in-process front-ends that own stdin (the MCP server), so no
+/// passphrase site in this process ever prompts. A process-wide flag rather
+/// than `std::env::set_var`, which is unsafe once other threads exist (they
+/// may read the environment concurrently) and so has no place in the
+/// multi-threaded runtime.
+static PROMPTS_FORBIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Forbid interactive passphrase prompts for the rest of this process. One
+/// way: nothing turns prompts back on.
+pub fn forbid_prompts() {
+    PROMPTS_FORBIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// True when interactive passphrase prompts are forbidden: by
+/// [`forbid_prompts`] in this process, or by `$BLACKBOOK_NO_PROMPT`, which
+/// non-tty front-ends (the web console) set for the child processes they
+/// spawn so a child can't grab the controlling terminal and hang. Instead the
+/// passphrase sites return a clear error. `rpassword` on Windows reads the
+/// console device directly (not stdin), so closing the child's stdin is not
+/// enough; this flag is the reliable guard.
 pub fn prompts_suppressed() -> bool {
-    std::env::var("BLACKBOOK_NO_PROMPT")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
+    PROMPTS_FORBIDDEN.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var("BLACKBOOK_NO_PROMPT")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
 }
 
 /// Resolve a passphrase for sealing/opening: explicit arg → $BLACKBOOK_PASSPHRASE
