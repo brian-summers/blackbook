@@ -71,8 +71,13 @@ struct Cli {
     #[arg(short = 'd', long, env = "DATABASE_URL")]
     database_url: Option<String>,
 
-    #[arg(short = 'L', long, default_value = "info")]
-    log_level: String,
+    /// Log level: off, error, warn, info, debug or trace. Overrides $RUST_LOG
+    /// when given; otherwise $RUST_LOG applies, and `info` when neither is
+    /// set. It raises only Blackbook's own logs: other crates (HTTP, TLS, the
+    /// web framework) never log above `info`, so they can't print URLs,
+    /// headers or bodies.
+    #[arg(short = 'L', long, value_parser = parse_log_level)]
+    log_level: Option<log::LevelFilter>,
 
     /// Domain to target for resource commands. Overrides $BLACKBOOK_DOMAIN and
     /// the profile's saved default (`domain use`). Falls back to `default`.
@@ -4573,15 +4578,165 @@ fn harden_process() {
 fn no_core_dumps() {}
 
 // ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+/// Parse `-L`: a single level, so it can't name modules.
+fn parse_log_level(s: &str) -> std::result::Result<log::LevelFilter, String> {
+    s.parse().map_err(|_| {
+        format!("'{s}' is not a log level: use off, error, warn, info, debug or trace")
+    })
+}
+
+/// The most any other crate may log at, whatever `-L` or `$RUST_LOG` asks.
+/// Above it, reqwest logs request URLs (item and domain names), actix-web
+/// logs request paths and error details, and the TLS and HTTP/2 crates dump
+/// handshakes and frames. Blackbook's own modules log ids, never names,
+/// tokens or key material, so they get the level asked for.
+const OTHER_CRATES_MAX_LEVEL: log::LevelFilter = log::LevelFilter::Info;
+
+/// The highest level a record from `target` may be logged at.
+fn log_level_cap(target: &str) -> log::LevelFilter {
+    let ours = target
+        .strip_prefix(env!("CARGO_CRATE_NAME"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+    if ours {
+        log::LevelFilter::Trace
+    } else {
+        OTHER_CRATES_MAX_LEVEL
+    }
+}
+
+/// env_logger with [`log_level_cap`] checked on every record, so no
+/// `$RUST_LOG` directive (`reqwest=trace`, or one for a module inside it) can
+/// lift the cap.
+struct CappedLogger(env_logger::Logger);
+
+impl log::Log for CappedLogger {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() <= log_level_cap(m.target()) && self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if self.enabled(r.metadata()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// The filter: `-L` (`level`) when given, which overrides `$RUST_LOG`
+/// (`rust_log`) entirely; else `$RUST_LOG`; else `info`.
+fn log_builder(level: Option<log::LevelFilter>, rust_log: Option<&str>) -> env_logger::Builder {
+    let mut b = env_logger::Builder::new();
+    match (level, rust_log) {
+        (Some(l), _) => b.filter_level(l),
+        (None, Some(spec)) => b.parse_filters(spec),
+        (None, None) => b.filter_level(log::LevelFilter::Info),
+    };
+    b
+}
+
+fn init_logging(level: Option<log::LevelFilter>) {
+    let mut b = log_builder(level, std::env::var("RUST_LOG").ok().as_deref());
+    if let Ok(style) = std::env::var("RUST_LOG_STYLE") {
+        b.parse_write_style(&style);
+    }
+    let logger = CappedLogger(b.build());
+    let max = logger.0.filter();
+    if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        log::set_max_level(max);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use log::{Level, LevelFilter, Log, Metadata};
+
+    #[test]
+    fn only_our_modules_go_past_info() {
+        let own = env!("CARGO_CRATE_NAME");
+        assert_eq!(log_level_cap(own), LevelFilter::Trace);
+        assert_eq!(log_level_cap(&format!("{own}::server")), LevelFilter::Trace);
+        assert_eq!(log_level_cap(&format!("{own}x::server")), LevelFilter::Info);
+        for other in [
+            "reqwest::async_impl::client",
+            "hyper_util::client::legacy::pool",
+            "h2::codec::framed_write",
+            "rustls::client::hs",
+            "actix_web::middleware::logger",
+            "actix_http::h1::dispatcher",
+            "tungstenite::protocol",
+            "sqlx::query",
+            "",
+        ] {
+            assert_eq!(log_level_cap(other), LevelFilter::Info, "{other}");
+        }
+    }
+
+    fn on(l: &CappedLogger, level: Level, target: &str) -> bool {
+        l.enabled(&Metadata::builder().level(level).target(target).build())
+    }
+
+    #[test]
+    fn rust_log_cannot_lift_the_cap() {
+        let own = format!("{}::client", env!("CARGO_CRATE_NAME"));
+        let l = CappedLogger(
+            log_builder(None, Some("trace,reqwest::async_impl=trace,rustls=debug")).build(),
+        );
+        assert!(on(&l, Level::Trace, &own));
+        assert!(!on(&l, Level::Debug, "reqwest::async_impl::client"));
+        assert!(!on(&l, Level::Debug, "rustls::client::hs"));
+        assert!(!on(&l, Level::Debug, "actix_web::types::json"));
+        assert!(on(&l, Level::Info, "actix_web::middleware::logger"));
+        let l = CappedLogger(log_builder(Some(LevelFilter::Trace), None).build());
+        assert!(!on(&l, Level::Debug, "reqwest::async_impl::client"));
+        assert!(on(&l, Level::Debug, &own));
+    }
+
+    #[test]
+    fn dash_l_overrides_rust_log_only_when_given() {
+        let max = |level, rust_log| log_builder(level, rust_log).build().filter();
+        assert_eq!(max(None, None), LevelFilter::Info);
+        assert_eq!(max(None, Some("warn")), LevelFilter::Warn);
+        assert_eq!(max(None, Some("debug")), LevelFilter::Debug);
+        assert_eq!(
+            max(Some(LevelFilter::Error), Some("debug")),
+            LevelFilter::Error
+        );
+        assert_eq!(
+            max(Some(LevelFilter::Debug), Some("warn")),
+            LevelFilter::Debug
+        );
+        // `-L` replaces $RUST_LOG's module directives too, not just its default.
+        let l = CappedLogger(log_builder(Some(LevelFilter::Warn), Some("bbk=trace")).build());
+        assert!(!on(
+            &l,
+            Level::Info,
+            &format!("{}::server", env!("CARGO_CRATE_NAME"))
+        ));
+    }
+
+    #[test]
+    fn dash_l_takes_a_level_only() {
+        assert_eq!(parse_log_level("debug"), Ok(LevelFilter::Debug));
+        assert_eq!(parse_log_level("WARN"), Ok(LevelFilter::Warn));
+        assert_eq!(parse_log_level("off"), Ok(LevelFilter::Off));
+        assert!(parse_log_level("verbose").is_err());
+        assert!(parse_log_level("bbk=trace").is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    env_logger::Builder::from_default_env()
-        .filter_level(cli.log_level.parse().unwrap_or(log::LevelFilter::Info))
-        .init();
+    init_logging(cli.log_level);
 
     // Resolve which credential profile this invocation uses, in precedence
     // order: explicit --profile/-P (or $BLACKBOOK_PROFILE, via clap `env`) →
