@@ -585,6 +585,13 @@ docker-compose logs blackbook
 
 **Upgrading from a server older than 0.4.2**: its logs contain names and resident-file key halves, so treat them as sensitive and rotate (re-upload) the resident files uploaded before the upgrade, as [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers) describes. Clients need the new `bbk` too: the server refuses a resident, client-side-encrypted or K-of-N file upload from an older one, which would put key material or names in the URL. `docker-compose restart postgres` applies the new `config/postgres.conf`, which stops Postgres logging query parameters.
 
+**Tunnel acceptors must upgrade too.** From this release the server refuses
+`bbk tunnel accept` from an older CLI (`client_outdated`), because that version
+takes any client's offer and dials any address the peer names. Update `bbk` on
+every machine that accepts tunnels, and add `--from PEER` and
+`--allow HOST:PORT` (exact destinations) to its `tunnel accept` command.
+`tunnel forward` keeps working from older versions.
+
 **Update PostgreSQL Version**:
 ```bash
 # WARNING: This requires database migration
