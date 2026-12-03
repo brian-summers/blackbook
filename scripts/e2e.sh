@@ -205,6 +205,9 @@ echo "== sharing the key of an item encrypted client-side"
 SHARED="shared-value-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 CHANGED="changed-value-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 NEWPHRASE="new e2e passphrase $$"
+# What bob reads out to alice, out of band, for her to check before she trusts him.
+BOB_FP=$(bbk bob share whoami 2>/dev/null | sed 's/^bob: //')
+expect "bob shows his share identity's fingerprint" test -n "$BOB_FP"
 expect "admin adds bob to e2e" bbk admin domain add-member e2e bob
 expect "admin lets alice store shared-* in e2e" \
     bbk admin acl grant -D e2e alice 'shared-*' --create --read --update
@@ -232,8 +235,20 @@ says "and that shared-once, bob being a new reader, needs a new key first" \
 says "and that shared-phrase needs a new passphrase" \
     'secret e2e/shared-phrase  \(new reader: bob\)' bbk alice share ls
 refuse "sync sends nothing from a script without --yes" 'pass --yes' bbk alice sync
-says_both "alice rotates the keys, then sends bob the new ones" \
-    "rotated the key of 'shared-once'" "shared the key to 'shared-once' to bob" \
+check="alice rotates the keys, but --yes sends nothing to bob, whom she hasn't trusted, and says how to"
+if out=$(bbk alice sync --yes --to bob 2>&1) &&
+    [[ $out =~ "rotated the key of 'shared-once'" ]] &&
+    [[ $out =~ "you haven't trusted bob's share identity yet" ]] &&
+    [[ $out =~ "bbk share trust bob \"$BOB_FP\"" ]] && [[ $out =~ "out of band" ]] &&
+    ! [[ $out =~ "shared the key to" ]]; then
+    ok "$check"
+else bad "$check" "$out"; fi
+says_both "bob's requests stay pending" 'e2e/shared-token → bob' 'e2e/shared-once → bob' \
+    bbk alice share ls
+refuse "so bob still can't read shared-token" 'Asked alice for it' bbk bob get -D e2e shared-token
+expect "alice checks bob's fingerprint with him, and trusts it" bbk alice share trust bob "$BOB_FP"
+says_both "then her next sync sends bob the new keys" \
+    "shared the key to 'shared-once' to bob" "shared the key to 'shared-token' to bob" \
     bbk alice sync --yes --to bob
 reads "bob reads shared-token with the key alice sent" "$SHARED" bbk bob get -D e2e shared-token
 reads "and again, from his own key store" "$SHARED" bbk bob get -D e2e shared-token
@@ -251,7 +266,6 @@ says "a new value from alice sends its new key to bob, who held the old one" \
     "shared the key to 'shared-token' to bob" \
     bbk alice put -D e2e shared-token "$CHANGED" --external-key --overwrite
 reads "bob reads the new value" "$CHANGED" bbk bob get -D e2e shared-token
-BOB_FP=$(bbk bob share whoami 2>/dev/null | sed 's/^bob: //')
 expect "alice pins a fingerprint for bob that isn't his" bbk alice share trust bob "$(printf '0%.0s' $(seq 64))"
 says "then her next value isn't sent to the identity she doesn't trust" 'has changed' \
     bbk alice put -D e2e shared-token "$SHARED" --external-key --overwrite
@@ -284,6 +298,25 @@ says_both "alice's next command rotates it and sends bob the new key, without as
     bbk alice ls -D e2e
 reads "bob reads shared-auto" "$SHARED" bbk bob get -D e2e shared-auto
 lacks "a command with nothing new to sync says nothing more" 'sync:' bbk alice ls -D e2e
+FC=$(bbk admin client create fc-carol 2>/dev/null) || true
+expect "admin creates fc-carol, to whom alice has never sent a key" test -n "$FC"
+expect "fc-carol logs in" login fc-carol "$FC"
+FC_FP=$(bbk fc-carol share whoami 2>/dev/null | sed 's/^fc-carol: //')
+expect "fc-carol shows her share identity's fingerprint" test -n "$FC_FP"
+expect "admin adds fc-carol to e2e" bbk admin domain add-member e2e fc-carol
+expect "admin grants fc-carol read on shared-auto" bbk admin acl grant -D e2e fc-carol shared-auto --read
+check="auto sync rotates shared-auto and sends bob the new key, but sends fc-carol nothing, and says how to trust her"
+if out=$(bbk alice ls -D e2e 2>&1) &&
+    [[ $out =~ "sync: rotated the key of 'shared-auto'" ]] &&
+    [[ $out =~ "sync: shared the key to 'shared-auto' to bob" ]] &&
+    [[ $out =~ "sync: not shared yet: 'shared-auto' to fc-carol: you haven't trusted fc-carol's share identity yet" ]] &&
+    [[ $out =~ "bbk share trust fc-carol \"$FC_FP\"" ]] &&
+    ! [[ $out =~ "shared the key to 'shared-auto' to fc-carol" ]]; then
+    ok "$check"
+else bad "$check" "$out"; fi
+refuse "so fc-carol can't read shared-auto" 'Asked alice for it' bbk fc-carol get -D e2e shared-auto
+says "and her request stays pending" 'e2e/shared-auto → fc-carol' bbk alice share ls
+reads "bob reads shared-auto with its new key" "$SHARED" bbk bob get -D e2e shared-auto
 expect "alice turns auto sync off" bbk alice sync --auto off
 expect "alice seals shared-watch" bbk alice put -D e2e shared-watch "$SHARED" --external-key
 refuse "bob asks alice for its key" 'Asked alice for it' bbk bob get -D e2e shared-watch
@@ -298,7 +331,15 @@ done
 if [ "$got" = "$SHARED" ]; then ok "a watcher alice leaves running sends bob the key, and he reads it"
 else bad "a watcher alice leaves running sends bob the key, and he reads it" "$(dock logs "$PROJECT-sync" 2>&1)"; fi
 says "the watcher says what it did" "rotated the key of 'shared-watch'" dock logs "$PROJECT-sync"
+says "the watcher sends fc-carol nothing either, and says how to trust her" \
+    "not shared yet: 'shared-auto' to fc-carol: .*bbk share trust fc-carol" dock logs "$PROJECT-sync"
 dock rm -f "$PROJECT-sync" >/dev/null
+refuse "fc-carol still can't read shared-auto" 'Asked alice for it' bbk fc-carol get -D e2e shared-auto
+expect "alice checks fc-carol's fingerprint with her, and trusts it" \
+    bbk alice share trust fc-carol "$FC_FP"
+says "then alice's next sync sends fc-carol the key that waited" \
+    "shared the key to 'shared-auto' to fc-carol" bbk alice sync --yes --to fc-carol
+reads "fc-carol reads shared-auto" "$SHARED" bbk fc-carol get -D e2e shared-auto
 
 echo "== K-of-N approval: the two-person rule"
 # request_of WHO ARGS...: the id of the approval request a refused get opens.

@@ -373,9 +373,11 @@ enum Commands {
 
     /// Do what this client does to keep in step with the server: publish
     /// its share identity, rotate the keys of items you sealed whose readers
-    /// changed, and send the keys others asked for. Asks first unless --yes.
+    /// changed, and send the keys others asked for, to clients you trusted.
+    /// Asks first unless --yes, including whether to trust a new client.
     /// `--watch` keeps it running; `--auto on` makes it follow your other
-    /// commands.
+    /// commands. Neither asks, so neither sends to a client you haven't
+    /// trusted.
     Sync(sync_cli::SyncArgs),
 
     /// Manage API clients (admin only).
@@ -1852,8 +1854,12 @@ where
 {
     let held = || share_cli::held_key(session, kind, bb.domain(), name);
     match read(held()).await {
-        Err(client::ClientError::KeyNeeded { share_ready, .. }) => {
-            match share_cli::on_key_needed(bb, session, kind, name, share_ready).await? {
+        Err(client::ClientError::KeyNeeded {
+            share_ready,
+            sealer,
+            ..
+        }) => {
+            match share_cli::on_key_needed(bb, session, kind, name, share_ready, &sealer).await? {
                 share_cli::KeyOutcome::Received => Ok(read(held()).await),
                 share_cli::KeyOutcome::Requested { sealer } => Err(AppError::Client(format!(
                     "'{name}' is encrypted client-side by {sealer}, and you don't have its key yet. \

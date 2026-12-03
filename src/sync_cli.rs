@@ -6,7 +6,8 @@
 //! 1. this client's share identity is published, so others can send it keys;
 //! 2. the keys of items this client sealed are rotated where who may read them
 //!    changed;
-//! 3. the keys other clients asked for are sent to them.
+//! 3. the keys other clients asked for are sent to them, if the user trusted
+//!    their share identities (`bbk share trust`, or a yes in `bbk sync`).
 //!
 //! Passphrase changes, which only an item's owner can make, are reported. A
 //! new kind of check is a new step in [`pass`], which every way of syncing
@@ -37,19 +38,22 @@ pub struct SyncArgs {
     /// Only send keys to this client. Every rotation that's due is still made.
     #[arg(long, conflicts_with_all = ["watch", "auto"])]
     to: Option<String>,
-    /// Don't ask for confirmation.
+    /// Don't ask for confirmation. Keys still go only to clients whose share
+    /// identity you trusted (`bbk share trust`); without --yes, sync asks you
+    /// to check a new one.
     #[arg(short = 'y', long, conflicts_with = "auto")]
     yes: bool,
     /// Only show what would be done.
     #[arg(long, conflicts_with_all = ["watch", "auto"])]
     dry_run: bool,
     /// Keep running, syncing every --every, until stopped (Ctrl-C). It acts
-    /// without asking, and keeps the profile open while it runs.
+    /// without asking, sending keys only to clients you trusted, and keeps
+    /// the profile open while it runs.
     #[arg(long, conflicts_with = "auto")]
     watch: bool,
     /// Sync on its own after each command that uses this profile, at most
-    /// once every --every, acting without asking: `on` or `off`. With no
-    /// value, shows the setting.
+    /// once every --every, acting without asking and sending keys only to
+    /// clients you trusted: `on` or `off`. With no value, shows the setting.
     #[arg(long, value_name = "on|off", num_args = 0..=1)]
     auto: Option<Option<Switch>>,
     /// The interval, in seconds or as 90s / 15m / 1h: saved with --auto (0
@@ -182,12 +186,14 @@ impl PassLock {
 /// How a pass acts.
 enum Mode {
     /// `bbk sync`: list what's found, then ask before acting, unless `yes`.
+    /// Without `yes`, it also asks before trusting a recipient's identity.
     ByHand {
         to: Option<String>,
         yes: bool,
         dry_run: bool,
     },
-    /// The watcher, and the pass after a command: act without asking.
+    /// The watcher, and the pass after a command: act without asking, so
+    /// send keys only to recipients already trusted.
     OnItsOwn,
 }
 
@@ -247,7 +253,11 @@ async fn pass(
     }
     report.acted = true;
     if !work.is_empty() {
-        let keys = work.run(bb, session, mfa).await;
+        // Keys go only to identities the user trusted. Someone who confirmed
+        // by hand at a terminal is asked about the others; with --yes, or on
+        // its own, their requests wait and the report says how to trust them.
+        let attended = matches!(mode, Mode::ByHand { yes: false, .. });
+        let keys = work.run(bb, session, mfa, attended).await;
         report.stuck = keys.done.is_empty() && !keys.not_yet.is_empty();
         report.done.extend(keys.done);
         report.notes.extend(keys.not_yet);
@@ -451,7 +461,7 @@ fn set_auto(profile: &str, switch: Option<Switch>, every: Option<u64>) -> Result
                 for_humans(e)
             ),
         };
-        println!("auto sync is on for profile '{profile}': bbk syncs {when}, rotating and sending keys without asking");
+        println!("auto sync is on for profile '{profile}': bbk syncs {when}, rotating keys and sending them to clients you trusted, without asking");
         println!("To sync while you aren't using bbk, keep `bbk sync --watch` running.");
     } else {
         println!("auto sync is off for profile '{profile}': run `bbk sync`, or keep `bbk sync --watch` running");
