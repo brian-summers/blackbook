@@ -9,6 +9,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 mod audit_archive;
+mod audit_integrity;
 pub mod auth;
 pub mod blackbook_core;
 mod client;
@@ -380,8 +381,12 @@ enum Commands {
     Audit {
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: i64,
-        /// Instead of listing entries, verify the tamper-evidence hash
-        /// chain and report the first broken row (if any).
+        /// Instead of listing entries, verify the log and exit non-zero if it
+        /// was tampered with: every row's hash chain from the authenticated
+        /// archive anchor, and that the newest row the server checkpointed
+        /// is still there. Detects edited, deleted or reordered rows, and
+        /// truncation of rows older than the last checkpoint (taken every
+        /// minute and at each verify); not the removal of newer rows.
         #[arg(short = 'v', long)]
         verify: bool,
         /// Archive the oldest audit rows to a compressed, encrypted,
@@ -396,8 +401,8 @@ enum Commands {
         /// (RFC3339 or `YYYY-MM-DD[ HH:MM:SS]`).
         #[arg(long)]
         before: Option<String>,
-        /// With --archive: delete the archived rows from the DB (a chain
-        /// anchor is recorded so `--verify` still works on what remains).
+        /// With --archive: delete the archived rows from the DB, recording a
+        /// MAC'd chain anchor so `--verify` still works on what remains.
         #[arg(long)]
         prune: bool,
         /// Verify a named archive file's hash chain end to end.
@@ -942,6 +947,16 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+        // Anchors carry a MAC, and a trigger keeps both audit tables
+        // append-only outside the prune (audit_integrity.rs). The trigger is
+        // reinstalled on every start, which re-arms one that was dropped.
+        self.migrate_once(
+            4,
+            "audit integrity: anchor MAC",
+            "ALTER TABLE blackbook_audit_anchors ADD COLUMN IF NOT EXISTS mac CHAR(64)",
+        )
+        .await?;
+        audit_integrity::install_guard(&self.pool).await?;
 
         // File blobs: encrypted on disk under per-file DEK. The row's
         // friendly name/MIME/size are AEAD ciphertext; the integrity hash is
@@ -4330,6 +4345,7 @@ async fn cmd_audit(
                     .and_then(|x| x.as_str())
                     .unwrap_or("unknown")
             );
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -4390,17 +4406,30 @@ async fn cmd_audit(
             .get("verified_through")
             .and_then(|x| x.as_i64())
             .unwrap_or(0);
-        if ok {
-            println!("audit chain OK — verified {through} row(s)");
-        } else {
-            let bad = v.get("first_bad_id").and_then(|x| x.as_i64()).unwrap_or(-1);
+        if !ok {
+            let at = v
+                .get("first_bad_id")
+                .and_then(|x| x.as_i64())
+                .map(|id| format!(": first bad id {id}"))
+                .unwrap_or_default();
             let reason = v
                 .get("reason")
                 .and_then(|x| x.as_str())
                 .unwrap_or("unknown");
-            println!(
-                "audit chain BROKEN after {through} verified row(s): first bad id {bad} — {reason}"
-            );
+            println!("audit chain BROKEN after {through} verified row(s){at} — {reason}");
+            std::process::exit(1);
+        }
+        let from = match v.get("anchor_through_id").and_then(|x| x.as_i64()) {
+            Some(id) if id > 0 => format!(" after the archive anchor at id {id}"),
+            _ => String::new(),
+        };
+        let head = match v.get("head_checkpoint").and_then(|c| c.get("last_id")) {
+            Some(id) => format!("; the checkpointed head (row id {id}) is intact"),
+            None => "; no head checkpoint yet".to_string(),
+        };
+        println!("audit chain OK — verified {through} row(s){from}{head}");
+        if let Some(e) = v.get("head_checkpoint_error").and_then(|x| x.as_str()) {
+            eprintln!("warning: the head checkpoint was not moved forward: {e}");
         }
         return Ok(());
     }
@@ -4902,6 +4931,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 managed_key_kek,
                 tunnels: tunnel_relay::TunnelHub::new(),
             };
+            // Check the audit log's head checkpoint, then keep it moving.
+            server::start_audit_head_checkpoint(&app_state).await;
 
             server::run_server(
                 app_state,

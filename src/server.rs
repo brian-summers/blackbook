@@ -5609,46 +5609,139 @@ pub async fn list_audit(
     Ok(HttpResponse::Ok().json(serde_json::json!({"entries": items, "count": items.len()})))
 }
 
-/// Recompute the audit hash chain from the genesis row forward and report
-/// the first row (if any) whose stored `row_hash` disagrees with the
-/// recomputed value — i.e. the earliest point at which the log was tampered,
-/// truncated, or reordered. Admin only.
-pub async fn verify_audit(
-    state: web::Data<AppState>,
-    caller: AuthenticatedClient,
-) -> Result<HttpResponse> {
-    if let Err(resp) = require_admin(&caller) {
-        return Ok(resp);
-    }
-    let rows: Vec<(
-        i64,
-        chrono::NaiveDateTime,
-        Option<String>,
-        String,
-        Option<Vec<u8>>,
-        String,
-        Option<Vec<u8>>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
-             FROM blackbook_audit ORDER BY id ASC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(actix_web::error::ErrorInternalServerError)?;
+use crate::audit_integrity;
 
+/// One `blackbook_audit` row as stored: id, ts, client_id, action,
+/// resource_enc, status, message_enc, prev_hash, row_hash.
+type AuditDbRow = (
+    i64,
+    chrono::NaiveDateTime,
+    Option<String>,
+    String,
+    Option<Vec<u8>>,
+    String,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The latest archive anchor and every live audit row, from one snapshot.
+async fn audit_snapshot(
+    db: &PgPool,
+) -> sqlx::Result<(Option<audit_integrity::AnchorRow>, Vec<AuditDbRow>)> {
+    let mut tx = audit_integrity::snapshot(db).await?;
+    let anchor = audit_integrity::latest_anchor(&mut tx).await?;
+    let rows: Vec<AuditDbRow> = sqlx::query_as(
+        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
+         FROM blackbook_audit ORDER BY id ASC",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((anchor, rows))
+}
+
+/// The head checkpoint file under the data directory.
+fn audit_head_path(state: &AppState) -> PathBuf {
+    crate::persistence::DataPaths::under(&state.data_dir).audit_head
+}
+
+/// The outcome of [`check_audit_log`].
+struct AuditCheck {
+    verified: i64,
+    /// Where the live chain starts, once the anchor is authenticated.
+    start: Option<audit_integrity::ChainStart>,
+    /// The head checkpoint checked against, if there is one yet.
+    checkpoint: Option<audit_integrity::HeadCheckpoint>,
+    /// `None` if the log verifies; else the first bad row (if it's a row) and why.
+    failure: Option<(Option<i64>, String)>,
+}
+
+impl AuditCheck {
+    fn fail(mut self, id: Option<i64>, why: impl Into<String>) -> Self {
+        self.failure = Some((id, why.into()));
+        self
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "ok": self.failure.is_none(), "verified_through": self.verified,
+        });
+        if let Some((id, why)) = &self.failure {
+            if let Some(id) = id {
+                v["first_bad_id"] = (*id).into();
+            }
+            v["reason"] = why.as_str().into();
+        }
+        if let Some(s) = &self.start {
+            v["anchor_through_id"] = s.through_id.into();
+        }
+        if let Some(c) = &self.checkpoint {
+            v["head_checkpoint"] = serde_json::json!({
+                "last_id": c.last_id, "row_hash": c.row_hash,
+                "live_count": c.live_count, "written_at": c.written_at,
+            });
+        }
+        v
+    }
+}
+
+/// Check the whole audit log, reporting the first problem found:
+///
+/// 1. The head checkpoint file authenticates and hasn't gone backwards.
+/// 2. The latest archive anchor carries a valid MAC, and the first live row
+///    comes after it.
+/// 3. Every live row's hash chains from the anchor (or from genesis).
+/// 4. The database still holds the checkpointed head row, with its hash, and
+///    no fewer rows before it than the checkpoint recorded.
+///
+/// The caller holds the head lock, so the checkpoint can't move meanwhile.
+async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> Result<AuditCheck> {
     let key = state.audit_hmac_key.as_slice();
-    // Resume from the latest archive anchor (if old rows were archived+pruned)
-    // so the first surviving row's prev_hash chains correctly; else genesis.
-    let mut prev = match latest_audit_anchor(&state.db)
-        .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
-    {
-        Some((_id, h)) => h,
-        None => [0u8; 32],
+    let mut out = AuditCheck {
+        verified: 0,
+        start: None,
+        checkpoint: None,
+        failure: None,
     };
-    let mut verified: i64 = 0;
+    let file = audit_integrity::read_checkpoint(key, &audit_head_path(state)).await;
+    out.checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
+        Ok(c) => c,
+        Err(e) => return Ok(out.fail(None, e)),
+    };
+    // After reading the checkpoint, so the snapshot is never older than it.
+    let (anchor, rows) = audit_snapshot(&state.db)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    let start = match audit_integrity::authenticate_anchor(key, anchor.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return Ok(out.fail(None, e)),
+    };
+    out.start = Some(start);
+    if start.through_id > 0 {
+        match rows.first() {
+            None => {
+                return Ok(out.fail(
+                    None,
+                    "the log has an archive anchor but no live rows: a prune always keeps \
+                     one, so the newest rows were deleted",
+                ));
+            }
+            Some(r) if r.0 <= start.through_id => {
+                return Ok(out.fail(
+                    Some(r.0),
+                    format!(
+                        "row id {} is at or before the archive anchor's last archived id {}",
+                        r.0, start.through_id
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut prev = start.prev_hash;
+    let mut seen: Vec<(i64, String)> = Vec::with_capacity(rows.len());
     for (id, ts, client_id, action, resource_enc, status, message_enc, stored_prev, stored_row) in
         rows
     {
@@ -5658,42 +5751,33 @@ pub async fn verify_audit(
         let resource: Option<String> = match resource_enc {
             Some(b) => match dec_str(&state.metadata_enc_key, &b) {
                 Ok(s) => Some(s),
-                Err(_) => {
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "ok": false, "verified_through": verified, "first_bad_id": id,
-                        "reason": "resource_enc failed to decrypt",
-                    })));
-                }
+                Err(_) => return Ok(out.fail(Some(id), "resource_enc failed to decrypt")),
             },
             None => None,
         };
         let message: Option<String> = match message_enc {
             Some(b) => match dec_str(&state.metadata_enc_key, &b) {
                 Ok(s) => Some(s),
-                Err(_) => {
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "ok": false, "verified_through": verified, "first_bad_id": id,
-                        "reason": "message_enc failed to decrypt",
-                    })));
-                }
+                Err(_) => return Ok(out.fail(Some(id), "message_enc failed to decrypt")),
             },
             None => None,
         };
         // A row with no row_hash never went through the chained writer and
         // wasn't backfilled — treat it as the first broken link.
         let Some(stored_row) = stored_row else {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row has no row_hash (unchained insert?)",
-            })));
+            return Ok(out.fail(Some(id), "row has no row_hash (unchained insert?)"));
         };
         // prev_hash on the row must equal the running chain value.
-        let expected_prev_hex = hex::encode(prev);
-        if stored_prev.as_deref() != Some(expected_prev_hex.as_str()) {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "prev_hash does not match the preceding row (deletion or reorder?)",
-            })));
+        if stored_prev.as_deref() != Some(hex::encode(prev).as_str()) {
+            let why = match (out.verified, start.through_id) {
+                (0, 0) => "the first row doesn't start the chain (older rows were deleted?)",
+                (0, _) => {
+                    "the first live row doesn't continue from the archive anchor \
+                           (rows after it were deleted?)"
+                }
+                _ => "prev_hash does not match the preceding row (deletion or reorder?)",
+            };
+            return Ok(out.fail(Some(id), why));
         }
         let computed = auth::compute_audit_hash(
             key,
@@ -5706,55 +5790,279 @@ pub async fn verify_audit(
             message.as_deref(),
         );
         if hex::encode(computed) != stored_row {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row_hash mismatch (row contents were altered?)",
-            })));
+            return Ok(out.fail(Some(id), "row_hash mismatch (row contents were altered?)"));
         }
-        let mut next = [0u8; 32];
-        if hex::decode_to_slice(&stored_row, &mut next).is_err() {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row_hash is not valid hex",
-            })));
-        }
-        prev = next;
-        verified += 1;
+        prev = computed;
+        out.verified += 1;
+        seen.push((id, stored_row));
     }
-    audit(
-        &state.db,
-        &state.audit_hmac_key,
-        &state.metadata_enc_key,
-        Some(&caller.id),
-        "audit.verify",
-        None,
-        AuditStatus::Ok,
-        Some(&format!("verified {verified} rows")),
+
+    let head_ok = out.checkpoint.as_ref().map(|cp| {
+        let view = audit_integrity::ChainView::from_rows(
+            start,
+            seen.iter().map(|(id, h)| (*id, h.as_str())),
+            cp.last_id,
+        );
+        audit_integrity::check_head(cp, &view)
+    });
+    if let Some(Err(e)) = head_ok {
+        return Ok(out.fail(None, e));
+    }
+    Ok(out)
+}
+
+/// Verify the audit log: the hash chain of every live row from the
+/// authenticated archive anchor, and the head checkpoint (see
+/// [`check_audit_log`]). Reports the first problem: an altered, deleted or
+/// reordered row, a forged or deleted anchor, or rows deleted from the end
+/// before the last checkpoint. On success the checkpoint moves up to the
+/// rows just verified. Admin only.
+pub async fn verify_audit(
+    state: web::Data<AppState>,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    let path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&path).await;
+    let check = check_audit_log(&state, &head).await?;
+    let mut body = check.json();
+    match &check.failure {
+        None => {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&caller.id),
+                "audit.verify",
+                None,
+                AuditStatus::Ok,
+                Some(&format!("verified {} rows", check.verified)),
+            )
+            .await;
+            if let Err(e) =
+                audit_integrity::advance_head(&state.db, &state.audit_hmac_key, &path, &mut head)
+                    .await
+            {
+                body["head_checkpoint_error"] = e.into();
+            }
+        }
+        Some((_, why)) => {
+            log::error!("AUDIT LOG TAMPERING DETECTED by audit --verify: {why}");
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&caller.id),
+                "audit.verify",
+                None,
+                AuditStatus::Error,
+                Some(&format!("verification failed: {why}")),
+            )
+            .await;
+        }
+    }
+    Ok(HttpResponse::Ok().json(body))
+}
+
+/// At startup: write the first head checkpoint if there is none (MAC'ing any
+/// anchors from before anchors carried a MAC, if their archives prove them),
+/// check an existing one against the database, then move it forward every
+/// [`audit_integrity::CHECKPOINT_INTERVAL`] while rows are being added.
+/// Problems are logged loudly, never fatal: the server starts anyway, and
+/// `audit --verify` reports them.
+pub async fn start_audit_head_checkpoint(state: &AppState) {
+    let path = audit_head_path(state);
+    let key = state.audit_hmac_key.clone();
+    {
+        let mut head = audit_integrity::lock_head(&path).await;
+        if audit_integrity::read_checkpoint(&key, &path).await
+            == audit_integrity::CheckpointFile::Missing
+        {
+            log::warn!(
+                "audit: no head checkpoint at {}; writing one from the database as it stands \
+                 (expected on the first start of this version, or after it was moved aside)",
+                path.display()
+            );
+            authenticate_legacy_anchors(state).await;
+        }
+        let _ = audit_integrity::advance_head(&state.db, &key, &path, &mut head).await;
+    }
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(audit_integrity::CHECKPOINT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // completes at once; the checkpoint was just written
+        let mut last_seen: Option<Option<i64>> = None;
+        loop {
+            tick.tick().await;
+            let newest: Option<i64> =
+                match sqlx::query_scalar("SELECT max(id) FROM blackbook_audit")
+                    .fetch_one(&db)
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(e) => {
+                        log::warn!("audit head checkpoint: database: {e}");
+                        continue;
+                    }
+                };
+            // Only when rows were added (or removed) since the last step that
+            // succeeded. A failed step (tampering found) runs, and logs, again
+            // every interval until someone deals with it.
+            if last_seen == Some(newest) {
+                continue;
+            }
+            let mut head = audit_integrity::lock_head(&path).await;
+            if audit_integrity::advance_head(&db, &key, &path, &mut head)
+                .await
+                .is_ok()
+            {
+                last_seen = Some(newest);
+            }
+        }
+    });
+}
+
+/// MAC the archive anchors written before anchors carried one, oldest first,
+/// each only if the archive file it names proves it (see
+/// `audit_integrity::legacy_anchor_matches_archive`). Runs only when the server
+/// starts without a head checkpoint, which is the first start of this version:
+/// an anchor without a MAC that appears later is refused, never adopted. The
+/// first anchor that can't be proven stops it, and verification then fails
+/// closed on it.
+async fn authenticate_legacy_anchors(state: &AppState) {
+    use audit_integrity::{AnchorRow, ChainStart};
+    let rows: Vec<(i64, i64, String, String, Option<String>)> = match sqlx::query_as(
+        "SELECT id, archived_through_id, final_row_hash, archive_file, mac
+         FROM blackbook_audit_anchors ORDER BY archived_through_id ASC, id ASC",
     )
-    .await;
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "ok": true, "verified_through": verified,
-    })))
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("audit: can't read the archive anchors: {e}");
+            return;
+        }
+    };
+    if rows.iter().all(|r| r.4.is_some()) {
+        return;
+    }
+    let key = state.audit_hmac_key.as_slice();
+    let enc_key = {
+        let keys = state.keys.read().await;
+        audit_archive_enc_key(&keys)
+    };
+    let enc_key = match enc_key {
+        Ok(k) => k,
+        Err(e) => {
+            log::error!("audit: can't derive the archive key: {e}");
+            return;
+        }
+    };
+    let archives = state.data_dir.join("audit-archives");
+    let mut prev = ChainStart::GENESIS;
+    for (row_id, through, final_row_hash, archive_file, mac) in rows {
+        let anchor = AnchorRow {
+            archived_through_id: through,
+            final_row_hash,
+            archive_file,
+            mac,
+        };
+        let stop = |why: String| {
+            log::error!(
+                "audit: can't authenticate the archive anchor through id {through}: {why}. \
+                 `bbk audit --verify` fails until this is resolved; later anchors are left \
+                 as they are."
+            )
+        };
+        if anchor.mac.is_some() {
+            match audit_integrity::authenticate_anchor(key, Some(&anchor)) {
+                Ok(s) => {
+                    prev = s;
+                    continue;
+                }
+                Err(e) => return stop(e),
+            }
+        }
+        let proof = async {
+            if !safe_archive_name(&anchor.archive_file) {
+                return Err(format!(
+                    "its archive file name {:?} isn't a plain *.bbka name",
+                    anchor.archive_file
+                ));
+            }
+            let path = archives.join(&anchor.archive_file);
+            let blob = tokio::fs::read(&path).await.map_err(|e| {
+                format!(
+                    "its archive {} can't be read ({e}); put it back, move the head \
+                     checkpoint aside and restart the server",
+                    path.display()
+                )
+            })?;
+            let archive =
+                audit_archive::open_archive(&enc_key, &blob).map_err(|e| e.to_string())?;
+            let v = audit_archive::verify_archive(key, &archive);
+            audit_integrity::legacy_anchor_matches_archive(&anchor, &archive, v.ok, prev)
+        }
+        .await;
+        if let Err(e) = proof {
+            return stop(e);
+        }
+        let Some(final_hash) = audit_integrity::hex32(anchor.final_row_hash.trim()) else {
+            return stop("its final_row_hash isn't hex".into());
+        };
+        let mac = audit_integrity::anchor_mac(key, through, &final_hash, &anchor.archive_file);
+        let update = async {
+            let mut tx = state.db.begin().await?;
+            // Lets the guard trigger through, for this transaction only.
+            sqlx::query("SELECT set_config($1, 'on', true)")
+                .bind(audit_integrity::MAINTENANCE_SETTING)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE blackbook_audit_anchors SET mac = $1 WHERE id = $2 AND mac IS NULL",
+            )
+            .bind(&mac)
+            .bind(row_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(e) = update {
+            return stop(format!("database: {e}"));
+        }
+        log::info!(
+            "audit: authenticated the archive anchor through id {through} from its archive {}",
+            anchor.archive_file
+        );
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            None,
+            "audit.anchor",
+            Some(&anchor.archive_file),
+            AuditStatus::Ok,
+            Some(&format!(
+                "MAC'd the archive anchor through id {through}, written before anchors \
+                 carried a MAC, after its archive proved it"
+            )),
+        )
+        .await;
+        prev = ChainStart {
+            through_id: through,
+            prev_hash: final_hash,
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Audit-log archival (compress + encrypt + chain-verify old rows off the DB)
 // ---------------------------------------------------------------------------
-
-/// The latest archive anchor: `(archived_through_id, final_row_hash)` of the
-/// most recent prune, or `None` if nothing has been pruned.
-async fn latest_audit_anchor(db: &PgPool) -> sqlx::Result<Option<(i64, [u8; 32])>> {
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT archived_through_id, final_row_hash FROM blackbook_audit_anchors
-         ORDER BY archived_through_id DESC LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await?;
-    Ok(row.and_then(|(id, h)| {
-        let mut buf = [0u8; 32];
-        hex::decode_to_slice(&h, &mut buf).ok().map(|_| (id, buf))
-    }))
-}
 
 /// Dedicated AES key for encrypting archive files — domain-separated from the
 /// metadata key and the audit MAC key.
@@ -5806,6 +6114,12 @@ pub struct ArchiveQuery {
 /// chain-verifiable archive on the data volume; optionally prune them. Admin.
 /// At least one row is always kept live so the running chain head stays a real
 /// row.
+///
+/// It refuses unless the anchor it continues from is authenticated and the
+/// database still holds the checkpointed head row, and it holds the head
+/// checkpoint throughout, so a prune can't archive past rows deleted behind
+/// the checkpoint and launder their deletion. The prune's DELETE and its new,
+/// MAC'd anchor commit in one transaction.
 pub async fn audit_archive_create(
     state: web::Data<AppState>,
     q: web::Query<ArchiveQuery>,
@@ -5814,29 +6128,45 @@ pub async fn audit_archive_create(
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
-    let (anchor_id, genesis_prev) = latest_audit_anchor(&state.db)
+    let key = state.audit_hmac_key.as_slice();
+    let head_path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&head_path).await;
+    let refuse = |why: String| {
+        log::error!("audit archive refused: {why}");
+        HttpResponse::Conflict()
+            .json(serde_json::json!({"error": format!("refusing to archive: {why}")}))
+    };
+    let file = audit_integrity::read_checkpoint(key, &head_path).await;
+    let checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
+        Ok(c) => c,
+        Err(e) => return Ok(refuse(e)),
+    };
+    let (anchor, rows) = audit_snapshot(&state.db)
         .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
-        .unwrap_or((0i64, [0u8; 32]));
-
-    let rows: Vec<(
-        i64,
-        chrono::NaiveDateTime,
-        Option<String>,
-        String,
-        Option<Vec<u8>>,
-        String,
-        Option<Vec<u8>>,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
-             FROM blackbook_audit WHERE id > $1 ORDER BY id ASC",
-    )
-    .bind(anchor_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(actix_web::error::ErrorInternalServerError)?;
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    let start = match audit_integrity::authenticate_anchor(key, anchor.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return Ok(refuse(e)),
+    };
+    if let Some(first) = rows.first() {
+        if first.0 <= start.through_id {
+            return Ok(refuse(format!(
+                "row id {} is at or before the archive anchor's last archived id {}",
+                first.0, start.through_id
+            )));
+        }
+    }
+    if let Some(cp) = &checkpoint {
+        let view = audit_integrity::ChainView::from_rows(
+            start,
+            rows.iter().map(|r| (r.0, r.8.as_deref().unwrap_or(""))),
+            cp.last_id,
+        );
+        if let Err(e) = audit_integrity::check_head(cp, &view) {
+            return Ok(refuse(e));
+        }
+    }
+    let (anchor_id, genesis_prev) = (start.through_id, start.prev_hash);
     let total = rows.len();
     if total <= 1 {
         return Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -5886,7 +6216,7 @@ pub async fn audit_archive_create(
             resource: dec(resource_enc)?,
             message: dec(message_enc)?,
             prev_hash: prev_hash.clone().unwrap_or_default(),
-            row_hash: row_hash.clone(),
+            row_hash: row_hash.clone().unwrap_or_default(),
         });
     }
     let first_id = arows.first().unwrap().id;
@@ -5916,6 +6246,7 @@ pub async fn audit_archive_create(
     .map_err(actix_web::error::ErrorInternalServerError)?;
     let blob = audit_archive::build_archive(&enc_key, &archive)
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let size_bytes = blob.len();
 
     let dir = state.data_dir.join("audit-archives");
     tokio::fs::create_dir_all(&dir)
@@ -5925,23 +6256,39 @@ pub async fn audit_archive_create(
         "audit-{first_id:010}-{last_id:010}-{}.bbka",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     );
-    tokio::fs::write(dir.join(&fname), &blob)
+    // On disk (fsync'd) before any row is deleted: after a prune the archive
+    // is the only copy of these rows.
+    let target = dir.join(&fname);
+    tokio::task::spawn_blocking(move || audit_integrity::write_private_atomic(&target, &blob))
         .await
+        .map_err(actix_web::error::ErrorInternalServerError)?
         .map_err(actix_web::error::ErrorInternalServerError)?;
 
     let mut pruned = 0u64;
     if q.prune {
-        let res = sqlx::query("DELETE FROM blackbook_audit WHERE id > $1 AND id <= $2")
-            .bind(anchor_id)
-            .bind(last_id)
-            .execute(&state.db)
-            .await
-            .map_err(actix_web::error::ErrorInternalServerError)?;
-        pruned = res.rows_affected();
-        sqlx::query("INSERT INTO blackbook_audit_anchors (archived_through_id, final_row_hash, archive_file)
-                     VALUES ($1, $2, $3)")
-            .bind(last_id).bind(&final_row_hash).bind(&fname).execute(&state.db).await
-            .map_err(actix_web::error::ErrorInternalServerError)?;
+        let final_hash = audit_integrity::hex32(&final_row_hash)
+            .ok_or_else(|| actix_web::error::ErrorInternalServerError("row_hash is not hex"))?;
+        let mac = audit_integrity::anchor_mac(key, last_id, &final_hash, &fname);
+        match prune_audit_rows(
+            &state.db,
+            anchor_id,
+            last_id,
+            archive.count,
+            &final_row_hash,
+            &fname,
+            &mac,
+        )
+        .await
+        {
+            Ok(n) => pruned = n,
+            Err(e) => {
+                log::error!("audit prune failed; nothing was deleted: {e}");
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": format!("archived to {fname}, but the prune failed and nothing was deleted: {e}"),
+                    "file": fname,
+                })));
+            }
+        }
     }
     audit(
         &state.db,
@@ -5957,10 +6304,75 @@ pub async fn audit_archive_create(
         )),
     )
     .await;
+    // A prune moved the start of the chain: record that in the checkpoint now.
+    let _ = audit_integrity::advance_head(&state.db, key, &head_path, &mut head).await;
+    drop(head);
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "archived": archive.count, "first_id": first_id, "last_id": last_id,
-        "file": fname, "pruned": pruned, "size_bytes": blob.len(),
+        "file": fname, "pruned": pruned, "size_bytes": size_bytes,
     })))
+}
+
+/// Delete the archived rows `(anchor_id, last_id]` and record their MAC'd
+/// anchor, in one transaction: both happen, or neither.
+async fn prune_audit_rows(
+    db: &PgPool,
+    anchor_id: i64,
+    last_id: i64,
+    expected: usize,
+    final_row_hash: &str,
+    archive_file: &str,
+    mac: &str,
+) -> std::result::Result<u64, String> {
+    let e = |e: sqlx::Error| format!("database: {e}");
+    let mut tx = db.begin().await.map_err(e)?;
+    // One prune at a time, across every server on this database.
+    sqlx::query("SELECT pg_advisory_xact_lock(7919003)")
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+    let latest = audit_integrity::latest_anchor(&mut tx)
+        .await
+        .map_err(e)?
+        .map_or(0, |a| a.archived_through_id);
+    if latest != anchor_id {
+        return Err(format!(
+            "another prune moved the archive anchor to id {latest} meanwhile"
+        ));
+    }
+    // Lets the guard trigger through, for this transaction only.
+    sqlx::query("SELECT set_config($1, 'on', true)")
+        .bind(audit_integrity::MAINTENANCE_SETTING)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+    let deleted = sqlx::query("DELETE FROM blackbook_audit WHERE id > $1 AND id <= $2")
+        .bind(anchor_id)
+        .bind(last_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?
+        .rows_affected();
+    if deleted != expected as u64 {
+        // Dropping the transaction rolls the DELETE back.
+        return Err(format!(
+            "expected to delete {expected} archived row(s) but found {deleted}: \
+             the log changed during the prune"
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO blackbook_audit_anchors (archived_through_id, final_row_hash, archive_file, mac)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(last_id)
+    .bind(final_row_hash)
+    .bind(archive_file)
+    .bind(mac)
+    .execute(&mut *tx)
+    .await
+    .map_err(e)?;
+    tx.commit().await.map_err(e)?;
+    Ok(deleted)
 }
 
 #[derive(Debug, Deserialize)]

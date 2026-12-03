@@ -409,6 +409,34 @@ docker-compose logs > blackbook.log
 # Or configure log driver in docker-compose.yml
 ```
 
+### Audit Log Integrity
+
+Blackbook's own audit log (`bbk audit`) lives in the `blackbook_audit` table. `bbk audit --verify` exits non-zero and names the first problem if the log was tampered with. It checks three things:
+
+1. **The hash chain.** Each entry's keyed hash covers the entry before it, so an edited, deleted or reordered entry breaks the chain.
+2. **The archive anchor.** After `bbk audit --archive --prune`, the live chain resumes from an anchor row in `blackbook_audit_anchors`. The anchor carries a MAC under a key derived from the master key, and the first live entry must come after it and continue its chain. A forged anchor, or one hiding a deleted prefix, fails.
+3. **The head checkpoint.** The server keeps the newest entry it has seen (id, hash, the number of live entries, the anchor, the time) in `audit-head.json` in its data directory (`/opt/blackbook/data`), MAC'd, mode `0600`, written atomically. It moves forward every minute while entries are being added, and after each verify, and never backwards. Verification fails if that entry is gone or changed, if fewer entries precede it than recorded, or if the anchor went backwards. That catches deleting the newest entries and emptying the table.
+
+**What isn't detected:**
+
+- Entries written after the last checkpoint can be deleted without trace by someone with write access to the database: up to about a minute's worth, or since the last verify.
+- Someone who can write both the database and the data volume can replace `audit-head.json` with an older copy. The running server notices a deleted or rolled-back checkpoint and reports it, but after a restart it starts from whatever file it finds.
+
+**The append-only trigger.** A trigger on `blackbook_audit` and `blackbook_audit_anchors` refuses `UPDATE`, `DELETE` and `TRUNCATE`. The prune's own transaction lets its `DELETE` through by setting `blackbook.audit_maintenance` with `SET LOCAL`. The server reinstalls the trigger at every start. This stops a stray statement or an injected one; it does not stop the table owner. `blackbook_app` creates and owns these tables, so anyone holding its credentials can set the same variable, or drop or disable the trigger. The head checkpoint is what detects that, within the limits above. Every row the server writes is confirmed stored (`INSERT … RETURNING`), so a trigger that silently drops inserts is logged as tampering.
+
+**When the server logs `AUDIT LOG TAMPERING DETECTED`**, or `--verify` fails: keep `audit-head.json` and the database as they are, and investigate. The checkpoint is never overwritten while the database is behind it, so the evidence stays until you act.
+
+**After a deliberate database restore** (from a backup older than the checkpoint), verification will report the missing entries, correctly. Once you've accounted for them: stop the server, move `audit-head.json` aside (keep it), and start the server. It logs a warning and writes a new checkpoint from the database as it stands. Do the same if the checkpoint itself fails authentication. Back `audit-head.json` up with the rest of the data volume.
+
+**Upgrading from a version whose anchors carried no MAC:** on the first start of this version (when there is no `audit-head.json` yet), the server authenticates each existing anchor from the archive file it names in `audit-archives/` and adds the MAC. An anchor whose archive file is missing, or doesn't match, stays unauthenticated, and `--verify` fails closed on it. Put the archive file back, move `audit-head.json` aside, and restart.
+
+**Run one server per data volume.** Servers that share a database each keep their own checkpoint; servers that share a data volume coordinate through `audit-head.json.lock`.
+
+**Planned hardening, not implemented yet:**
+
+- **A separate owner role.** A `blackbook_owner` role would own the schema, run the migrations and own the trigger, and the runtime `blackbook_app` role would get only `SELECT` and `INSERT` on `blackbook_audit` and `blackbook_audit_anchors`, with the prune going through a `SECURITY DEFINER` function owned by `blackbook_owner`. The runtime role could then neither delete audit rows nor drop the trigger, so a compromised application or a leaked `blackbook_app` password could no longer truncate the log. It needs the server to connect with two roles (or migrations to run as a separate step), and a migration path for databases whose tables `blackbook_app` owns today.
+- **A copy of the head checkpoint off the host,** for example sent to a log collector or kept by the CLI as the last head it verified, so that writing the data volume isn't enough to roll it back.
+
 ---
 
 ## Operations
@@ -458,6 +486,8 @@ docker-compose exec -T postgres psql -U blackbook_admin blackbook < backup_20260
 # From compressed backup
 gunzip < backup_20260316_120000.sql.gz | docker-compose exec -T postgres psql -U blackbook_admin blackbook
 ```
+
+Restoring an older backup rolls the audit log back behind the server's head checkpoint, and `bbk audit --verify` will say so; see [Audit Log Integrity](#audit-log-integrity) for what to do.
 
 **Backup Data Volume**:
 ```bash

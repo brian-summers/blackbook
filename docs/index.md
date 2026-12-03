@@ -58,7 +58,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    Every action is logged in a keyed hash chain, so deleting, editing, or reordering history is detectable with `bbk audit --verify`.
+    Every action is logged in a keyed hash chain with authenticated ends, so editing, deleting, reordering, or truncating history is detectable with `bbk audit --verify`, except for entries from the last minute.
 
 -   :lucide-file-lock:{ .lg .middle } **Read-only by default**
 

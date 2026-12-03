@@ -1841,9 +1841,10 @@ impl BlackbookClient {
         self.handle(resp).await
     }
 
-    /// Verify the audit log hash chain. Returns the server's verdict as a
-    /// raw JSON value: `{ok: true, verified_through: N}` or
-    /// `{ok: false, verified_through: N, first_bad_id: M, reason: "…"}`.
+    /// Verify the audit log: hash chain, archive anchor, head checkpoint.
+    /// Returns the server's verdict as a raw JSON value: `{ok: true,
+    /// verified_through: N, anchor_through_id, head_checkpoint}` or `{ok:
+    /// false, verified_through: N, first_bad_id (if a row), reason: "…"}`.
     pub async fn audit_verify(&self) -> Result<serde_json::Value> {
         let resp = self
             .req(reqwest::Method::GET, "/api/v1/audit/verify")

@@ -551,10 +551,15 @@ pub async fn admin_domain_ids(
 ///
 /// Each row's `row_hash` is a keyed SHA3-256 over `(audit_hmac_key,
 /// prev_row_hash, ts, client_id, action, resource, status, message)`, so
-/// any tampering with a past row — content *or* deletion *or* reordering —
-/// breaks the chain at and after the affected row. The MAC key never lands
-/// in the DB; only a process that can read the master `BlackbookKey` can
-/// forge or repair the chain.
+/// editing, deleting or reordering a row before the newest breaks the chain at
+/// the row after it. The MAC key never lands in the DB; only a process that
+/// can read the master `BlackbookKey` can forge or repair the chain.
+///
+/// The chain can't show rows removed from its ends; the MAC'd archive anchors
+/// and the head checkpoint in [`crate::audit_integrity`] cover those. A new
+/// row chains from the newest row present, or from zeros on an empty table, so
+/// a row written after the table was emptied doesn't continue from the archive
+/// anchor, and verification flags it.
 ///
 /// Writes are serialized via a Postgres transaction-scoped advisory lock so
 /// concurrent callers can't race on the chain head. The serialization point
@@ -594,7 +599,7 @@ pub async fn audit(
         },
         None => None,
     };
-    let result: std::result::Result<(), sqlx::Error> = async {
+    let result: std::result::Result<bool, sqlx::Error> = async {
         let mut tx = db.begin().await?;
         // Constant key for the audit chain's advisory lock — arbitrary, just
         // needs to be unique within Blackbook. Released on COMMIT/ROLLBACK.
@@ -628,10 +633,12 @@ pub async fn audit(
         );
         let prev_hash_hex = hex::encode(prev_hash_bytes);
         let row_hash_hex = hex::encode(row_hash);
-        sqlx::query(
+        // RETURNING shows the row was stored: a trigger added to the table
+        // could otherwise drop it silently (BEFORE INSERT ... RETURN NULL).
+        let stored: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO blackbook_audit
              (ts, client_id, action, status, resource_enc, message_enc, prev_hash, row_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
         )
         .bind(ts.naive_utc())
         .bind(client_id)
@@ -641,14 +648,19 @@ pub async fn audit(
         .bind(enc_message.as_deref())
         .bind(&prev_hash_hex)
         .bind(&row_hash_hex)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(stored.is_some())
     }
     .await;
-    if let Err(e) = result {
-        log::warn!("audit insert failed (action={action}, status={status:?}): {e}");
+    match result {
+        Ok(true) => {}
+        Ok(false) => log::error!(
+            "AUDIT LOG TAMPERING DETECTED: the audit row (action={action}, status={status:?}) \
+             was not stored; something in the database dropped the INSERT"
+        ),
+        Err(e) => log::error!("audit insert failed (action={action}, status={status:?}): {e}"),
     }
 }
 
