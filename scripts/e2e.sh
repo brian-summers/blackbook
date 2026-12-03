@@ -340,6 +340,37 @@ reads "with both, alice reads app-quorum" "$SECRET" \
     bbk alice get -D e2e app-quorum --request-id "$REQ"
 refuse "and the request is used up" 'approval_pending' \
     bbk alice get -D e2e app-quorum --request-id "$REQ"
+# No valid TOTP code can be made here, so these show only what holds without
+# one: a pending authenticator opens nothing, and enrollment can't be redone
+# or reset by just anyone.
+echo "== MFA: enrollment, the gates, and an admin's reset"
+MFA_BUNDLE=$(bbk admin client create mfa-carol 2>/dev/null) || true
+expect "admin creates client mfa-carol" test -n "$MFA_BUNDLE"
+expect "mfa-carol logs in" login mfa-carol "$MFA_BUNDLE"
+expect "mfa-carol stores a secret that requires MFA" \
+    bbk mfa-carol put -D '~mfa-carol' mfa-guarded "$SECRET" --mfa-required
+expect "and a file" bbk_sh mfa-carol \
+    "printf x > /tmp/f && /opt/blackbook/bin/bbk file put -D '~mfa-carol' /tmp/f -n mfa-file --mfa-required"
+expect "and a managed key" bbk mfa-carol key create -D '~mfa-carol' mfa-key -M
+refuse "reading the secret without a code is refused" '\[mfa_required\]' \
+    bbk mfa-carol get -D '~mfa-carol' mfa-guarded
+refuse "with no authenticator, no code passes" '\[mfa_not_enrolled\]' \
+    bbk mfa-carol --mfa 123456 get -D '~mfa-carol' mfa-guarded
+says "mfa-carol starts enrolling an authenticator" 'otpauth://' bbk mfa-carol mfa enroll
+refuse "the pending one passes no check: not for the secret" '\[mfa_not_enrolled\]' \
+    bbk mfa-carol --mfa 123456 get -D '~mfa-carol' mfa-guarded
+refuse "nor the file" '\[mfa_not_enrolled\]' \
+    bbk mfa-carol --mfa 123456 file get -D '~mfa-carol' mfa-file /tmp/mfa-out
+refuse "nor the managed key" '\[mfa_not_enrolled\]' \
+    bbk mfa-carol --mfa 123456 crypto encrypt -D '~mfa-carol' -k mfa-key --text hello
+refuse "a second enroll while one is pending is refused" '\[mfa_pending\]' bbk mfa-carol mfa enroll
+refuse "a malformed code doesn't verify it" '\[mfa_failed\]' bbk mfa-carol mfa verify abcdef
+refuse "mfa-carol can't reset anyone's MFA (admin only)" '\[forbidden\]' \
+    bbk mfa-carol client mfa-reset mfa-carol --yes
+refuse "admin can't reset their own MFA" '\[self_reset\]' bbk admin client mfa-reset admin --yes
+expect "admin resets mfa-carol's MFA" bbk admin client mfa-reset mfa-carol --yes
+says "after which mfa-carol can enroll afresh" 'otpauth://' bbk mfa-carol mfa enroll
+says "the audit log has the reset" 'mfa\.reset' bbk admin audit
 
 echo "== audit and persistence"
 expect "audit log hash chain verifies" bbk admin audit --verify

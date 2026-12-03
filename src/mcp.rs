@@ -281,7 +281,7 @@ fn tools_list(cfg: &McpConfig) -> Vec<Value> {
             json!({"type":"object","properties":{
                 "name":{"type":"string"},
                 "domain":{"type":"string"},
-                "mfa":{"type":"string","description":"Current 6-digit TOTP code, if the secret requires MFA."},
+                "mfa":{"type":"string","description":"Current 6-digit TOTP code, if the secret requires MFA. Each code is accepted once."},
                 "request_id":{"type":"string","description":"Approved K-of-N request id, if the secret is threshold-gated."}
             },"required":["name"]})));
         t.push(tool(
@@ -295,7 +295,7 @@ fn tools_list(cfg: &McpConfig) -> Vec<Value> {
             let mut props = props;
             props["key"] = json!({"type":"string","description":"Managed key name."});
             props["domain"] = json!({"type":"string"});
-            props["mfa"] = json!({"type":"string","description":"Current 6-digit TOTP code, if the key requires MFA."});
+            props["mfa"] = json!({"type":"string","description":"Current 6-digit TOTP code, if the key requires MFA. Each code is accepted once."});
             let mut req = vec!["key"];
             req.extend(required);
             t.push(tool(

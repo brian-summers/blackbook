@@ -1530,6 +1530,13 @@ impl BlackbookClient {
         self.handle(resp).await
     }
 
+    /// Admin-only: clear another client's MFA so it can enroll afresh.
+    pub async fn mfa_reset_client(&self, name: &str) -> Result<serde_json::Value> {
+        let url = format!("/api/v1/clients/{}/mfa-reset", urlencoding_simple(name));
+        let resp = self.req(reqwest::Method::POST, &url).send().await?;
+        self.handle(resp).await
+    }
+
     /// Admin-only: purge tombstoned secrets in the current domain. Returns
     /// the count deleted, the count of preserve_on_cleanup rows that were
     /// kept, and the names of every row that was removed.

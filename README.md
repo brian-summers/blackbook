@@ -361,10 +361,15 @@ bbk put pager-key "PD_KEY" --max-reads 10          # dies on the 10th read
 
 ```powershell
 bbk mfa enroll            # prints an otpauth:// URI for Google Authenticator / Authy / 1Password
-bbk mfa verify 123456     # confirm enrollment
+bbk mfa verify 123456     # confirm enrollment: until you do, the new authenticator isn't used
 bbk put root-pat "..." --mfa-required
-bbk --mfa 123456 get root-pat
+bbk --mfa 654321 get root-pat
 ```
+
+- **A code works once.** Once the server accepts a code, it refuses that code and any older one, so each read takes the next code from your app, and a code someone sees after you used it is no use to them.
+- **Only a verified authenticator counts.** A client that hasn't run `mfa verify` can't read anything that requires MFA. Enroll as soon as a client is created: until then, its certificate and token alone are enough to enroll an authenticator of their own.
+- **Replacing it takes the old one.** For a new phone, pass a current code from the old one: `bbk --mfa 123456 mfa enroll`, then `bbk mfa verify CODE` with a code from the new one within 15 minutes. The old one keeps working until then. Your certificate and token alone can't replace a verified authenticator, so neither can anyone, or any AI agent, that has only your profile.
+- **Lost it?** An admin clears it with `bbk client mfa-reset NAME`, and you enroll afresh. The reset is audited. Admins can't reset their own: another admin must, and an admin who has an authenticator passes a code from it with `--mfa`.
 
 **Require your teammates to approve (K-of-N).** Store a secret so that *K* out of a named set of people must approve before anyone can read it — a "two-person rule" for your most sensitive material:
 
@@ -551,7 +556,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 |---|---|---|
 | `--profile NAME` | `-P` | Which saved identity to act as. Overrides `$BLACKBOOK_PROFILE` and the active profile. |
 | `--domain NAME` | `-D` | Target a non-default domain. Precedence: `-D` → `$BLACKBOOK_DOMAIN` → your saved `domain use` → `default`. |
-| `--mfa CODE` | `-m` | Send a two-factor code with the request. |
+| `--mfa CODE` | `-m` | Send a two-factor code with the request. Each code is accepted once. |
 
 | Command | What it does |
 |---|---|
@@ -569,13 +574,14 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `file rekey NAME [...]` | Change the client-side key on an external or resident file. |
 | `client create NAME [-r role] [-t days] [-o PATH]` | **Admin.** Provision a client; it auto-joins `default` and gets its own `~NAME` domain. |
 | `client rotate NAME` / `client ls` / `client revoke NAME` | **Admin.** Reissue credentials / list / revoke a client. |
+| `client mfa-reset NAME [-y]` | **Admin.** Clear another client's two-factor after it lost its authenticator, so it can enroll again. Audited; not for your own. |
 | `domain create NAME` | **Admin.** Create a domain (a namespace *and* a group). |
 | `domain use [NAME] [--clear]` | Set/show/clear your default domain (self-service, no admin needed). |
 | `domain ls` / `members NAME` | List domains / a domain's members. |
 | `domain add-member D C [-r role]` / `rm-member D C` | **Admin or domain-admin.** Manage a domain's members. |
 | `acl grant SUBJECT PATTERN [action flags] [bounds]` | **Admin or domain-admin.** Grant permission. `@name` = group. A read rule over external items asks their owners for the keys, and reports what it found. |
 | `acl ls` / `acl revoke ID` | List / revoke permission rules. Revoking a rule, a membership or a client reports the external items whose keys must now be rotated. |
-| `mfa enroll` / `mfa verify CODE` | Set up two-factor for yourself. |
+| `mfa enroll` / `mfa verify CODE` | Set up two-factor for yourself. Replacing a verified authenticator takes `--mfa` with a code from it. |
 | `approve REQUEST_ID` | Approve someone's K-of-N request. |
 | `requests [ID] [-v]` | See requests you can act on — who can approve and who already has. |
 | `grants add GRANTEE PATTERN [...]` / `grants ls` / `grants rm ID` | Pre-authorize a reader for a category of secrets / list / revoke. |
@@ -680,7 +686,7 @@ A pass can also run on its own, in two ways. Both act without asking, so each is
 - **After your commands.** With `bbk sync --auto on`, a command that opens the profile is followed by a pass if the last one ran at least the interval ago. The interval is `--every`, by default `1m`, and `0` means after every command. Unlocking the profile or logging in to it starts a pass whatever the interval. The pass prints only what it did, and repeats what needs you only when that changes. It never changes how the command ends. The setting is kept in `~/.bbk/sync/<profile>.json`, which holds nothing secret.
 - **While you're away.** `bbk sync --watch` runs a pass every `--every` until it's stopped. It opens the profile once, prompting if it has to, and keeps it open in memory for as long as it runs, so run it only where you'd leave the profile unlocked. On Linux it turns off core dumps first. While the profile is unlocked, it also picks up a new login to it. To start the watcher on its own, at boot or login, the service needs `$BLACKBOOK_PASSPHRASE`, and that puts the passphrase wherever the service manager keeps its environment.
 
-Only one pass runs at a time for a profile. It holds `~/.bbk/sync/<profile>.lock`, so a watcher and your commands never make the same rotation twice. A rotation that needs an MFA code waits for `bbk --mfa CODE sync`, and one that needs K-of-N approval waits for an advance grant.
+Only one pass runs at a time for a profile. It holds `~/.bbk/sync/<profile>.lock`, so a watcher and your commands never make the same rotation twice. A rotation that needs an MFA code waits for `bbk --mfa CODE sync`, which takes a new code for each such rotation, and one that needs K-of-N approval waits for an advance grant.
 
 ### Managed keys and the crypto toolkit
 
@@ -709,7 +715,7 @@ The server authenticates each connection's client certificate (Common Name + fin
 |---|---|
 | `blackbook_domains` | namespaces + groups (`name_enc`, `name_id`, `description_enc`) |
 | `blackbook_domain_members` | (domain, client, role-in-domain) |
-| `blackbook_clients` | identities: `name_enc` + `name_id` + `token_hash` + `cert_fingerprint` + `role` + `totp_secret_enc` + `expires_at` |
+| `blackbook_clients` | identities: `name_enc` + `name_id` + `token_hash` + `cert_fingerprint` + `role` + `totp_secret_enc` (verified) + `totp_pending_enc` (awaiting `mfa verify`) + `totp_last_step` (no code reuse) + `expires_at` |
 | `blackbook_acl` | permission rules: subject (client or group) + `pattern_enc` + action bits + `expires_at`/`not_before`/`max_uses`/`use_count` |
 | `blackbook_secrets` | encrypted secrets + `name_id` + `flags` + `read_count` + `access_policy` + `exhausted_at` + optional external envelope, its `sealed_by` and `key_id` |
 | `blackbook_pages` | file metadata + `wrapped_dek` + flags + external/resident key material, `sealed_by` and `key_id` |
