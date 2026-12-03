@@ -902,6 +902,24 @@ fn invalid_policy(p: &AccessPolicy) -> Option<HttpResponse> {
     None
 }
 
+/// An external item's key is rotated by its sealer, through a read that
+/// passes the item's K-of-N gate, and nobody approves their own read. So a
+/// sealer who is one of the signatories needs K *other* signatories. With
+/// fewer, the item could never be rotated, and so its key could never reach
+/// a new reader: refuse such a policy when the item is stored.
+fn unrotatable_policy(sealer: &str, ids: &[String], k: i32) -> Option<HttpResponse> {
+    let others = ids.iter().filter(|i| i.as_str() != sealer).count();
+    if ids.len() != others && (k.max(0) as usize) > others {
+        Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "you are one of this client-side-encrypted item's signatories, and nobody approves              their own read, so you could never rotate its key for a new reader: name at least              the quorum in signatories besides yourself, or lower the quorum",
+        ))
+    } else {
+        None
+    }
+}
+
 /// Extract `(threshold_k, signatory_count)` from a stored `access_policy`
 /// JSONB blob, for list views. Returns `(None, None)` when there's no K-of-N
 /// policy. The signatory *ids* are never exposed — only the count — so the
@@ -1333,6 +1351,11 @@ pub async fn store_data(
                         }
                     }
                 }
+                if is_external {
+                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                        return Ok(resp);
+                    }
+                }
                 Some(SqlxJson(serde_json::json!({
                     "threshold_k": p.threshold_k,
                     "signatories": ids,
@@ -1616,14 +1639,17 @@ pub async fn retrieve_data(
         }
     }
     let _ = read_count; // superseded by the atomic claim below
-                        // K-of-N threshold gate (live approvals ∪ advance grants).
+                        // K-of-N threshold gate (live approvals ∪ advance grants). It only
+                        // decides here; the approval is spent after the MFA gate passes, so a
+                        // read MFA refuses doesn't use up anyone's approval.
+    let mut kofn: Option<KofnRelease> = None;
     if let Some(SqlxJson(policy)) = policy_opt.as_ref() {
         let request_id_hdr = http_req
             .headers()
             .get("X-Blackbook-Request-Id")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        if let Some(resp) = threshold_gate(
+        match threshold_gate(
             &state,
             &client,
             "secret",
@@ -1635,7 +1661,8 @@ pub async fn retrieve_data(
         )
         .await?
         {
-            return Ok(resp);
+            KofnVerdict::Deny(resp) => return Ok(resp),
+            KofnVerdict::Release(r) => kofn = Some(r),
         }
     }
 
@@ -1653,6 +1680,14 @@ pub async fn retrieve_data(
             )
             .await;
             return Ok(mfa_denied(denial, "this resource"));
+        }
+    }
+
+    // Every gate passed: spend the K-of-N approval now, before the read is
+    // claimed, so a request consumed concurrently costs no read.
+    if let Some(r) = kofn {
+        if let Some(resp) = r.commit(&state, &client).await? {
+            return Ok(resp);
         }
     }
 
@@ -2625,6 +2660,11 @@ pub async fn upload_file(
                         }
                     }
                 }
+                if is_external {
+                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                        return Ok(resp);
+                    }
+                }
                 Some(SqlxJson(serde_json::json!({
                     "threshold_k": p.threshold_k, "signatories": ids,
                 })))
@@ -2923,13 +2963,15 @@ pub async fn download_file(
     }
     let _ = read_count; // superseded by the atomic claim below
                         // K-of-N threshold gate (live approvals ∪ advance grants), kind = "file".
+                        // It only decides here; the approval is spent after the MFA gate passes.
+    let mut kofn: Option<KofnRelease> = None;
     if let Some(SqlxJson(policy)) = policy_opt.as_ref() {
         let request_id_hdr = http_req
             .headers()
             .get("X-Blackbook-Request-Id")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        if let Some(resp) = threshold_gate(
+        match threshold_gate(
             &state,
             &client,
             "file",
@@ -2941,7 +2983,8 @@ pub async fn download_file(
         )
         .await?
         {
-            return Ok(resp);
+            KofnVerdict::Deny(resp) => return Ok(resp),
+            KofnVerdict::Release(r) => kofn = Some(r),
         }
     }
     // mfa_required.
@@ -2959,6 +3002,14 @@ pub async fn download_file(
             )
             .await;
             return Ok(mfa_denied(denial, "this resource"));
+        }
+    }
+
+    // Every gate passed: spend the K-of-N approval now, before the read is
+    // claimed, so a request consumed concurrently costs no read.
+    if let Some(r) = kofn {
+        if let Some(resp) = r.commit(&state, &client).await? {
+            return Ok(resp);
         }
     }
 
@@ -5102,14 +5153,74 @@ async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
     }
 }
 
+/// What the K-of-N gate decided for a read.
+enum KofnVerdict {
+    /// Refused (412 / 403): return this response.
+    Deny(HttpResponse),
+    /// Approved, but nothing spent yet. The caller runs its remaining gates
+    /// (MFA) and then [`KofnRelease::commit`], so a read another gate refuses
+    /// doesn't use up the request or anyone's advance grants.
+    Release(KofnRelease),
+}
+
+/// An approved K-of-N read, not yet spent: the request it consumes (if any),
+/// the advance grants it uses, and what to audit when it's committed.
+struct KofnRelease {
+    request_id: Option<String>,
+    grants: Vec<String>,
+    audit_action: &'static str,
+    resource_name: String,
+    note: String,
+}
+
+impl KofnRelease {
+    /// Spends the approval: marks the request consumed (only if nobody else
+    /// consumed it meanwhile) and bumps the advance grants' uses. Returns a
+    /// 412 if the request was consumed concurrently.
+    async fn commit(
+        self,
+        state: &AppState,
+        client: &AuthenticatedClient,
+    ) -> Result<Option<HttpResponse>> {
+        if let Some(rid) = &self.request_id {
+            let affected = sqlx::query(
+                "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
+            )
+            .bind(rid)
+            .execute(&state.db)
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?
+            .rows_affected();
+            if affected == 0 {
+                return Ok(Some(err(
+                    StatusCode::PRECONDITION_FAILED,
+                    "approval_pending",
+                    "request was already consumed",
+                )));
+            }
+        }
+        consume_grant_uses(&state.db, &self.grants).await;
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&client.id),
+            self.audit_action,
+            Some(&self.resource_name),
+            AuditStatus::Ok,
+            Some(&self.note),
+        )
+        .await;
+        Ok(None)
+    }
+}
+
 /// The unified K-of-N gate for a read, shared by secrets and files.
 ///
 /// The item's own stored `policy` is the authority: the threshold is its
 /// `threshold_k`, and approval credit is [`effective_approvers`] over the
 /// union of (a) the live approvers on this reader's open request *for this
-/// item* and (b) signatories with a matching advance grant. If the credit
-/// reaches the threshold the read proceeds; advance grants relied upon have a
-/// use consumed.
+/// item* and (b) signatories with a matching advance grant.
 ///
 /// A request id from `X-Blackbook-Request-Id` releases only the read it was
 /// opened for: same requester, kind, domain, name, and the same item
@@ -5118,8 +5229,8 @@ async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
 /// again under the old name. A request's stored threshold and signatories
 /// are never used to decide.
 ///
-/// Returns `Ok(None)` to proceed with the read, or `Ok(Some(resp))` to
-/// short-circuit (412 / 403 / etc.).
+/// Deciding writes nothing but a new request: an approved read comes back as
+/// a [`KofnRelease`], committed by the caller after its other gates pass.
 async fn threshold_gate(
     state: &AppState,
     client: &AuthenticatedClient,
@@ -5129,9 +5240,18 @@ async fn threshold_gate(
     resource_name: &str,
     policy: &AccessPolicy,
     request_id_hdr: Option<String>,
-) -> Result<Option<HttpResponse>> {
+) -> Result<KofnVerdict> {
     let k = policy.threshold_k;
     let audit_action = if kind == "file" { "file.read" } else { "read" };
+    let release = |request_id: Option<String>, grants: Vec<String>, note: String| {
+        KofnVerdict::Release(KofnRelease {
+            request_id,
+            grants,
+            audit_action,
+            resource_name: resource_name.to_string(),
+            note,
+        })
+    };
     // The store path only writes 1..=signatories. A stored policy outside
     // that was changed behind the server's back; it is not "no gate".
     if k < 1 || policy.signatories.is_empty() {
@@ -5146,7 +5266,7 @@ async fn threshold_gate(
             Some("malformed K-of-N policy"),
         )
         .await;
-        return Ok(Some(err(
+        return Ok(KofnVerdict::Deny(err(
             StatusCode::FORBIDDEN,
             "invalid_policy",
             "this resource's approval policy is malformed; an administrator must store it again",
@@ -5195,7 +5315,7 @@ async fn threshold_gate(
                 consumed_at,
             )) = row
             else {
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
                     "request is not yet fully approved (or expired/consumed)",
@@ -5224,7 +5344,7 @@ async fn threshold_gate(
                     )),
                 )
                 .await;
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
                     "request is not yet fully approved (or expired/consumed), or was opened for a different item",
@@ -5254,39 +5374,15 @@ async fn threshold_gate(
                     )),
                 )
                 .await;
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
                     "request is not yet fully approved (or expired/consumed)",
                 )));
             }
-            let affected = sqlx::query(
-                "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
-            ).bind(&rid).execute(&state.db).await
-            .map_err(actix_web::error::ErrorInternalServerError)?.rows_affected();
-            if affected == 0 {
-                return Ok(Some(err(
-                    StatusCode::PRECONDITION_FAILED,
-                    "approval_pending",
-                    "request was already consumed",
-                )));
-            }
-            consume_grant_uses(&state.db, &grants_to_spend(&advance, &effective, &live, k)).await;
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&client.id),
-                audit_action,
-                Some(resource_name),
-                AuditStatus::Ok,
-                Some(&format!(
-                    "approved via request {rid} ({}/{k})",
-                    effective.len()
-                )),
-            )
-            .await;
-            Ok(None)
+            let note = format!("approved via request {rid} ({}/{k})", effective.len());
+            let grants = grants_to_spend(&advance, &effective, &live, k);
+            Ok(release(Some(rid), grants, note))
         }
         None => {
             // Advance grants alone satisfy the threshold → no request, no wait.
@@ -5300,20 +5396,12 @@ async fn threshold_gate(
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
             if (from_grants.len() as i32) >= k {
-                let used = grants_to_spend(&advance, &from_grants, &no_live, k);
-                consume_grant_uses(&state.db, &used).await;
-                audit(
-                    &state.db,
-                    &state.audit_hmac_key,
-                    &state.metadata_enc_key,
-                    Some(&client.id),
-                    audit_action,
-                    Some(resource_name),
-                    AuditStatus::Ok,
-                    Some("approved via advance grants"),
-                )
-                .await;
-                return Ok(None);
+                let grants = grants_to_spend(&advance, &from_grants, &no_live, k);
+                return Ok(release(
+                    None,
+                    grants,
+                    "approved via advance grants".to_string(),
+                ));
             }
             // Otherwise find-or-create this reader's live request for this
             // item; advance grants give partial credit toward its threshold.
@@ -5349,41 +5437,13 @@ async fn threshold_gate(
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
             if (effective.len() as i32) >= k {
-                let affected = sqlx::query(
-                    "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
-                ).bind(&req.id).execute(&state.db).await
-                .map_err(actix_web::error::ErrorInternalServerError)?.rows_affected();
-                if affected > 0 {
-                    consume_grant_uses(&state.db, &grants_to_spend(&advance, &effective, &live, k))
-                        .await;
-                    audit(
-                        &state.db,
-                        &state.audit_hmac_key,
-                        &state.metadata_enc_key,
-                        Some(&client.id),
-                        audit_action,
-                        Some(resource_name),
-                        AuditStatus::Ok,
-                        Some(&format!(
-                            "approved via request {} ({}/{k})",
-                            req.id,
-                            effective.len()
-                        )),
-                    )
-                    .await;
-                    return Ok(None);
-                }
+                let note = format!("approved via request {} ({}/{k})", req.id, effective.len());
+                let grants = grants_to_spend(&advance, &effective, &live, k);
+                return Ok(release(Some(req.id), grants, note));
             }
             let effective = effective.len();
-            let message = if (effective as i32) >= k {
-                format!(
-                    "request {} is approved ({}/{}) — retry with --request-id {}",
-                    req.id, effective, k, req.id
-                )
-            } else {
-                format!("threshold {} of {} required — request {} has {} approval(s) (incl. advance grants); approvers run `blackbook approve {}`",
-                        k, policy.signatories.len(), req.id, effective, req.id)
-            };
+            let message = format!("threshold {} of {} required — request {} has {} approval(s) (incl. advance grants); approvers run `blackbook approve {}`",
+                        k, policy.signatories.len(), req.id, effective, req.id);
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -5398,7 +5458,7 @@ async fn threshold_gate(
                 )),
             )
             .await;
-            Ok(Some(
+            Ok(KofnVerdict::Deny(
                 HttpResponse::build(StatusCode::PRECONDITION_FAILED).json(serde_json::json!({
                     "error": "approval_required",
                     "message": message,
@@ -7907,6 +7967,19 @@ mod tests {
         assert!(invalid_policy(&policy(-1, &["bob"])).is_some());
         assert!(invalid_policy(&policy(3, &["bob", "carol"])).is_some());
         assert!(invalid_policy(&policy(1, &[])).is_some());
+    }
+
+    #[test]
+    fn a_sealer_signatory_needs_k_others() {
+        use super::unrotatable_policy;
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        // Not a signatory: anything the store path already accepts is fine.
+        assert!(unrotatable_policy("alice", &ids(&["bob", "carol"]), 2).is_none());
+        // A signatory with enough others.
+        assert!(unrotatable_policy("alice", &ids(&["alice", "bob", "carol"]), 2).is_none());
+        // A signatory who would have to approve their own rotation.
+        assert!(unrotatable_policy("alice", &ids(&["alice", "bob"]), 2).is_some());
+        assert!(unrotatable_policy("alice", &ids(&["alice"]), 1).is_some());
     }
 
     #[test]
