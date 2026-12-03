@@ -308,13 +308,16 @@ for n in '../cn-evil' 'cn\evil' 'cn:evil' 'cn@evil' '~cn-evil' '.cn-evil' 'cn ev
 done
 refuse "a profile name that's a path is refused" "can't be a profile name" bbk_sh alice \
     '/opt/blackbook/bin/bbk -P ../cn-x whoami'
-refuse "a login over alice's profile from a bundle for another server is refused" 'pass --replace' \
+refuse "bob's bundle (same CA, another identity) can't log in over alice's profile" \
+    'another identity' relogin alice "$BOB" --server https://blackbook:8443
+refuse "a re-login moved by -s to a server that doesn't answer fails there" 'error sending request' \
     relogin alice "$ALICE" --server https://127.0.0.1:9
-refuse "--replace still needs that server to answer" 'error sending request' \
+refuse "--replace still needs the new server to answer" 'error sending request' \
     relogin alice "$ALICE" --server https://127.0.0.1:9 --replace
 expect "and alice's profile is untouched" bbk alice whoami
-says "a re-login with the same server and CA keeps alice's client master key" \
-    'Carried the existing client master key' relogin alice "$ALICE" --server https://blackbook:8443
+says_both "a bundle naming another URL for the same CA keeps alice's own URL and key" \
+    'keeps its own URL' 'Carried the existing client master key' \
+    relogin alice "${ALICE//blackbook:8443/127.0.0.1:9}"
 refuse "unlock refuses more than 24 hours" '1 to 1440' bbk alice unlock --ttl-minutes 1441
 expect "lock clears the key login cached" bbk alice lock
 expect "a command that asks for the passphrase caches no key" bbk_sh alice \

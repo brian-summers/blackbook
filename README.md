@@ -289,9 +289,9 @@ bbk client create alice --out alice.json   # admin does this
 bbk login alice.json                        # alice does this
 ```
 
-The profile is named after the identity, so a client's name is also a file name on your machine: 1 to 64 characters from `A-Z a-z 0-9 . _ -`, starting with a letter or digit. The server refuses other names for new clients. For an older client whose name doesn't fit, choose the profile name yourself: `bbk -P alice login alice.json`.
+The profile is named after the identity, so a client's name is also a file name on your machine: 1 to 64 characters from `A-Z a-z 0-9 . _ -`, starting with a letter or digit. The server refuses other names for new clients. For an older client whose name doesn't fit, choose the profile name yourself: `bbk -P alice login alice.json`. Profiles saved under such names by older versions still open (`profile ls` points them out), as long as the name is a plain file name: no path separators, `:`, leading `.`, trailing `.` or space, control characters or device names. A new profile whose name differs from an existing one only in case (`Alice`, `alice`) is refused, since Windows and macOS treat the two as one file.
 
-Logging in again to an existing profile (after `client rotate`, say) asks for its passphrase and keeps its client master key, so data you sealed client-side still opens. It's refused if the bundle is for a different server URL or CA than the profile's, since that would hand the profile's key to another server. If that's what you mean, log in under another name (`-P`), or pass `--replace` to start the profile over: the old file is renamed to `<name>.json.replaced-<time>`, and the new profile gets a new passphrase and client master key, so items sealed under the old key don't open from it.
+Logging in again to an existing profile (after `client rotate`, say) asks for its passphrase and keeps its client master key, so data you sealed client-side still opens. It's refused if the bundle has a different CA, or is for a different identity (its certificate's name), than the profile's, since that would hand the profile's key to another server or client. A different URL with the same CA is just another way to reach the same server (`client rotate` writes the admin's URL into the bundle), so the profile keeps its own URL; `-s URL` moves it. If that's what you mean, log in under another name (`-P`), or pass `--replace` to start the profile over: the old file is renamed to `<name>.json.replaced-<time>`, and the new profile gets a new passphrase and client master key, so items sealed under the old key don't open from it.
 
 ### 3. Domains (your private space + shared spaces)
 
@@ -557,7 +557,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 
 | Command | What it does |
 |---|---|
-| `login BUNDLE [-s SERVER] [--replace]` | Log in from a bundle file (`-` reads it from stdin) and save an **encrypted** profile named after your identity (`-P` names it yourself), active and unlocked for 15 minutes. `-s` overrides the server URL. A re-login to an existing profile needs its passphrase and the same server and CA; `--replace` starts it over instead, with a new client master key. |
+| `login BUNDLE [-s SERVER] [--replace]` | Log in from a bundle file (`-` reads it from stdin) and save an **encrypted** profile named after your identity (`-P` names it yourself), active and unlocked for 15 minutes. `-s` overrides the server URL. A re-login to an existing profile needs its passphrase, the same CA and the same identity, and keeps the profile's URL unless `-s` is given; `--replace` starts it over instead, with a new client master key. |
 | `logout` / `whoami` | Forget the active profile / show your identity and private domain. |
 | `unlock [-t MIN]` / `lock` | Cache your unlock key for `-t` minutes (default 15, at most 1440 = 24 hours) so you aren't re-prompted / clear it. Nothing else caches it: without `unlock`, each command asks again. |
 | `passphrase` | Change the passphrase that encrypts your saved profile. |

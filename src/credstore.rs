@@ -371,7 +371,7 @@ fn agent_dirs() -> Vec<PathBuf> {
 
 /// A profile's cache file name: the profile name, if it is a valid one.
 fn agent_file_name(profile: &str) -> Result<&str> {
-    match crate::client::profile_name_problem(profile) {
+    match crate::client::local_profile_name_problem(profile) {
         None => Ok(profile),
         Some(why) => Err(CredError::Invalid(format!(
             "{profile:?} can't be a profile name: {why}"
@@ -440,7 +440,7 @@ const CLOCK_SLACK_SECS: u64 = 60;
 /// longer than [`MAX_AGENT_TTL_SECS`] (plus [`CLOCK_SLACK_SECS`]) from now.
 fn entry_is_live(name: &str, bytes: &[u8], now: u64) -> bool {
     let latest = now.saturating_add(MAX_AGENT_TTL_SECS + CLOCK_SLACK_SECS);
-    crate::client::profile_name_problem(name).is_none()
+    crate::client::local_profile_name_problem(name).is_none()
         && serde_json::from_slice::<AgentEntry>(bytes)
             .is_ok_and(|e| e.expires_at > now && e.expires_at <= latest)
 }
@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn cache_entries_are_named_by_valid_profiles_only() {
         assert_eq!(agent_file_name("alice").unwrap(), "alice");
-        for bad in ["", "..", "../x", "a/b", "a\\b", "~a", "CON"] {
+        for bad in ["", "..", "../x", "a/b", "a\\b", "alice.", "C:x", "CON"] {
             assert!(agent_file_name(bad).is_err(), "{bad:?}");
             assert!(!agent_clear(bad), "{bad:?}");
             assert!(agent_get(bad).is_none(), "{bad:?}");
@@ -705,7 +705,7 @@ mod tests {
         std::fs::write(dir.join("expired"), entry(now - 1)).unwrap();
         std::fs::write(dir.join("forever"), entry(u64::MAX)).unwrap();
         std::fs::write(dir.join("garbage"), b"{").unwrap();
-        std::fs::write(dir.join("bad name"), entry(now + 600)).unwrap();
+        std::fs::write(dir.join(".not-a-profile"), entry(now + 600)).unwrap();
         std::fs::write(dir.join(".live.1.0.tmp"), b"in progress").unwrap();
         let stale = dir.join(".dead.1.0.tmp");
         std::fs::write(&stale, b"left by a crash").unwrap();

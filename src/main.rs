@@ -148,8 +148,10 @@ enum Commands {
     ///
     /// Logging in to a profile that already exists is a re-login (after
     /// `client rotate`, say): it takes the profile's passphrase and keeps its
-    /// client master key. It is refused if the bundle's server URL or CA
-    /// differs from the profile's, unless you pass --replace.
+    /// client master key. It is refused if the bundle's CA or identity (its
+    /// certificate's name) differs from the profile's, unless you pass
+    /// --replace. With the same CA, the profile keeps its own server URL
+    /// even if the bundle names another; `-s` moves it.
     ///
     /// The profile is then active, and unlocked for 15 minutes.
     Login {
@@ -2087,10 +2089,31 @@ enum PriorProfile {
 }
 
 /// Look at the profile `profile` before a login saves `new` over it. A
-/// re-login has to open it (with its passphrase) and match its server URL
-/// and CA; otherwise it's refused unless `replace`. Nothing is changed here.
-fn prior_profile(profile: &str, new: &client::Session, replace: bool) -> Result<PriorProfile> {
+/// re-login has to open it (with its passphrase) and match its CA and
+/// identity (see [`check_relogin`]); otherwise it's refused unless `replace`.
+/// A new profile's name must pass the strict rule, and not differ only in
+/// case from an existing one. On disk nothing is changed here; `new.server`
+/// may be set back to the profile's pinned URL.
+fn prior_profile(
+    profile: &str,
+    new: &mut client::Session,
+    replace: bool,
+    server_explicit: bool,
+) -> Result<PriorProfile> {
+    // `Alice` and `alice` are one file on Windows and macOS: logging in as
+    // one would open (or overwrite) the other, under a name its key store's
+    // binding doesn't match.
+    if let Some(twin) = client::Session::case_twin_of(profile)? {
+        return Err(AppError::Config(format!(
+            "there's already a profile '{twin}', and '{profile}' differs from it only in \
+             case, which Windows and macOS treat as the same name. Log in to it as \
+             `bbk -P {twin} login …`, or choose another name with `-P NAME`."
+        )));
+    }
     let Some(bytes) = client::Session::read_saved(profile)? else {
+        client::check_new_profile_name(profile).map_err(|e| {
+            AppError::Config(format!("{e}. Choose another: `bbk -P NAME login …`."))
+        })?;
         return Ok(PriorProfile::New);
     };
     if replace {
@@ -2130,36 +2153,151 @@ fn prior_profile(profile: &str, new: &client::Session, replace: bool) -> Result<
             None,
         ),
     };
-    let server_differs = !client::same_server(&old.server, &new.server);
-    // A legacy profile may pin no CA (it can't connect until it does): then
-    // only its server URL can be checked, and it has to match.
-    let ca_differs = match (old.ca_pem.as_deref(), new.ca_pem.as_deref()) {
-        (Some(old_ca), Some(new_ca)) => !client::same_ca(old_ca, new_ca),
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-    if server_differs || ca_differs {
-        let what = match (server_differs, ca_differs) {
-            (true, true) => format!("a different server ({:?}) and CA", new.server),
-            (true, false) => format!("a different server ({:?})", new.server),
-            _ => "a different CA".to_string(),
-        };
-        return Err(AppError::Config(format!(
-            "profile '{profile}' is pinned to {} and its CA, but this bundle is for {what}. \
-             Logging in over it would carry the profile's client master key to the other \
-             server, so it is refused. If you trust this bundle, {start_over}.",
-            old.server
-        )));
-    }
-    if old.ca_pem.is_none() {
-        eprintln!(
-            "note: profile '{profile}' pinned no CA; from now on it is pinned to this bundle's."
-        );
+    for note in check_relogin(profile, &old, new, server_explicit)
+        .map_err(|e| AppError::Config(format!("{e} If you trust this bundle, {start_over}.")))?
+    {
+        eprintln!("note: {note}");
     }
     Ok(PriorProfile::Same {
         cmk: old.cmk.clone(),
         passphrase,
     })
+}
+
+/// Whether a login may carry the profile `old` (and its client master key)
+/// over to the bundle `new`. Returns notes to show, or why it's refused.
+///
+/// - The CA must be the same: it is what the connection is verified against,
+///   so it pins the server. A legacy profile that pinned no CA has only its
+///   URL to go by, which then has to match.
+/// - The identity must be the same: the client certificates' Common Name, the
+///   client's name, which `client rotate` keeps.
+/// - With the same CA, a different URL is only another way to reach the same
+///   server (`client create` and `client rotate` write the admin's URL into
+///   the bundle). The profile keeps its pinned URL, unless `-s` was given
+///   (`server_explicit`), which moves it to that URL.
+fn check_relogin(
+    profile: &str,
+    old: &client::Session,
+    new: &mut client::Session,
+    server_explicit: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let same_url = client::same_server(&old.server, &new.server);
+    match (old.ca_pem.as_deref(), new.ca_pem.as_deref()) {
+        (Some(old_ca), Some(new_ca)) if client::same_ca(old_ca, new_ca) => {}
+        (Some(_), _) => {
+            return Err(format!(
+                "profile '{profile}' is pinned to the CA of {}, but this bundle has a \
+                 different CA. Logging in over it would carry the profile's client master key \
+                 to another server, so it is refused.",
+                old.server
+            ));
+        }
+        (None, _) if !same_url => {
+            return Err(format!(
+                "profile '{profile}' pinned no CA, only the server {}, and this bundle is for \
+                 {:?}. Logging in over it would carry the profile's client master key to \
+                 another server, so it is refused.",
+                old.server, new.server
+            ));
+        }
+        (None, _) => notes.push(format!(
+            "profile '{profile}' pinned no CA; from now on it is pinned to this bundle's."
+        )),
+    }
+    if !client::same_identity(old.cert_pem.as_deref(), new.cert_pem.as_deref()) {
+        let cn = |pem: Option<&str>| {
+            pem.and_then(|p| tls::extract_cn(p).ok().flatten())
+                .unwrap_or_else(|| "?".into())
+        };
+        return Err(format!(
+            "profile '{profile}' is the identity {:?}, but this bundle is for {:?}. Logging \
+             in over it would give the profile's client master key to another identity, so \
+             it is refused.",
+            cn(old.cert_pem.as_deref()),
+            cn(new.cert_pem.as_deref())
+        ));
+    }
+    if !same_url {
+        if server_explicit {
+            notes.push(format!(
+                "profile '{profile}' moves from {} to {:?} (same CA).",
+                old.server, new.server
+            ));
+        } else {
+            notes.push(format!(
+                "this bundle names the server {:?}; profile '{profile}' keeps its own URL, {}, \
+                 which has the same CA (pass -s URL to change it).",
+                new.server, old.server
+            ));
+            new.server = old.server.clone();
+        }
+    }
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod relogin_tests {
+    use super::*;
+
+    fn session(server: &str, ca: Option<&str>, cert: &str) -> client::Session {
+        client::Session {
+            server: server.into(),
+            token: Some("t".into()),
+            cert_pem: Some(cert.into()),
+            key_pem: Some("k".into()),
+            ca_pem: ca.map(str::to_string),
+            cmk: Some("cmk".into()),
+        }
+    }
+
+    #[test]
+    fn relogin_pins_ca_and_identity_not_the_url() {
+        let ca = tls::Ca::generate().unwrap();
+        let other_ca = tls::Ca::generate().unwrap();
+        let cert = |name: &str| tls::issue_client_cert(&ca, name, 1).unwrap().cert_pem;
+        let (alice, alice_rotated, bob) = (cert("alice"), cert("alice"), cert("bob"));
+        let pinned = "https://vault.internal:8443";
+        let old = session(pinned, Some(&ca.cert_pem), &alice);
+
+        // Same CA and identity, the same URL: a plain re-login.
+        let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
+        assert_eq!(check_relogin("alice", &old, &mut new, false), Ok(vec![]));
+
+        // The admin's URL in a rotated bundle: the profile keeps its own.
+        let mut new = session("https://127.0.0.1:8443", Some(&ca.cert_pem), &alice_rotated);
+        let notes = check_relogin("alice", &old, &mut new, false).unwrap();
+        assert_eq!(new.server, pinned);
+        assert!(notes[0].contains("keeps its own URL"), "{notes:?}");
+        // ...unless -s names a URL on purpose.
+        let mut new = session(
+            "https://bb.example:8443",
+            Some(&ca.cert_pem),
+            &alice_rotated,
+        );
+        check_relogin("alice", &old, &mut new, true).unwrap();
+        assert_eq!(new.server, "https://bb.example:8443");
+
+        // Another CA, whatever the URL: refused.
+        for url in [pinned, "https://evil:8443"] {
+            let mut new = session(url, Some(&other_ca.cert_pem), &alice_rotated);
+            let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+            assert!(err.contains("different CA"), "{err}");
+        }
+        // Another identity under the same CA: refused.
+        let mut new = session(pinned, Some(&ca.cert_pem), &bob);
+        let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+        assert!(err.contains("another identity"), "{err}");
+
+        // A legacy profile with no CA has only its URL to go by.
+        let legacy = session(pinned, None, &alice);
+        let mut new = session("https://evil:8443", Some(&ca.cert_pem), &alice_rotated);
+        assert!(check_relogin("alice", &legacy, &mut new, false).is_err());
+        let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
+        let notes = check_relogin("alice", &legacy, &mut new, false).unwrap();
+        assert!(notes[0].contains("pinned no CA"), "{notes:?}");
+    }
 }
 
 async fn cmd_login(
@@ -2187,6 +2325,7 @@ async fn cmd_login(
         ca_pem: b.ca_pem,
         cmk: None,
     };
+    let server_explicit = server_override.is_some();
     if let Some(s) = server_override {
         session.server = s;
     }
@@ -2218,26 +2357,47 @@ async fn cmd_login(
         )));
     }
 
-    // A profile named on the command line is looked at before the bundle's
-    // server is contacted: a re-login to another server or CA stops here.
+    // The profile is looked at before the bundle's server is contacted, when
+    // its name is known: from `-P`, or else the existing profile named like
+    // the bundle's certificate (the client's name, which `whoami` should
+    // confirm). A re-login to another CA or identity stops here, and one to
+    // the same CA goes to the profile's own URL.
+    let early = profile_override.clone().or_else(|| {
+        let cn = session
+            .cert_pem
+            .as_deref()
+            .and_then(|c| tls::extract_cn(c).ok().flatten())?;
+        (client::local_profile_name_problem(&cn).is_none()
+            && client::Session::exists(&cn).unwrap_or(false))
+        .then_some(cn)
+    });
     let mut prior = None;
-    if let Some(p) = profile_override.as_deref() {
+    if let Some(p) = early.as_deref() {
         client::check_profile_name(p)?;
-        prior = Some(prior_profile(p, &session, replace)?);
+        prior = Some(prior_profile(p, &mut session, replace, server_explicit)?);
     }
 
     let bb = client::BlackbookClient::from_session(&session)?;
     let me = bb.whoami().await?;
     // Profile defaults to the authenticated identity's name; --profile/-P
     // (or $BLACKBOOK_PROFILE) overrides. The server's name becomes a file
-    // name, so it has to be a valid profile name.
+    // name, so it has to be a valid profile name (and, for a new profile,
+    // pass the strict rule: `prior_profile` checks that).
     let profile = match profile_override {
         Some(p) => p,
         None => {
-            if let Some(why) = client::profile_name_problem(&me.name) {
+            if let Some(why) = client::local_profile_name_problem(&me.name) {
                 return Err(AppError::Config(format!(
                     "the server calls this identity {:?}, which can't be a profile name ({why}). \
                      Choose one: `bbk -P NAME login …`.",
+                    me.name
+                )));
+            }
+            if early.as_deref().is_some_and(|e| e != me.name) {
+                return Err(AppError::Config(format!(
+                    "this bundle's certificate is for {:?}, but the server calls the identity \
+                     {:?}; not logging in. Choose the profile with `bbk -P NAME login …`.",
+                    early.unwrap_or_default(),
                     me.name
                 )));
             }
@@ -2251,7 +2411,7 @@ async fn cmd_login(
     // a fresh CMK there would orphan all prior CMK-sealed external data.
     let prior = match prior {
         Some(p) => p,
-        None => prior_profile(&profile, &session, replace)?,
+        None => prior_profile(&profile, &mut session, replace, server_explicit)?,
     };
     let choose = || {
         credstore::resolve_passphrase(None, "Choose a passphrase to protect this profile: ", true)
@@ -2348,9 +2508,21 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
                 return Ok(());
             }
             let active = client::active_profile();
+            let mut legacy = Vec::new();
             for n in names {
                 let mark = if n == active { "*" } else { " " };
                 println!("{mark} {n}");
+                if client::profile_name_problem(&n).is_some() {
+                    legacy.push(n);
+                }
+            }
+            // On stderr: the web console reads the list from stdout.
+            if !legacy.is_empty() {
+                eprintln!(
+                    "note: {} predate(s) the rule for new profile names (A-Z, a-z, 0-9, '.', \
+                     '_', '-'); such profiles still open, but `login` won't create one now.",
+                    legacy.join(", ")
+                );
             }
         }
         ProfileCmd::Use { name } => {
@@ -3642,31 +3814,8 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
 /// load), a control character, a trailing `.` or space (which Windows drops),
 /// or a Windows device name (`CON`, `nul.txt`).
 fn default_download_path(name: &str) -> Result<PathBuf> {
-    let why = if name.is_empty() {
-        Some("it is empty")
-    } else if name.contains(['/', '\\']) {
-        Some("it contains a path separator")
-    } else if name.contains(':') {
-        Some("it contains ':' (a drive or stream)")
-    } else if name.chars().any(char::is_control) {
-        Some("it contains a control character")
-    } else if name.starts_with('.') {
-        Some("it starts with '.'")
-    } else if name.ends_with(['.', ' ']) {
-        Some("it ends with '.' or a space")
-    } else if name.len() > 255 {
-        Some("it is longer than 255 bytes")
-    } else if client::is_windows_device_name(name) {
-        Some("it is a Windows device name")
-    } else {
-        // Whatever the checks above miss: it must be exactly one ordinary
-        // path component, on this platform's terms.
-        let mut parts = std::path::Path::new(name).components();
-        match (parts.next(), parts.next()) {
-            (Some(std::path::Component::Normal(n)), None) if n == name => None,
-            _ => Some("it isn't a plain file name"),
-        }
-    };
+    let why = client::file_component_problem(name)
+        .or_else(|| (name.len() > 255).then_some("it is longer than 255 bytes"));
     match why {
         None => Ok(PathBuf::from(name)),
         Some(why) => Err(AppError::Config(format!(
@@ -4297,6 +4446,12 @@ async fn cmd_client(cmd: ClientCmd) -> Result<()> {
                 "expires_at": new.expires_at,
             });
             let pretty = serde_json::to_string_pretty(&bundle)?;
+            // The bundle carries this (the admin's) profile's server URL.
+            eprintln!(
+                "The bundle names the server {} (your profile's URL). On login, a profile that \
+                 reaches the same server, with the same CA, by another URL keeps its own.",
+                session.server
+            );
             if let Some(path) = out {
                 std::fs::write(&path, &pretty)?;
                 eprintln!(

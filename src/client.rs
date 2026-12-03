@@ -71,21 +71,72 @@ pub const MAX_PROFILE_NAME_LEN: usize = 64;
 const PROFILE_NAME_RULE: &str = "1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-', \
                                  starting with a letter or digit";
 
-/// Why `name` can't be a profile name, or `None` when it can.
+/// Why `name` can't be used as one plain file name, or `None` when it can:
+/// empty; a path separator (`/` or `\`); `:` (a drive or a Windows stream); a
+/// control character; a leading `.` (so never `.`, `..` or a hidden file); a
+/// trailing `.` or space (which Windows drops, so `alice.` is `alice`); a
+/// Windows device name (`CON`, `nul.txt`); or anything else that isn't
+/// exactly one ordinary path component. The base of both profile-name tiers
+/// and of `file get`'s default output name.
+pub fn file_component_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("it is empty")
+    } else if name.contains(['/', '\\']) {
+        Some("it contains a path separator")
+    } else if name.contains(':') {
+        Some("it contains ':' (a drive or stream)")
+    } else if name.chars().any(char::is_control) {
+        Some("it contains a control character")
+    } else if name.starts_with('.') {
+        Some("it starts with '.'")
+    } else if name.ends_with(['.', ' ']) {
+        Some("it ends with '.' or a space (which Windows drops)")
+    } else if is_windows_device_name(name) {
+        Some("it is a Windows device name")
+    } else {
+        let mut parts = std::path::Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(n)), None) if n == name => None,
+            _ => Some("it isn't a plain file name"),
+        }
+    }
+}
+
+/// The longest name an existing local profile may have.
+const MAX_LOCAL_PROFILE_NAME_LEN: usize = 200;
+
+/// Why `name` can't name an existing local profile, or `None` when it can.
 ///
-/// The one rule for every place a profile name becomes part of a path: the
-/// profile itself (`~/.bbk/profiles/<name>.json`), its default domain
-/// (`domains/<name>`), key store (`share/<name>.json`), sync state and lock
-/// (`sync/<name>.json`, `.lock`) and unlock cache (`credstore::agent_*`). A
-/// name comes from `-P`, `$BLACKBOOK_PROFILE`, `~/.bbk/active`, or the server
-/// (`login` names a profile after the identity), and none of them is trusted.
-/// The server applies the same rule to new client names (`auth::create_client`),
-/// so a new client's name is always a usable profile name.
+/// The rule for *opening and using* a profile, at every place a profile name
+/// becomes part of a path: the profile itself (`~/.bbk/profiles/<name>.json`),
+/// its default domain (`domains/<name>`), key store (`share/<name>.json`),
+/// sync state and lock (`sync/<name>.json`, `.lock`) and unlock cache
+/// (`credstore::agent_*`). A name comes from `-P`, `$BLACKBOOK_PROFILE`,
+/// `~/.bbk/active`, or the server, and none of them is trusted. It must be a
+/// plain file name ([`file_component_problem`]), so no traversal, drive,
+/// device or hidden name gets through, but it may hold characters the strict
+/// rule for new names refuses (`ops@corp`), so profiles saved by older
+/// versions still open.
+pub fn local_profile_name_problem(name: &str) -> Option<String> {
+    if let Some(why) = file_component_problem(name) {
+        return Some(why.into());
+    }
+    if name.len() > MAX_LOCAL_PROFILE_NAME_LEN {
+        return Some(format!(
+            "it is longer than {MAX_LOCAL_PROFILE_NAME_LEN} bytes"
+        ));
+    }
+    None
+}
+
+/// Why `name` can't be the name of a *new* profile, or `None` when it can.
 ///
-/// A name is [`PROFILE_NAME_RULE`]: so never empty, `.`, `..`, hidden, a path
-/// (no `/`, `\` or `:`), a user domain (`~`) or a group (`@`). Nor may it be a
-/// Windows device name such as `CON` or `com1.json`, which Windows opens as a
-/// device rather than as a file.
+/// The strict rule, for a profile `login` creates (named by `-P` or by the
+/// server's `whoami`) and for new client names on the server
+/// (`auth::create_client`), so a new client's name is always a usable profile
+/// name. A name is [`PROFILE_NAME_RULE`], and also passes
+/// [`local_profile_name_problem`]: so never empty, hidden, a path, a user
+/// domain (`~`), a group (`@`), a Windows device name, or ending in `.`.
 pub fn profile_name_problem(name: &str) -> Option<String> {
     let Some(first) = name.chars().next() else {
         return Some("it is empty".into());
@@ -106,21 +157,50 @@ pub fn profile_name_problem(name: &str) -> Option<String> {
             "it contains {c:?}; only A-Z, a-z, 0-9, '.', '_' and '-' are allowed"
         ));
     }
-    if is_windows_device_name(name) {
-        return Some("it is a Windows device name".into());
-    }
-    None
+    local_profile_name_problem(name)
 }
 
-/// `name`, if it can be a profile name (see [`profile_name_problem`]);
-/// otherwise an error that says why and what a name may be.
+/// `name`, if it can name an existing local profile (see
+/// [`local_profile_name_problem`]); otherwise an error that says why.
 pub fn check_profile_name(name: &str) -> Result<&str> {
+    match local_profile_name_problem(name) {
+        None => Ok(name),
+        Some(why) => Err(ClientError::BadProfileName(format!(
+            "{name:?} can't be a profile name: {why}"
+        ))),
+    }
+}
+
+/// `name`, if it can be the name of a new profile (see
+/// [`profile_name_problem`]); otherwise an error that says why and what a
+/// name may be.
+pub fn check_new_profile_name(name: &str) -> Result<&str> {
     match profile_name_problem(name) {
         None => Ok(name),
         Some(why) => Err(ClientError::BadProfileName(format!(
-            "{name:?} can't be a profile name: {why} (a profile name is {PROFILE_NAME_RULE})"
+            "{name:?} can't be the name of a new profile: {why} (a profile name is \
+             {PROFILE_NAME_RULE})"
         ))),
     }
+}
+
+/// The name among `existing` that differs from `profile` only in case, if
+/// any. On Windows and macOS such names are the same file.
+pub fn case_twin<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+    profile: &str,
+) -> Option<&'a str> {
+    existing
+        .into_iter()
+        .find(|n| *n != profile && n.eq_ignore_ascii_case(profile))
+}
+
+/// Whether two client certificates name the same identity (their Common
+/// Name, which is the client's name). A certificate that's missing or doesn't
+/// parse matches nothing.
+pub fn same_identity(a: Option<&str>, b: Option<&str>) -> bool {
+    let cn = |pem: Option<&str>| crate::tls::extract_cn(pem?).ok().flatten();
+    matches!((cn(a), cn(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Whether Windows opens `name` as a device rather than a file: `CON`, `PRN`,
@@ -240,7 +320,7 @@ mod profile_name_tests {
             &"x".repeat(65),
         ] {
             assert!(profile_name_problem(bad).is_some(), "{bad:?}");
-            let err = check_profile_name(bad).unwrap_err().to_string();
+            let err = check_new_profile_name(bad).unwrap_err().to_string();
             // The message escapes the name, so a control character in a
             // server-supplied name never reaches the terminal raw.
             assert!(!err.contains('\n') && !err.contains('\0'), "{err:?}");
@@ -249,7 +329,7 @@ mod profile_name_tests {
 
     #[test]
     fn per_profile_paths_refuse_bad_names_before_touching_the_disk() {
-        for bad in ["../x", "a/b", "a\\b", "", "~u", "CON"] {
+        for bad in ["../x", "a/b", "a\\b", "", "..", "alice.", "C:x", "CON"] {
             assert!(
                 Session::profile_file("sync", bad, ".json").is_err(),
                 "{bad:?}"
@@ -284,6 +364,85 @@ mod profile_name_tests {
         ] {
             assert!(!is_private_domain_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn two_tiers_new_names_strict_existing_names_safe() {
+        // Names an older bbk could save: they open, but `login` won't make one.
+        for legacy in [
+            "ops@corp",
+            "Bob Smith",
+            "~alice",
+            "a+b",
+            "_x",
+            "-x",
+            "caf\u{e9}",
+        ] {
+            assert_eq!(local_profile_name_problem(legacy), None, "{legacy:?}");
+            assert!(check_profile_name(legacy).is_ok(), "{legacy:?}");
+            assert!(profile_name_problem(legacy).is_some(), "{legacy:?}");
+            assert!(check_new_profile_name(legacy).is_err(), "{legacy:?}");
+        }
+        // Both tiers block every traversal, drive, stream, device, hidden name,
+        // control character, and the trailing dot or space Windows drops.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            ".hidden",
+            "../../AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/u.cmd",
+            "..\\..\\x",
+            "a/b",
+            "a\\b",
+            "/etc",
+            "C:x",
+            "C:\\x",
+            "x:stream",
+            "\\\\server\\share",
+            "nl\n",
+            "nul\0",
+            "esc\u{1b}",
+            "alice.",
+            "alice ",
+            "alice..",
+            "CON",
+            "con.json",
+            "Com1",
+        ] {
+            assert!(local_profile_name_problem(bad).is_some(), "{bad:?}");
+            assert!(profile_name_problem(bad).is_some(), "{bad:?}");
+            assert!(Session::path_for(bad).is_err(), "{bad:?}");
+        }
+        assert!(local_profile_name_problem(&"x".repeat(200)).is_none());
+        assert!(local_profile_name_problem(&"x".repeat(201)).is_some());
+    }
+
+    #[test]
+    fn case_twins_collide() {
+        let names = ["alice", "Bob", "ops@corp"];
+        assert_eq!(case_twin(names, "Alice"), Some("alice"));
+        assert_eq!(case_twin(names, "ALICE"), Some("alice"));
+        assert_eq!(case_twin(names, "bob"), Some("Bob"));
+        assert_eq!(case_twin(names, "OPS@CORP"), Some("ops@corp"));
+        // The same name is a re-login, not a twin; a new name has none.
+        assert_eq!(case_twin(names, "alice"), None);
+        assert_eq!(case_twin(names, "carol"), None);
+    }
+
+    #[test]
+    fn identity_is_the_certificate_name() {
+        let ca = crate::tls::Ca::generate().unwrap();
+        let cert = |name: &str| {
+            crate::tls::issue_client_cert(&ca, name, 1)
+                .unwrap()
+                .cert_pem
+        };
+        let (alice, alice2, bob) = (cert("alice"), cert("alice"), cert("bob"));
+        assert!(same_identity(Some(&alice), Some(&alice2)), "rotated");
+        assert!(!same_identity(Some(&alice), Some(&bob)));
+        assert!(!same_identity(None, Some(&alice)));
+        assert!(!same_identity(Some("junk"), Some("junk")));
     }
 
     #[test]
@@ -638,7 +797,7 @@ impl Session {
                     // A file whose name isn't a valid profile name can't be
                     // opened as one, so it isn't listed.
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        if profile_name_problem(stem).is_none() {
+                        if local_profile_name_problem(stem).is_none() {
                             names.push(stem.to_string());
                         }
                     }
@@ -764,6 +923,13 @@ impl Session {
                 path: path.display().to_string(),
                 detail: e.to_string(),
             })
+    }
+
+    /// A saved profile whose name differs from `profile` only in case, if
+    /// any (see [`case_twin`]).
+    pub fn case_twin_of(profile: &str) -> Result<Option<String>> {
+        let names = Self::list_profiles()?;
+        Ok(case_twin(names.iter().map(String::as_str), profile).map(str::to_string))
     }
 
     /// Whether `profile` has been saved.
