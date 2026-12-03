@@ -587,7 +587,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `approve REQUEST_ID` | Approve someone's K-of-N request. |
 | `requests [ID] [-v]` | See requests you can act on — who can approve and who already has. |
 | `grants add GRANTEE PATTERN [...]` / `grants ls` / `grants rm ID` | Pre-authorize a reader for a category of secrets / list / revoke. |
-| `audit [-n N]` / `audit -v` / `audit --archive [...]` | **Admin.** View the log / verify the tamper-evidence chain / archive old entries. |
+| `audit [-n N]` / `audit -v` / `audit --archive [...]` | **Admin.** View the log / verify it, exiting non-zero if it was tampered with (the hash chain, the archive anchor, and the head checkpoint: catches edited, deleted or reordered entries, and truncation older than the last checkpoint, which is taken every minute and at each verify) / archive old entries. |
 | `cleanup` | **Admin.** Purge self-destructed (tombstoned) secrets and files in the current domain. |
 | `web [-b ADDR]` | Launch the local web console (default `127.0.0.1:8088`). |
 | `tunnel forward PEER ...` / `tunnel accept ...` / `tunnel ls` | Open / accept / list end-to-end-encrypted tunnels. |
@@ -626,7 +626,7 @@ Everything below is *optional reading*. Blackbook is safe without you understand
 - **Secrets at rest (on the server):** string secrets use a two-layer `AES-256-GCM` envelope (scrypt-derived, domain-separated keys); files use a random per-file key, AES-256-GCM, with the plaintext's SHA3-256 stored separately and verified on retrieval.
 - **Metadata at rest:** the database encrypts not just values but every user-supplied *identifier* — secret names, client names, domain names, permission patterns, file metadata, and audit messages — at the column level. Stable lookups go through domain-separated HMAC index columns. An attacker with full SQL access sees only opaque IDs, ciphertext, and timestamps.
 - **The master key:** derived at every boot from a provider you supply — a keyfile (kept off the data volume as a Docker secret) or a passphrase. The plaintext data-encryption key is **never written to disk**; only a salt or a wrapped blob is persisted. The server's own TLS private keys (the CA's and the server certificate's) are sealed under a key derived from the master key, as `ca.key.sealed` and `server.key.sealed`; only the certificates are plaintext. The first-run admin bundle is deleted at the admin's first login. So a copy of the data volume alone is not decryptable: it holds no usable login and can't mint certificates your clients trust. The one exception is a copy taken between the first start and the admin's first login, which still holds the bundle.
-- **The audit log:** append-only, and every row carries a keyed SHA3-256 hash chained over the previous row, so altering, deleting, or reordering any past entry is detectable (`audit --verify`). The MAC key is derived from the master key and never stored in the database. Old entries can be exported to compressed, encrypted, independently verifiable archives (`audit --archive`).
+- **The audit log:** every row carries a keyed SHA3-256 hash chained over the previous row, and `audit --verify` recomputes the chain, so editing, deleting, or reordering an entry is detectable. The ends of the chain are anchored as well. When old entries are archived and pruned, the record of where the live chain resumes carries a MAC, so a deleted prefix can't pass as an archived one. And the server keeps a MAC'd *head checkpoint* (the newest entry it has seen, and how many came before it) in its data directory, outside the database, moved forward every minute while entries are added and at each verify. So deleting the newest entries, or emptying the table, is detected too, as long as what was deleted is older than the last checkpoint. **What it can't detect:** removing entries written since the last checkpoint (up to about a minute's worth), or tampering by someone who can write both the database and the server's data volume and swaps the checkpoint for an older copy before the server restarts. A database trigger refuses updates, deletes and truncation of the audit tables except during a prune, but the database role Blackbook connects as owns those tables and can drop it; the checkpoint is what catches that. The MAC keys are derived from the master key and never stored in the database. Old entries can be exported to compressed, encrypted, independently verifiable archives (`audit --archive`).
 
 ### The key hierarchy
 
@@ -730,6 +730,7 @@ The server authenticates each connection's client certificate (Common Name + fin
 | `blackbook_access_requests` | K-of-N requests: signatories + approvers + `consumed_at` |
 | `blackbook_access_grants` | advance (pre-)approvals |
 | `blackbook_audit` | append-only event log with a `prev_hash`/`row_hash` tamper-evidence chain |
+| `blackbook_audit_anchors` | where the live audit chain resumes after a prune: the last archived id, the chain value there, the archive file, and a MAC over them |
 | `blackbook_schema_migrations` | applied schema migrations |
 
 Permission action bits: `create=1, read=2, update=4, delete=8`.
@@ -789,7 +790,8 @@ The CLI reads a few variables of its own:
     - Identities are trusted on first use: the server could substitute one for a client nobody has exchanged keys with yet.
     - A received key is held only in one profile's local store. If that store is lost, or another profile is used, the key is asked for again.
     - Rotation waits for the sealer. The server makes it due and stops the old key from going any further, but only the sealer's client can re-encrypt the item: at its next `bbk sync`, by hand, after a command with auto sync on, or from a watcher, or at its next grant or revocation. Until then, a client that lost access still holds a key that opens the stored ciphertext, though the server no longer serves that ciphertext to it.
-- **Audit verification cost is linear** in the number of *live* rows. Archival bounds that set, but a single `audit --verify` still recomputes the whole live chain; there is no incremental/checkpointed verifier yet.
+- **Audit verification cost is linear** in the number of *live* rows. Archival bounds that set, but a single `audit --verify` still recomputes the whole live chain; the head checkpoint records where the log ended, it doesn't let verification skip what came before.
+- **The audit log's tamper evidence has a window.** Someone with write access to the database can delete the entries written since the last head checkpoint (taken every minute while entries are added, and at each `audit --verify`) without trace. The checkpoint lives on the server's data volume: someone who can also write that volume can swap it for an older copy, which the running server notices but a restarted one doesn't. And the database role Blackbook connects as owns the audit tables, so it can drop the trigger that keeps them append-only. A separate owner role and a copy of the checkpoint kept off the host are planned; see the deployment guide.
 
 <!-- --8<-- [end:limitations] -->
 
@@ -815,6 +817,7 @@ src/
 ├── mcp.rs             ─ MCP server for AI agents
 ├── net_ratelimit.rs   ─ per-client rate limiter (anti-DoS)
 ├── audit_archive.rs   ─ encrypted, verifiable audit-log archives
+├── audit_integrity.rs ─ audit anchors' MACs, the head checkpoint, the append-only trigger
 ├── share_crypto.rs    ─ key shares between clients: hybrid KEM, signatures, identities
 ├── share_api.rs       ─ key-share endpoints and the hooks in store, read and grant
 ├── share_cli.rs       ─ local key store, sending and receiving keys, `bbk share`

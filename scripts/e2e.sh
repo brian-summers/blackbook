@@ -386,12 +386,29 @@ expect "the CA and server private keys are sealed, with no plaintext copy" \
         ! grep -q "PRIVATE KEY" ca.key.sealed server.key.sealed'
 expect "ca.crt stays public plaintext" \
     compose exec -T blackbook grep -q "BEGIN CERTIFICATE" /opt/blackbook/data/ca.crt
+echo "== audit tamper evidence"
+# Only the CLI: whether tampering through Postgres is caught is for the unit
+# tests of the checks; here the legitimate paths must still work end to end.
+says "audit --verify checks the head checkpoint the server wrote at startup" \
+    'audit chain OK .*checkpointed head \(row id [0-9]+\) is intact' bbk admin audit --verify
+out=$(bbk admin audit --archive --keep-last 3 --prune 2>&1) || true
+if [[ $out =~ pruned\ [1-9] ]]; then ok "a prune deletes the archived rows (the append-only trigger lets it through)"
+else bad "a prune deletes the archived rows (the append-only trigger lets it through)" "$out"; fi
+archive=$(printf '%s\n' "$out" | grep -o 'audit-[0-9]*-[0-9]*-[0-9TZ]*\.bbka' | head -n1 || true)
+says "the archive it wrote verifies" "archive '.*' OK" bbk admin audit --verify-archive "${archive:-none}"
+says "the live chain verifies from the prune's MAC'd anchor" \
+    'audit chain OK .*after the archive anchor at id [0-9]+' bbk admin audit --verify
+says "a second prune continues from the first anchor" 'pruned [1-9]' \
+    bbk admin audit --archive --keep-last 2 --prune
+says "and the chain still verifies" 'audit chain OK .*after the archive anchor' bbk admin audit --verify
 
 echo "== audit and persistence"
-expect "audit log hash chain verifies" bbk admin audit --verify
+says "audit log hash chain verifies" 'audit chain OK' bbk admin audit --verify
 compose restart blackbook >/dev/null 2>&1
 compose up -d --wait --wait-timeout 120 --no-build >/dev/null 2>&1
 same "the secret survives a server restart (master key unwrapped from the keyfile)" "$SECRET" bbk admin get e2e-db-password
+says "the audit log still verifies after a restart (the head checkpoint persisted)" \
+    'audit chain OK .*checkpointed head' bbk admin audit --verify
 
 echo
 if [ "$failures" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $failures check(s) failed"; exit 1; fi

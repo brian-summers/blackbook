@@ -148,6 +148,8 @@ pub struct DataPaths {
     pub server_cert: PathBuf,
     pub server_key: PathBuf,
     pub contents_dir: PathBuf,
+    /// The audit log's head checkpoint (see `audit_integrity`): MAC'd, 0600.
+    pub audit_head: PathBuf,
 }
 
 impl DataPaths {
@@ -167,6 +169,7 @@ impl DataPaths {
             server_cert: dir.join("server.crt"),
             server_key: dir.join("server.key"),
             contents_dir: dir.join("contents"),
+            audit_head: dir.join("audit-head.json"),
             dir,
         }
     }
