@@ -227,8 +227,8 @@ refuse "bob can't read shared-token before alice sends its key" 'Asked alice for
     bbk bob get -D e2e shared-token
 refuse "nor shared-once, and trying doesn't use up its one read" 'Asked alice for it' \
     bbk bob get -D e2e shared-once
-refuse "the server can't read it either: admin passes the ACL, but has no key" 'Asked alice for it' \
-    bbk admin get -D e2e shared-token
+refuse "the server can't read it either: admin passes the ACL, but has no key, and its role can't ask for one" \
+    '\[no_read_rule\]' bbk admin get -D e2e shared-token
 says "alice sees bob's requests" 'e2e/shared-token → bob' bbk alice share ls
 says "and that shared-once, bob being a new reader, needs a new key first" \
     'secret e2e/shared-once  \(new reader: bob\)' bbk alice share ls

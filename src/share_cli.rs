@@ -959,13 +959,45 @@ struct RotateReport {
     requests: Vec<String>,
 }
 
+/// Why a rotation's read was refused, when the user has to act on it.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadGate {
+    /// The read takes an MFA code: none was given, it was wrong or already
+    /// used, or the client hasn't enrolled.
+    Mfa,
+    /// The read takes K-of-N approval: none was asked for, or it's pending.
+    Approval,
+}
+
+/// The [`ReadGate`] an error from a rotation's read names, if any.
+fn read_gate(message: &str) -> Option<ReadGate> {
+    let has = |codes: &[&str]| codes.iter().any(|c| message.contains(c));
+    if has(&["[mfa_required]", "[mfa_failed]", "[mfa_not_enrolled]"]) {
+        Some(ReadGate::Mfa)
+    } else if has(&["[approval_pending]", "[approval_required]"]) {
+        Some(ReadGate::Approval)
+    } else {
+        None
+    }
+}
+
 /// Rotates the keys of the given items, which this client sealed.
+///
+/// After the first read refused for MFA, it tries no more in this pass: a
+/// code works once, and each further read could use up K-of-N approvals
+/// before failing the same way. It says so once.
 async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -> RotateReport {
     let mut report = RotateReport::default();
+    let mut mfa_stop: Option<String> = None;
+    let mut after_stop = 0usize;
     for r in due {
         let what = format!("'{}'", r.name);
         if let Some(why) = &r.blocked {
             report.skipped.push(format!("{what}: {why}"));
+            continue;
+        }
+        if mfa_stop.is_some() {
+            after_stop += 1;
             continue;
         }
         match crate::rotate_item(session, mfa.clone(), r).await {
@@ -973,20 +1005,30 @@ async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -
                 report.rotated.push(what);
                 report.requests.extend(ids);
             }
-            Err(AppError::Client(m))
-                if m.contains("[mfa_required]") || m.contains("[mfa_failed]") =>
-            {
-                report.skipped.push(format!(
-                    "{what}: reading it takes an MFA code; run `bbk --mfa CODE sync`"
-                ));
+            Err(e) => {
+                let m = e.to_string();
+                match read_gate(&m) {
+                    Some(ReadGate::Mfa) => mfa_stop = Some(what),
+                    Some(ReadGate::Approval) => report.skipped.push(format!(
+                        "{what}: reading it takes K-of-N approval; once you have an advance grant for it, run `bbk sync`"
+                    )),
+                    None => report.skipped.push(format!("{what}: {m}")),
+                }
             }
-            Err(AppError::Client(m)) if m.contains("[approval_pending]") => {
-                report.skipped.push(format!(
-                    "{what}: reading it takes K-of-N approval; once you have an advance grant for it, run `bbk sync`"
-                ));
-            }
-            Err(e) => report.skipped.push(format!("{what}: {e}")),
         }
+    }
+    if let Some(what) = mfa_stop {
+        let more = match after_stop {
+            0 => String::new(),
+            n => format!(
+                ", and {} until then",
+                count(n, "one more waits", "more wait")
+            ),
+        };
+        report.skipped.push(format!(
+            "{what}: reading it takes an MFA code (enroll with `bbk mfa enroll` if you haven't), \
+             so this pass rotated no more{more}; run `bbk --mfa CODE sync`"
+        ));
     }
     report
 }
@@ -1325,6 +1367,28 @@ mod tests {
         r.revoked.clear();
         r.granted = names(&["carol", "dave"]);
         assert_eq!(why(&r), "new readers: carol and dave");
+    }
+
+    #[test]
+    fn a_rotation_read_refused_for_mfa_or_approval_is_recognised() {
+        for code in ["mfa_required", "mfa_failed", "mfa_not_enrolled"] {
+            assert_eq!(
+                read_gate(&format!("api error (401): code needed [{code}]")),
+                Some(ReadGate::Mfa),
+                "{code}"
+            );
+        }
+        // The 412 without a request id says approval_required; with one
+        // that isn't approved yet, approval_pending.
+        for code in ["approval_required", "approval_pending"] {
+            assert_eq!(
+                read_gate(&format!("api error (412): needs approval [{code}]")),
+                Some(ReadGate::Approval),
+                "{code}"
+            );
+        }
+        assert_eq!(read_gate("api error (403): no [forbidden]"), None);
+        assert_eq!(read_gate("mfa_required without brackets"), None);
     }
 
     const FP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
