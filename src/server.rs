@@ -6227,6 +6227,36 @@ pub async fn tunnel_ws(
         None => return Ok(err(StatusCode::NOT_FOUND, "not_found", "no such tunnel")),
     };
 
+    // An answerer must declare that it enforces `--from` and `--allow`. Older
+    // `bbk tunnel accept` takes any offer and dials whatever the peer sends,
+    // so the relay won't connect one. The offerer needs no marker: its side
+    // never dials for the peer.
+    if !is_initiator {
+        let marker = req
+            .headers()
+            .get(crate::tunnel_relay::ACCEPTOR_HEADER)
+            .and_then(|v| v.to_str().ok());
+        if !crate::tunnel_relay::acceptor_declares_policy(marker) {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&client.id),
+                "tunnel.attach",
+                Some(&peer_name),
+                AuditStatus::Denied,
+                Some(&format!("outdated acceptor, tunnel {tunnel_id}")),
+            )
+            .await;
+            return Ok(err(
+                StatusCode::UPGRADE_REQUIRED,
+                "client_outdated",
+                "update bbk to accept tunnels; this version would dial anything the peer \
+                 asks. Then run: bbk tunnel accept --from PEER --allow HOST:PORT",
+            ));
+        }
+    }
+
     // The vouch carries this client's current certificate fingerprint. A
     // client revoked since its request authenticated has none: refuse it
     // rather than vouch an empty fingerprint.

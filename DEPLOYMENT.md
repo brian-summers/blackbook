@@ -504,6 +504,13 @@ docker-compose up -d blackbook
 docker-compose logs blackbook
 ```
 
+**Tunnel acceptors must upgrade too.** From this release the server refuses
+`bbk tunnel accept` from an older CLI (`client_outdated`), because that version
+takes any client's offer and dials any address the peer names. Update `bbk` on
+every machine that accepts tunnels, and add `--from PEER` and
+`--allow HOST:PORT` (exact destinations) to its `tunnel accept` command.
+`tunnel forward` keeps working from older versions.
+
 **Update PostgreSQL Version**:
 ```bash
 # WARNING: This requires database migration

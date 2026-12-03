@@ -1053,13 +1053,21 @@ impl BlackbookClient {
     /// Open the tunnel relay WebSocket for `tunnel_id` by upgrading the existing
     /// mTLS reqwest client — so the client cert + pinned CA come for free, the
     /// same posture as every REST call. The bearer token rides an Authorization
-    /// header set before the upgrade.
-    pub async fn tunnel_connect_ws(&self, tunnel_id: &str) -> Result<TunnelWs> {
+    /// header set before the upgrade. `acceptor` declares that this side
+    /// enforces `tunnel accept --from/--allow`; the relay refuses an answerer
+    /// that doesn't.
+    pub async fn tunnel_connect_ws(&self, tunnel_id: &str, acceptor: bool) -> Result<TunnelWs> {
         use reqwest_websocket::RequestBuilderExt as _;
         let url = format!("{}/api/v1/tunnels/{}/ws", self.server, tunnel_id);
         let mut rb = self.http.request(reqwest::Method::GET, &url);
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
+        }
+        if acceptor {
+            rb = rb.header(
+                crate::tunnel_relay::ACCEPTOR_HEADER,
+                crate::tunnel_relay::ACCEPTOR_POLICY,
+            );
         }
         let resp = rb
             .upgrade()

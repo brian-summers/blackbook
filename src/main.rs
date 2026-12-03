@@ -3404,7 +3404,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
             let tid = bb.tunnel_offer(&peer).await?;
             println!("🔌 offered tunnel {tid} to '{peer}'. Waiting for them to `tunnel accept`…");
             let mut ws = bb
-                .tunnel_connect_ws(&tid)
+                .tunnel_connect_ws(&tid, false)
                 .await
                 .map_err(|e| AppError::Client(e.to_string()))?;
             // `handshake` returns only after the peer's ECDSA signature is
@@ -3481,7 +3481,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             };
             let mut ws = bb
-                .tunnel_connect_ws(&tid)
+                .tunnel_connect_ws(&tid, true)
                 .await
                 .map_err(|e| AppError::Client(e.to_string()))?;
             let (sess, _vouch) = tunnel_client::handshake(&mut ws, &my_name, &my_cert, &my_key)

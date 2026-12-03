@@ -83,6 +83,22 @@ pub struct TunnelHub {
     inner: Arc<Mutex<HashMap<String, Tunnel>>>,
 }
 
+/// Header a `bbk tunnel accept` sends on its WebSocket upgrade to state that
+/// it enforces `--from` and `--allow`. Not a secret and not authentication:
+/// it only lets the relay turn away honest older acceptors, which take any
+/// offer and dial whatever the peer asks.
+pub const ACCEPTOR_HEADER: &str = "x-blackbook-tunnel-acceptor";
+/// The one value [`ACCEPTOR_HEADER`] may carry today. A future change to what
+/// an acceptor enforces gets a new value.
+pub const ACCEPTOR_POLICY: &str = "from-allow-v1";
+
+/// May this answerer attach? Only if it declared the acceptor policy. The
+/// offerer needs no marker: its side never dials for the peer (every version
+/// ignores OPEN frames there), so an old one is no proxy.
+pub fn acceptor_declares_policy(header: Option<&str>) -> bool {
+    header.is_some_and(|v| v.trim() == ACCEPTOR_POLICY)
+}
+
 /// How long an unattached offer lives before it's swept.
 const OFFER_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -210,6 +226,21 @@ mod tests {
         })
         .await;
         rx
+    }
+
+    #[test]
+    fn only_a_declared_acceptor_may_answer() {
+        assert!(acceptor_declares_policy(Some(ACCEPTOR_POLICY)));
+        assert!(acceptor_declares_policy(Some(" from-allow-v1 ")));
+        for bad in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("from-allow-v0"),
+            Some("FROM-ALLOW-V1"),
+        ] {
+            assert!(!acceptor_declares_policy(bad), "{bad:?}");
+        }
     }
 
     fn gone(rx: &mut mpsc::UnboundedReceiver<RelayMsg>) -> bool {
