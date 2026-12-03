@@ -104,6 +104,8 @@ enum Commands {
     /// Launch the web console — a browser front-end that drives this CLI.
     /// It serves one local page and runs your commands by re-invoking
     /// `blackbook`, so every command and flag stays in sync automatically.
+    /// It prints the address to open, carrying a per-launch token; only
+    /// requests with that token, naming that address, are served.
     Web {
         /// Address to bind (loopback by default — it's a local convenience).
         #[arg(short, long, default_value = "127.0.0.1:8088")]

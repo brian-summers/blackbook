@@ -10,7 +10,8 @@
 #   - the local server: while the `blackbook-app` container runs, the CLI uses
 #     its image and network, and reaches it at the address bundles name by
 #     default (https://127.0.0.1:8443), so `login` needs no `-s`;
-#   - for `bbk web`, the console published on http://127.0.0.1:8088.
+#   - for `bbk web`, the console published on 127.0.0.1:8088 only; open the
+#     address it prints (it carries the console's per-launch token).
 #
 # Optional settings:
 #   BBK_IMAGE    image to run (default: the local server's, else
@@ -61,7 +62,12 @@ fi
 for p in ${BBK_PUBLISH:-}; do opts+=(-p "$p"); done
 
 # `bbk web` has to listen on all interfaces inside the container to be
-# reachable through a published port; publishing on 127.0.0.1 keeps it local.
+# reachable through a published port, and stays on the server's network to
+# reach the server. Publishing on 127.0.0.1 only keeps it off other machines;
+# inside, it serves only requests that name 127.0.0.1:8088 or localhost:8088
+# (what the browser sends through the published port) and carry the token it
+# prints, so other containers on the network get nowhere. The token goes to
+# this terminal only: Docker's `none` log driver keeps it out of container logs.
 # Find the subcommand by skipping global options and their values.
 args=("$@") sub= i=0
 while [ "$i" -lt "$#" ]; do
@@ -71,10 +77,13 @@ while [ "$i" -lt "$#" ]; do
     *) sub=${args[$i]}; break ;;
   esac
 done
-if [ "$sub" = web ] && [[ " $* " != *" -b"* && " $* " != *" --bind"* ]]; then
-  opts+=(-p 127.0.0.1:8088:8088)
-  set -- "$@" --bind 0.0.0.0:8088
-  echo "bbk: web console → http://127.0.0.1:8088" >&2
+if [ "$sub" = web ]; then
+  opts+=(--log-driver none)
+  if [[ " $* " != *" -b"* && " $* " != *" --bind"* ]]; then
+    opts+=(-p 127.0.0.1:8088:8088)
+    set -- "$@" --bind 0.0.0.0:8088
+    echo "bbk: web console published on 127.0.0.1:8088 only; open the address it prints" >&2
+  fi
 fi
 
 exec docker run "${opts[@]}" "${image:-briansummers/blackbook:latest}" "$@"

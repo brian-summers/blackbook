@@ -9,7 +9,8 @@
 #   - the local server: while the `blackbook-app` container runs, the CLI uses
 #     its image and network, and reaches it at the address bundles name by
 #     default (https://127.0.0.1:8443), so `login` needs no `-s`;
-#   - for `bbk web`, the console published on http://127.0.0.1:8088.
+#   - for `bbk web`, the console published on 127.0.0.1:8088 only; open the
+#     address it prints (it carries the console's per-launch token).
 #
 # bbk.cmd runs this script for cmd.exe and for programs that can't start a
 # PowerShell script themselves, such as MCP clients.
@@ -58,7 +59,12 @@ if ($env:BBK_PUBLISH) { foreach ($p in -split $env:BBK_PUBLISH) { $opts += '-p',
 if (-not $image) { $image = 'briansummers/blackbook:latest' }
 
 # `bbk web` has to listen on all interfaces inside the container to be
-# reachable through a published port; publishing on 127.0.0.1 keeps it local.
+# reachable through a published port, and stays on the server's network to
+# reach the server. Publishing on 127.0.0.1 only keeps it off other machines;
+# inside, it serves only requests that name 127.0.0.1:8088 or localhost:8088
+# (what the browser sends through the published port) and carry the token it
+# prints, so other containers on the network get nowhere. The token goes to
+# this terminal only: Docker's `none` log driver keeps it out of container logs.
 # Find the subcommand by skipping global options and their values.
 $cmdArgs = @($args)
 $sub = $null
@@ -68,10 +74,13 @@ for ($i = 0; $i -lt $cmdArgs.Count; $i++) {
     if ($a.StartsWith('-')) { continue }
     $sub = $a; break
 }
-if ($sub -eq 'web' -and -not ($cmdArgs -match '^(-b|--bind)')) {
-    $opts += '-p', '127.0.0.1:8088:8088'
-    $cmdArgs += '--bind', '0.0.0.0:8088'
-    [Console]::Error.WriteLine('bbk: web console -> http://127.0.0.1:8088')
+if ($sub -eq 'web') {
+    $opts += '--log-driver', 'none'
+    if (-not ($cmdArgs -match '^(-b|--bind)')) {
+        $opts += '-p', '127.0.0.1:8088:8088'
+        $cmdArgs += '--bind', '0.0.0.0:8088'
+        [Console]::Error.WriteLine('bbk: web console published on 127.0.0.1:8088 only; open the address it prints')
+    }
 }
 
 # A terminal only when you're at one: not for pipeline input or output, and

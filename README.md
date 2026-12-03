@@ -212,7 +212,7 @@ With no local server, the first run pulls `briansummers/blackbook:latest` from D
 | **Remote servers** | Reached directly, the same as from a native install. |
 | **A terminal** | Attached only when you're at one, so pipes and MCP's stdin and stdout stay byte-exact. |
 | **Passphrases** | `BLACKBOOK_PASSPHRASE` and the other `BLACKBOOK_*` variables are forwarded when set, so passphrases never appear on a command line. |
-| **`bbk web`** | The console is published on `http://127.0.0.1:8088`, reachable from your machine only. |
+| **`bbk web`** | The console is published on `127.0.0.1:8088` only, so other machines can't reach it. Inside, it listens on all of the container's interfaces and joins the server's network (it has to reach the server), but it serves only requests that name `127.0.0.1:8088` or `localhost:8088` and carry its launch token, so other containers get nowhere. Open the `http://127.0.0.1:8088/#token=…` address it prints; Docker's `none` log driver keeps that token out of container logs. |
 | **Hardening** | Read-only root filesystem, every Linux capability dropped, and `no-new-privileges`. |
 
 Optional settings:
@@ -414,10 +414,19 @@ Items sealed with `--external-passphrase` are the exception: readers need the pa
 Prefer buttons to typing? `bbk web` serves a small local page that **is** the CLI — it runs your `bbk` commands for you, so every command and flag stays in sync automatically. Dark by default, with colorized output, a command history, and `Tab` completion.
 
 ```powershell
-bbk web                      # → http://127.0.0.1:8088
+bbk web                      # prints http://127.0.0.1:8088/#token=…  — open that exact address
 ```
 
-It runs as *you*, at the same trust level as your terminal, and never invokes a shell (so there's no command-injection surface). Passphrases typed into the page stay in that browser tab and are passed to commands as environment variables, never on the command line. Bind it to loopback (the default) unless you deliberately intend to expose it.
+It runs commands as *you*, so it takes them only from you:
+
+- **A key per launch.** Each start mints a random 256-bit token and prints it once, in the address to open, after the `#` (browsers never send that part to a server). The page moves it into the tab's session storage, removes it from the address bar, and sends it in a header with every request. Any request without it, except fetching the page itself, is refused. It's never accepted in a query string or a cookie, and never logged. Restart the console and it has a new key: open the newly printed address.
+- **Its own address only.** A request must name `127.0.0.1`, `localhost` or `[::1]` at the console's port, or the address you gave `-b`; a browser `Origin`, when sent, must be the console's own. Other websites can't reach it, DNS rebinding included. Everything that runs a command or returns data is a `POST`.
+- **No servers, no credential changes.** The console parses each command with the CLI's own parser and refuses `server`, `web`, `mcp`, `tunnel`, `sync --watch`, `sync --auto`, `get --wait` and `file get --wait`, `login`, `logout`, `unlock`, `passphrase`, `profile use`, `profile rm`, `domain use NAME`, `health`, `rekey-dek`, and `--database-url`. Run those in a terminal. `--help` is answered by the console itself.
+- **Files stay in its folder.** Every local path a command reads or writes (`file put`, `file get`, `-o`, `--key-file`, `--import`, `--public-key`, a `crypto` input file, …) must be relative to the directory you started `bbk web` in, with no `..`, drive letter, UNC prefix or `:`, and mustn't lead out through a link. `file get NAME` without a PATH counts NAME as that path. `-P` must be a plain profile name.
+- **Data is shown as text.** Names, values and messages are never inserted as HTML, and every response carries a strict Content-Security-Policy (no inline script or style, no framing, Trusted Types) with `nosniff`, `no-referrer` and `no-store`.
+- **Passphrases** typed into the page stay in that tab, travel in request bodies, and reach commands as environment variables, never in a URL or on a command line. No shell is ever invoked.
+
+It's plain HTTP. Keep it on loopback (the default): with `-b 192.168.1.5:8088`, the token and your passphrases cross that network unencrypted, and the console says so when it starts.
 
 <!-- --8<-- [end:web-console] -->
 
@@ -579,7 +588,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `grants add GRANTEE PATTERN [...]` / `grants ls` / `grants rm ID` | Pre-authorize a reader for a category of secrets / list / revoke. |
 | `audit [-n N]` / `audit -v` / `audit --archive [...]` | **Admin.** View the log / verify the tamper-evidence chain / archive old entries. |
 | `cleanup` | **Admin.** Purge self-destructed (tombstoned) secrets and files in the current domain. |
-| `web [-b ADDR]` | Launch the local web console (default `127.0.0.1:8088`). |
+| `web [-b ADDR]` | Launch the local web console (default `127.0.0.1:8088`). It prints the address to open, with its per-launch token. |
 | `tunnel forward PEER ...` / `tunnel accept ...` / `tunnel ls` | Open / accept / list end-to-end-encrypted tunnels. |
 | `sync [--to CLIENT] [-y] [--dry-run]` | Everything your client does to keep in step with the server: publish its share identity, rotate the keys that are due on external items you sealed, then send keys to the clients who may read them and asked. Asks first unless `-y`. |
 | `sync --watch [--every DUR]` / `sync --auto [on\|off] [--every DUR]` | Keep syncing until stopped / sync after your other commands, at most once per interval (default `1m`), or show the setting. Both act without asking. |
