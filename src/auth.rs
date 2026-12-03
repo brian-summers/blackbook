@@ -601,7 +601,7 @@ pub async fn audit(
         },
         None => None,
     };
-    let result: std::result::Result<bool, sqlx::Error> = async {
+    let result: std::result::Result<Option<i64>, sqlx::Error> = async {
         let mut tx = db.begin().await?;
         // Constant key for the audit chain's advisory lock — arbitrary, just
         // needs to be unique within Blackbook. Released on COMMIT/ROLLBACK.
@@ -653,12 +653,13 @@ pub async fn audit(
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(stored.is_some())
+        Ok(stored.map(|(id,)| id))
     }
     .await;
     match result {
-        Ok(true) => {}
-        Ok(false) => log::error!(
+        // Checked later to still be there (audit_integrity::confirm_written).
+        Ok(Some(id)) => crate::audit_integrity::note_written(id),
+        Ok(None) => log::error!(
             "AUDIT LOG TAMPERING DETECTED: the audit row (action={action}, status={status:?}) \
              was not stored; something in the database dropped the INSERT"
         ),

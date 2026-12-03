@@ -2204,6 +2204,15 @@ impl BlackbookClient {
         self.handle(resp).await
     }
 
+    /// Accept the latest archive anchor without proof (admin; audited).
+    pub async fn audit_accept_anchor(&self) -> Result<serde_json::Value> {
+        let resp = self
+            .req(reqwest::Method::POST, "/api/v1/audit/anchor/accept")
+            .send()
+            .await?;
+        self.handle(resp).await
+    }
+
     /// Archive old audit rows to a compressed, encrypted, chain-verifiable file
     /// on the server's data volume. One of `keep_last`/`before` is required.
     pub async fn audit_archive(

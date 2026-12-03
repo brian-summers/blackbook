@@ -481,6 +481,9 @@ says "the live chain verifies from the prune's MAC'd anchor" \
 says "a second prune continues from the first anchor" 'pruned [1-9]' \
     bbk admin audit --archive --keep-last 2 --prune
 says "and the chain still verifies" 'audit chain OK .*after the archive anchor' bbk admin audit --verify
+says "accept-anchor leaves an authenticated anchor alone" 'already authenticated' \
+    bbk admin audit --accept-anchor
+refuse "alice can't accept an anchor (admin only)" '\[forbidden\]' bbk alice audit --accept-anchor
 
 echo "== logs carry no names, tokens or key material"
 LOGTAG="logs-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"

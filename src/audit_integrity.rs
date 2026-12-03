@@ -145,10 +145,10 @@ pub fn authenticate_anchor(
         .ok_or("the archive anchor's final_row_hash is not 32-byte hex")?;
     let Some(mac) = a.mac.as_deref() else {
         return Err(format!(
-            "the archive anchor through id {} has no MAC. Anchors written before anchors \
-             were MAC'd are authenticated from their archive file when the server first starts \
-             without a head checkpoint; see the server log for why this one wasn't",
-            a.archived_through_id
+            "the archive anchor through id {} has no MAC, and its archive file {} hasn't \
+             proven it. Put that file back in audit-archives/ and restart the server, or \
+             accept the anchor unproven with `bbk audit --accept-anchor`",
+            a.archived_through_id, a.archive_file
         ));
     };
     let mac = hex::decode(mac.trim()).map_err(|_| "the archive anchor's MAC is not hex")?;
@@ -663,8 +663,10 @@ pub async fn latest_anchor(conn: &mut sqlx::PgConnection) -> sqlx::Result<Option
 
 enum ViewError {
     Db(sqlx::Error),
-    /// The latest anchor fails authentication.
+    /// The latest anchor fails its MAC.
     Anchor(String),
+    /// The latest anchor predates anchor MACs and hasn't been proven.
+    Unproven(String),
 }
 
 /// The database's side of the head checks, without reading every row.
@@ -676,7 +678,14 @@ async fn head_view(
     let db = ViewError::Db;
     let mut tx = snapshot(pool).await.map_err(db)?;
     let anchor = latest_anchor(&mut tx).await.map_err(db)?;
-    let start = authenticate_anchor(audit_key, anchor.as_ref()).map_err(ViewError::Anchor)?;
+    let unproven = anchor.as_ref().is_some_and(|a| a.mac.is_none());
+    let start = authenticate_anchor(audit_key, anchor.as_ref()).map_err(|e| {
+        if unproven {
+            ViewError::Unproven(e)
+        } else {
+            ViewError::Anchor(e)
+        }
+    })?;
     let (live_count, live_through_checkpoint, checkpoint_row, head_id, head_hash): (
         i64,
         i64,
@@ -733,6 +742,10 @@ pub async fn advance_head(
                 format!("database: {e}")
             }
             ViewError::Anchor(e) => tampering(e),
+            ViewError::Unproven(e) => {
+                log::error!("audit head checkpoint paused: {e}");
+                e
+            }
         })?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let Some(next) = next_checkpoint(audit_key, current.as_ref(), &view, now).map_err(tampering)?
@@ -806,6 +819,289 @@ pub async fn install_guard(pool: &sqlx::PgPool) -> sqlx::Result<()> {
         }
     }
     tx.commit().await
+}
+
+/// Write a MAC into an anchor row that has none. The guard lets the UPDATE
+/// through only because this transaction sets the maintenance setting.
+pub async fn set_anchor_mac(
+    pool: &sqlx::PgPool,
+    anchor_row_id: i64,
+    mac: &str,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config($1, 'on', true)")
+        .bind(MAINTENANCE_SETTING)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE blackbook_audit_anchors SET mac = $1 WHERE id = $2 AND mac IS NULL")
+        .bind(mac)
+        .bind(anchor_row_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+// ---------------------------------------------------------------------------
+// Watching for what the chain and the checkpoint can't see
+// ---------------------------------------------------------------------------
+//
+// The role the server connects as owns the audit tables. It can add its own
+// trigger that deletes chosen rows right after they're inserted, setting the
+// maintenance variable first (the guard can't tell that from the prune); the
+// chain then simply continues from the row before. Two checks catch that: the
+// catalog is inspected for anything attached to the audit tables besides the
+// guard, and the ids this server wrote are checked to still be there.
+
+/// Problems found while the server runs. They stay until it restarts, and
+/// make `audit --verify` and archiving fail.
+static FINDINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Ids of audit rows this server wrote since they were last confirmed present.
+static WRITTEN: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+const WRITTEN_CAP: usize = 200_000;
+
+/// Record a tampering finding: logged loudly the first time, kept until restart.
+pub fn record_finding(finding: String) {
+    let mut f = FINDINGS.lock().unwrap_or_else(|p| p.into_inner());
+    if !f.contains(&finding) {
+        log::error!("AUDIT LOG TAMPERING DETECTED: {finding}");
+        f.push(finding);
+    }
+}
+
+/// The findings recorded since the server started.
+pub fn findings() -> Vec<String> {
+    FINDINGS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// `audit()` calls this with each row id its INSERT returned, after commit.
+pub fn note_written(id: i64) {
+    let mut w = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+    if w.len() < WRITTEN_CAP {
+        w.push(id);
+    }
+}
+
+/// Of the ids this server wrote, those that should still be live (after the
+/// anchor, so not archived by a prune) but aren't in the database.
+pub fn missing_written(written: &[i64], present: &[i64], anchor_through_id: i64) -> Vec<i64> {
+    let mut missing: Vec<i64> = written
+        .iter()
+        .copied()
+        .filter(|id| *id > anchor_through_id && !present.contains(id))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+/// Check that the rows this server wrote since the last check are still in
+/// the database, and record a finding if any are gone.
+pub async fn confirm_written(pool: &sqlx::PgPool, audit_key: &[u8]) {
+    let written = std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|p| p.into_inner()));
+    if written.is_empty() {
+        return;
+    }
+    let result: sqlx::Result<(Option<AnchorRow>, Vec<i64>)> = async {
+        let mut tx = snapshot(pool).await?;
+        let anchor = latest_anchor(&mut tx).await?;
+        let present: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM blackbook_audit WHERE id = ANY($1)")
+                .bind(&written)
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok((anchor, present))
+    }
+    .await;
+    match result {
+        Ok((anchor, present)) => {
+            // Only an authenticated anchor may account for a row as archived;
+            // a forged one counts as no anchor.
+            let through =
+                authenticate_anchor(audit_key, anchor.as_ref()).map_or(0, |s| s.through_id);
+            let missing = missing_written(&written, &present, through);
+            if !missing.is_empty() {
+                record_finding(format!(
+                    "{} audit row(s) this server wrote were deleted from the database without \
+                     a prune (ids {})",
+                    missing.len(),
+                    id_list(&missing)
+                ));
+            }
+        }
+        Err(e) => {
+            log::warn!("audit: can't confirm the rows written are still there: {e}");
+            let mut w = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+            w.extend(written);
+        }
+    }
+}
+
+fn id_list(ids: &[i64]) -> String {
+    let shown: Vec<String> = ids.iter().take(10).map(i64::to_string).collect();
+    let more = if ids.len() > 10 { ", …" } else { "" };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// Missing ids in the live sequence: after the anchor and between rows, as
+/// inclusive ranges. A gap alone doesn't prove tampering: a sequence skips a
+/// value when an INSERT fails or rolls back, and up to 32 after a database
+/// crash. The rows this server wrote are checked precisely instead
+/// ([`confirm_written`]); gaps are reported so a person can compare them with
+/// the server's log.
+pub fn id_gaps(anchor_through_id: i64, ids: &[i64]) -> Vec<(i64, i64)> {
+    let mut gaps = Vec::new();
+    let mut expected = anchor_through_id + 1;
+    for &id in ids {
+        if id > expected {
+            gaps.push((expected, id - 1));
+        }
+        expected = expected.max(id + 1);
+    }
+    gaps
+}
+
+/// A trigger on an audit table, as the catalog describes it.
+#[derive(Debug, Clone)]
+pub struct TriggerInfo {
+    pub name: String,
+    /// `pg_trigger.tgenabled`: "A" fires always, "O" normally, "D" disabled.
+    pub enabled: String,
+    pub tgtype: i16,
+    pub has_when: bool,
+    /// The trigger function's source.
+    pub source: String,
+}
+
+/// What's attached to one audit table. `exists` is false if it was dropped.
+#[derive(Debug, Clone)]
+pub struct TableCatalog {
+    pub table: String,
+    pub exists: bool,
+    pub row_security: bool,
+    pub triggers: Vec<TriggerInfo>,
+    pub rules: Vec<String>,
+    pub policies: Vec<String>,
+}
+
+const AUDIT_TABLES: [&str; 2] = ["blackbook_audit", "blackbook_audit_anchors"];
+/// `tgtype` of the guard: BEFORE (2) | DELETE (8) | UPDATE (16) | TRUNCATE (32),
+/// statement-level.
+const GUARD_TGTYPE: i16 = 2 | 8 | 16 | 32;
+
+/// The guard function's body, as `pg_proc.prosrc` stores it.
+fn guard_body() -> &'static str {
+    GUARD_FUNCTION.split("$guard$").nth(1).unwrap_or("")
+}
+
+/// Everything about the audit tables' catalog entries that isn't exactly the
+/// guard: a missing, disabled or altered guard, any other trigger, any rule,
+/// any row-level security. Empty means clean.
+pub fn guard_problems(tables: &[TableCatalog]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for t in tables {
+        let table = &t.table;
+        if !t.exists {
+            problems.push(format!("the table {table} is missing"));
+            continue;
+        }
+        let guard = format!("{table}_append_only");
+        let mut guard_seen = false;
+        for trig in &t.triggers {
+            if trig.name != guard {
+                problems.push(format!("an unexpected trigger {} is on {table}", trig.name));
+                continue;
+            }
+            guard_seen = true;
+            if trig.enabled != "A"
+                || trig.tgtype != GUARD_TGTYPE
+                || trig.has_when
+                || trig.source != guard_body()
+            {
+                problems.push(format!(
+                    "the append-only trigger on {table} was disabled or altered"
+                ));
+            }
+        }
+        if !guard_seen {
+            problems.push(format!("the append-only trigger on {table} is missing"));
+        }
+        for r in &t.rules {
+            problems.push(format!("an unexpected rule {r} is on {table}"));
+        }
+        for p in &t.policies {
+            problems.push(format!("a row-level security policy {p} is on {table}"));
+        }
+        if t.row_security {
+            problems.push(format!("row-level security is enabled on {table}"));
+        }
+    }
+    problems
+}
+
+/// Read the audit tables' triggers, rules and row-level security from the
+/// catalog and record a finding for each problem. Returns the problems.
+pub async fn inspect_guard(pool: &sqlx::PgPool) -> Vec<String> {
+    let result: sqlx::Result<Vec<TableCatalog>> = async {
+        let mut out = Vec::new();
+        for table in AUDIT_TABLES {
+            let rls: Option<(bool,)> =
+                sqlx::query_as("SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass($1)")
+                    .bind(table)
+                    .fetch_optional(pool)
+                    .await?;
+            let triggers: Vec<(String, String, i16, bool, String)> = sqlx::query_as(
+                "SELECT t.tgname::text, t.tgenabled::text, t.tgtype, t.tgqual IS NOT NULL, p.prosrc
+                 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+                 WHERE t.tgrelid = to_regclass($1) AND NOT t.tgisinternal",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await?;
+            let rules: Vec<String> = sqlx::query_scalar(
+                "SELECT rulename::text FROM pg_rewrite WHERE ev_class = to_regclass($1)",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await?;
+            let policies: Vec<String> = sqlx::query_scalar(
+                "SELECT polname::text FROM pg_policy WHERE polrelid = to_regclass($1)",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await?;
+            out.push(TableCatalog {
+                table: table.to_string(),
+                exists: rls.is_some(),
+                row_security: rls.is_some_and(|(r,)| r),
+                triggers: triggers
+                    .into_iter()
+                    .map(|(name, enabled, tgtype, has_when, source)| TriggerInfo {
+                        name,
+                        enabled,
+                        tgtype,
+                        has_when,
+                        source,
+                    })
+                    .collect(),
+                rules,
+                policies,
+            });
+        }
+        Ok(out)
+    }
+    .await;
+    let problems = match result {
+        Ok(tables) => guard_problems(&tables),
+        Err(e) => vec![format!(
+            "the audit tables' catalog entries can't be read: {e}"
+        )],
+    };
+    for p in &problems {
+        record_finding(p.clone());
+    }
+    problems
 }
 
 #[cfg(test)]
@@ -1251,5 +1547,99 @@ mod tests {
         std::fs::write(&path, b"{\"v\":1}").unwrap();
         assert!(matches!(read(&path), CheckpointFile::Invalid(_)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn guard_trigger(table: &str) -> TriggerInfo {
+        TriggerInfo {
+            name: format!("{table}_append_only"),
+            enabled: "A".into(),
+            tgtype: GUARD_TGTYPE,
+            has_when: false,
+            source: guard_body().to_string(),
+        }
+    }
+
+    fn clean_tables() -> Vec<TableCatalog> {
+        AUDIT_TABLES
+            .iter()
+            .map(|t| TableCatalog {
+                table: t.to_string(),
+                exists: true,
+                row_security: false,
+                triggers: vec![guard_trigger(t)],
+                rules: vec![],
+                policies: vec![],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn guard_body_is_the_function_source() {
+        assert!(guard_body().contains("RAISE EXCEPTION"));
+        assert!(!guard_body().contains("$guard$"));
+    }
+
+    #[test]
+    fn clean_catalog_has_no_problems() {
+        assert!(guard_problems(&clean_tables()).is_empty());
+    }
+
+    #[test]
+    fn foreign_trigger_rule_policy_and_rls_are_problems() {
+        let mut t = clean_tables();
+        t[0].triggers.push(TriggerInfo {
+            name: "drop_alices_rows".into(),
+            ..guard_trigger("blackbook_audit")
+        });
+        t[0].rules.push("hide".into());
+        t[1].policies.push("only_some".into());
+        t[1].row_security = true;
+        let p = guard_problems(&t);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p[0].contains("drop_alices_rows"));
+    }
+
+    #[test]
+    fn missing_or_altered_guard_is_a_problem() {
+        let altered: [fn(&mut TriggerInfo); 4] = [
+            |g| g.enabled = "D".into(),
+            |g| g.enabled = "O".into(),
+            |g| g.tgtype = GUARD_TGTYPE & !8, // no longer fires on DELETE
+            |g| g.source = "BEGIN RETURN NULL; END".into(),
+        ];
+        for alter in altered {
+            let mut t = clean_tables();
+            alter(&mut t[0].triggers[0]);
+            assert_eq!(guard_problems(&t).len(), 1);
+        }
+        let mut when = clean_tables();
+        when[1].triggers[0].has_when = true;
+        assert_eq!(guard_problems(&when).len(), 1);
+        let mut gone = clean_tables();
+        gone[0].triggers.clear();
+        assert!(guard_problems(&gone)[0].contains("missing"));
+        let mut dropped = clean_tables();
+        dropped[1].exists = false;
+        assert!(guard_problems(&dropped)[0].contains("table blackbook_audit_anchors"));
+    }
+
+    #[test]
+    fn id_gaps_finds_missing_ranges() {
+        assert!(id_gaps(0, &[1, 2, 3]).is_empty());
+        assert!(id_gaps(10, &[11, 12]).is_empty());
+        assert!(id_gaps(0, &[]).is_empty());
+        assert_eq!(id_gaps(0, &[1, 3, 4, 8]), vec![(2, 2), (5, 7)]);
+        // Rows missing right after the anchor, or before the first row.
+        assert_eq!(id_gaps(10, &[13, 14]), vec![(11, 12)]);
+        assert_eq!(id_gaps(0, &[2]), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn missing_written_ignores_archived_and_present_rows() {
+        assert!(missing_written(&[5, 6, 7], &[5, 6, 7], 0).is_empty());
+        assert_eq!(missing_written(&[5, 6, 7, 6], &[5], 0), vec![6, 7]);
+        // Archived by a prune through id 6: only 7 should still be live.
+        assert_eq!(missing_written(&[5, 6, 7], &[], 6), vec![7]);
+        assert!(missing_written(&[5, 6], &[], 6).is_empty());
     }
 }

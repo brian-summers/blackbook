@@ -447,6 +447,13 @@ enum Commands {
         /// List archive files on the server's data volume.
         #[arg(long)]
         list_archives: bool,
+        /// Accept the latest archive anchor without proof. Only for an anchor
+        /// written before anchors carried a MAC whose archive file is lost:
+        /// until then `--verify` fails and the head checkpoint is paused.
+        /// Recorded in the audit log. Prefer restoring the archive file and
+        /// restarting the server, which proves it instead.
+        #[arg(long)]
+        accept_anchor: bool,
     },
     /// Purge tombstoned secrets (whose `max_reads` was hit and whose crypto
     /// material has already been scrubbed) in the current domain. Secrets
@@ -4816,10 +4823,29 @@ async fn cmd_audit(
     prune: bool,
     verify_archive: Option<String>,
     list_archives: bool,
+    accept_anchor: bool,
 ) -> Result<()> {
     let session = client::Session::load()?;
     let bb = build_client(&session, None, None)?;
 
+    if accept_anchor {
+        let v = bb.audit_accept_anchor().await?;
+        if v.get("accepted").and_then(|x| x.as_bool()) == Some(true) {
+            println!(
+                "accepted the archive anchor through id {} ({}) without proof; recorded in the audit log",
+                v.get("archived_through_id").and_then(|x| x.as_i64()).unwrap_or(0),
+                v.get("archive_file").and_then(|x| x.as_str()).unwrap_or("?")
+            );
+        } else {
+            println!(
+                "{}",
+                v.get("message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("nothing to accept")
+            );
+        }
+        return Ok(());
+    }
     if let Some(file) = verify_archive {
         let v = bb.audit_archive_verify(&file).await?;
         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -4922,6 +4948,24 @@ async fn cmd_audit(
         println!("audit chain OK — verified {through} row(s){from}{head}");
         if let Some(e) = v.get("head_checkpoint_error").and_then(|x| x.as_str()) {
             eprintln!("warning: the head checkpoint was not moved forward: {e}");
+        }
+        if let Some(g) = v.get("id_gaps") {
+            let ranges: Vec<String> = g
+                .get("ranges")
+                .and_then(|r| r.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| Some(format!("{}-{}", r.get(0)?, r.get(1)?)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            eprintln!(
+                "note: {} id(s) missing from the sequence ({}). A failed insert or a database \
+                 crash skips ids; a deletion leaves the same trace. Compare them with the \
+                 server log.",
+                g.get("missing").and_then(|x| x.as_i64()).unwrap_or(0),
+                ranges.join(", ")
+            );
         }
         return Ok(());
     }
@@ -5742,6 +5786,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             prune,
             verify_archive,
             list_archives,
+            accept_anchor,
         } => {
             cmd_audit(
                 limit,
@@ -5752,6 +5797,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 prune,
                 verify_archive,
                 list_archives,
+                accept_anchor,
             )
             .await?
         }
