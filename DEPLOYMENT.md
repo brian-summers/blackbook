@@ -582,7 +582,7 @@ Update `bbk` along with the server. An older one can still read and store secret
 |---|---|
 | **Two-factor** | An authenticator you added but never confirmed doesn't count any more. Confirm it with `bbk mfa verify CODE`, using the app you already have. Each code works once. Replacing an authenticator takes a code from the current one, or `bbk client mfa-reset NAME` from another admin. |
 | **K-of-N approvals** | Requests opened before the upgrade release nothing: run the read again and have it approved again. You can't approve your own read, or pre-approve yourself. |
-| **Shared external items** | Your client no longer sends keys to people you haven't confirmed, and earlier recipients need confirming once. Run `bbk sync` by hand, or `bbk share trust NAME FINGERPRINT`, after checking the fingerprint with them. Until then `--yes`, `--auto` and `--watch` leave their requests waiting. Admins need a read rule to be sent a key, like everyone else. |
+| **External items** | You can now share their keys with people who have a read rule (`bbk sync`). An item stored by an older `bbk` can be shared once its owner stores it again, e.g. with `bbk rekey NAME`. If you already shared keys using a build from `main`, confirm each recipient once: run `bbk sync` by hand, or `bbk share trust NAME FINGERPRINT`. |
 | **Tunnels** | `bbk tunnel accept` needs `--from PEER` and `--allow HOST:PORT`. |
 | **The web console** | Open the exact address `bbk web` prints. Its commands read and write files in `~/bbk-web`. |
 | **Your saved login** | Typing your passphrase unlocks one command. Run `bbk unlock` to stay unlocked, for up to 24 hours. |
