@@ -246,13 +246,15 @@ async fn guard(
         None => Err(Denied::Token),
     };
     let mut res = match verdict {
-        Ok(()) => {
-            let http_req = req.request().clone();
-            match next.call(req).await {
-                Ok(res) => res.map_into_boxed_body(),
-                Err(e) => ServiceResponse::from_err(e, http_req),
-            }
-        }
+        // No clone of the request may be alive while the router runs: actix
+        // sets the route's match info through `Rc::get_mut` and panics if
+        // the request is shared, which drops the connection. An error the
+        // inner services didn't turn into a response themselves goes to
+        // actix to render (handlers' errors already arrive as responses).
+        Ok(()) => match next.call(req).await {
+            Ok(res) => res.map_into_boxed_body(),
+            Err(e) => return Err(e),
+        },
         Err(denied) => req.into_response(denied.response()),
     };
     harden_headers(res.headers_mut());
@@ -1309,6 +1311,40 @@ mod tests {
         let dir = std::env::temp_dir();
         let real = dir.canonicalize().unwrap();
         Console::new(TOKEN, allowed_hosts(bind_host, &[8088]), dir, real)
+    }
+
+    /// Through the real middleware and router, as the server runs them: an
+    /// admitted request reaches its route (the guard once held a clone of
+    /// the request across routing, which made actix panic and drop the
+    /// connection), and the hardened headers are on the response.
+    #[actix_web::test]
+    async fn admitted_requests_reach_their_routes() {
+        use actix_web::test;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(console("127.0.0.1")))
+                .wrap(from_fn(guard))
+                .route("/", web::get().to(index))
+                .route("/api/ui/commands", web::post().to(ui_commands)),
+        )
+        .await;
+        let page = test::TestRequest::get()
+            .uri("/")
+            .insert_header(("Host", "127.0.0.1:8088"))
+            .to_request();
+        let res = test::call_service(&app, page).await;
+        assert_eq!(res.status(), 200);
+        assert!(res.headers().contains_key("content-security-policy"));
+        let api = |token: &str| {
+            test::TestRequest::post()
+                .uri("/api/ui/commands")
+                .insert_header(("Host", "127.0.0.1:8088"))
+                .insert_header(("X-Blackbook-Console-Token", token.to_string()))
+                .to_request()
+        };
+        assert_eq!(test::call_service(&app, api(TOKEN)).await.status(), 200);
+        let wrong = "f".repeat(64);
+        assert_eq!(test::call_service(&app, api(&wrong)).await.status(), 401);
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
