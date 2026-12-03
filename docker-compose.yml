@@ -177,6 +177,11 @@ services:
       # the master key), and the admin bundle until the admin's first login.
       BLACKBOOK_DATA_DIR: /opt/blackbook/data
 
+      # Who must set up two-factor authentication before doing anything else:
+      # privileged (global admins, and admins of shared domains), admins,
+      # everyone, or none.
+      BLACKBOOK_REQUIRE_MFA: ${BLACKBOOK_REQUIRE_MFA:-privileged}
+
       # Comma-separated SAN list for the server cert. Add public hostnames
       # before first boot if clients will connect by something other than
       # localhost / 127.0.0.1 / blackbook / blackbook-app.

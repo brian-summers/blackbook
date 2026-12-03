@@ -125,7 +125,9 @@ impl FromRequest for AuthenticatedClient {
         // `bbk login` calls whoami to check a bundle before it has saved it,
         // and can still fail after that (no passphrase, say). So whoami isn't
         // picking the bundle up: the next request, made once it's saved, is.
-        let picks_up_bundle = req.match_pattern().as_deref() != Some(WHOAMI_ROUTE);
+        let route = req.match_pattern();
+        let picks_up_bundle = route.as_deref() != Some(WHOAMI_ROUTE);
+        let setting_up_mfa = crate::mfa_policy::is_setup_route(route.as_deref());
 
         Box::pin(async move {
             let state =
@@ -162,6 +164,19 @@ impl FromRequest for AuthenticatedClient {
                     if picks_up_bundle {
                         crate::persistence::claim_admin_bundle(&state.db, &state.data_dir, &x.id)
                             .await;
+                    }
+                    // A client that has to have MFA sets it up before anything else.
+                    if !setting_up_mfa
+                        && crate::mfa_policy::setup_pending(&state, &x)
+                            .await
+                            .map_err(|e| actix_error::ErrorInternalServerError(e.to_string()))?
+                    {
+                        let refusal = crate::mfa_policy::refuse(&state, &x).await;
+                        return Err(actix_error::InternalError::from_response(
+                            "MFA setup",
+                            refusal,
+                        )
+                        .into());
                     }
                     Ok(x)
                 }
