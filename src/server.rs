@@ -71,9 +71,9 @@ pub struct AccessPolicy {
     /// Number of distinct signatories whose approval is required before the
     /// resource can be read. Must be 1..=signatories.len().
     pub threshold_k: i32,
-    /// Client *names* allowed to approve. The server resolves these to ids
-    /// at enforcement time so client renames don't silently invalidate
-    /// policies.
+    /// Who may approve. In a store request: client *names*. As stored with
+    /// the resource: the client ids those names resolved to at store time,
+    /// so the JSONB never holds plaintext identifiers.
     pub signatories: Vec<String>,
 }
 
@@ -496,6 +496,12 @@ impl DomainQuery {
 /// is the raw file bytes, so flags can't ride in a JSON body the way they do
 /// for secrets). Parsed alongside `DomainQuery` — each `web::Query` extractor
 /// ignores fields it doesn't declare. Mirrors the secret `put` flags + K-of-N.
+///
+/// Only flags, numbers and key ids belong here. Key material and client names
+/// ride in headers ([`UploadHeaders`]): a URL is the part of a request that
+/// ends up in logs. `signatories`, `meta` and `key_component` are declared
+/// only so that a client still sending them here is refused
+/// ([`Self::url_borne_secrets`]), never served.
 #[derive(Debug, Deserialize, Default)]
 pub struct FilePolicyQuery {
     #[serde(default)]
@@ -512,30 +518,30 @@ pub struct FilePolicyQuery {
     pub no_overwrite: Option<bool>,
     #[serde(default)]
     pub overwrite: Option<bool>,
-    /// K-of-N threshold. Requires `signatories`.
+    /// K-of-N threshold. Requires the signatories, in [`SIGNATORIES_HEADER`].
     #[serde(default)]
     pub quorum: Option<i32>,
-    /// Comma-separated client names allowed to approve.
+    /// Refused: the signatories' names now ride in [`SIGNATORIES_HEADER`].
     #[serde(default)]
     pub signatories: Option<String>,
     /// Client-side ("external") storage: the request body is already the
     /// client's ciphertext; the server stores it verbatim and keeps the
-    /// base64 `meta` (salt + wrapped DEK) alongside.
+    /// base64 meta (salt + wrapped DEK, in [`EXTERNAL_META_HEADER`]) alongside.
     #[serde(default)]
     pub external: Option<bool>,
-    /// base64 of the external meta ({salt, wrapped_dek}); required when
-    /// `external=true`.
+    /// Refused: the external meta now rides in [`EXTERNAL_META_HEADER`].
     #[serde(default)]
     pub meta: Option<String>,
     /// Phase 4 "resident" file: the ciphertext lives on the *client's* disk;
-    /// the server stores only a manifest + the client-supplied `key_component`
-    /// (the server's half of the split file key). Body is the client ciphertext
-    /// only when `server_copy=true` (an opt-in encrypted backup); otherwise the
-    /// body is discarded after hashing.
+    /// the server stores only a manifest + the client-supplied key component
+    /// (the server's half of the split file key, in [`KEY_COMPONENT_HEADER`]).
+    /// Body is the client ciphertext only when `server_copy=true` (an opt-in
+    /// encrypted backup); otherwise the body is discarded after hashing.
     #[serde(default)]
     pub resident: Option<bool>,
-    /// base64 of the server's key-component half (`Kf_s`); required when
-    /// `resident=true`. Stored wrapped under `file_dek_kek` at rest.
+    /// Refused: the server's key half (`Kf_s`) now rides in
+    /// [`KEY_COMPONENT_HEADER`]. In a URL it reached the request log in
+    /// plaintext, which undid the split-key custody.
     #[serde(default)]
     pub key_component: Option<String>,
     /// Keep an encrypted backup copy of the client ciphertext server-side.
@@ -562,24 +568,233 @@ impl FilePolicyQuery {
             no_overwrite: self.no_overwrite.unwrap_or(false),
         }
     }
-    /// Parse the K-of-N policy (threshold + signatory names), if requested.
-    fn access_policy(&self) -> std::result::Result<Option<AccessPolicy>, String> {
-        match (self.quorum, self.signatories.as_deref()) {
-            (None, None) | (None, Some("")) => Ok(None),
-            (Some(_), None) | (Some(_), Some("")) => Err("quorum requires signatories".into()),
+    /// Parse the K-of-N policy, if requested: the threshold from the query,
+    /// the signatory names from [`SIGNATORIES_HEADER`] (`signatories`).
+    fn access_policy(
+        &self,
+        signatories: Option<&[String]>,
+    ) -> std::result::Result<Option<AccessPolicy>, String> {
+        let sigs: Option<Vec<String>> = signatories.map(|s| {
+            s.iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        });
+        match (self.quorum, sigs) {
+            (None, None) => Ok(None),
             (None, Some(_)) => Err("signatories requires quorum".into()),
-            (Some(k), Some(s)) => {
-                let sigs: Vec<String> = s
-                    .split(',')
-                    .map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty())
-                    .collect();
-                Ok(Some(AccessPolicy {
-                    threshold_k: k,
-                    signatories: sigs,
-                }))
-            }
+            (Some(_), None) => Err("quorum requires signatories".into()),
+            (Some(_), Some(s)) if s.is_empty() => Err("quorum requires signatories".into()),
+            (Some(k), Some(sigs)) => Ok(Some(AccessPolicy {
+                threshold_k: k,
+                signatories: sigs,
+            })),
         }
+    }
+    /// The parameters this query carries that belong in headers: key material
+    /// and names, which an older `bbk` put in the URL. The upload refuses
+    /// them rather than read them, so a URL is never a way in for them.
+    fn url_borne_secrets(&self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if self.key_component.is_some() {
+            found.push("key_component");
+        }
+        if self.meta.is_some() {
+            found.push("meta");
+        }
+        if self.signatories.is_some() {
+            found.push("signatories");
+        }
+        found
+    }
+}
+
+/// Request header carrying a resident upload's server key half (`Kf_s`),
+/// base64. The download hands it back under the same name.
+pub(crate) const KEY_COMPONENT_HEADER: &str = "X-Blackbook-Key-Component";
+/// Request header carrying an external upload's meta (salt + wrapped data
+/// key), base64. The download hands it back under the same name.
+pub(crate) const EXTERNAL_META_HEADER: &str = "X-Blackbook-External-Meta";
+/// Request header carrying a K-of-N upload's signatory names; see
+/// [`encode_signatories_header`].
+pub(crate) const SIGNATORIES_HEADER: &str = "X-Blackbook-Signatories";
+
+/// Encode signatory names for [`SIGNATORIES_HEADER`]: base64 of a JSON array.
+/// A header value must be ASCII, and this carries any name unchanged, commas
+/// included.
+pub(crate) fn encode_signatories_header(names: &[String]) -> String {
+    use base64::Engine as _;
+    // Serializing a list of strings can't fail; an empty value would be
+    // refused by the server anyway.
+    base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(names).unwrap_or_default())
+}
+
+/// Decode [`SIGNATORIES_HEADER`]. Anything but base64 of a JSON array of
+/// strings is refused.
+fn decode_signatories_header(value: &str) -> std::result::Result<Vec<String>, String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| format!("{SIGNATORIES_HEADER} is not valid base64"))?;
+    serde_json::from_slice(&raw)
+        .map_err(|_| format!("{SIGNATORIES_HEADER} is not a JSON list of client names"))
+}
+
+/// A request header that may appear at most once. Absent is `Ok(None)`; a
+/// repeated or non-ASCII value is refused rather than guessed at.
+fn single_header<'a>(
+    headers: &'a actix_web::http::header::HeaderMap,
+    name: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    let mut values = headers.get_all(name);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(format!("{name} was sent more than once"));
+    }
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| format!("{name} is not valid ASCII"))
+}
+
+/// The parts of a file upload that ride in headers rather than the URL. No
+/// `Debug`: the key component is key material.
+#[derive(Default)]
+struct UploadHeaders {
+    key_component: Option<String>,
+    meta: Option<String>,
+    signatories: Option<Vec<String>>,
+}
+
+impl UploadHeaders {
+    fn parse(headers: &actix_web::http::header::HeaderMap) -> std::result::Result<Self, String> {
+        Ok(Self {
+            key_component: single_header(headers, KEY_COMPONENT_HEADER)?.map(str::to_string),
+            meta: single_header(headers, EXTERNAL_META_HEADER)?.map(str::to_string),
+            signatories: single_header(headers, SIGNATORIES_HEADER)?
+                .map(decode_signatories_header)
+                .transpose()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod upload_header_tests {
+    use super::*;
+    use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_static(k),
+                HeaderValue::from_bytes(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn signatories_round_trip_any_name() {
+        let sigs = names(&["alice", "bob,the,builder", "  spaced ", "émile", ""]);
+        let encoded = encode_signatories_header(&sigs);
+        assert!(encoded.is_ascii(), "a header value must be ASCII");
+        assert!(HeaderValue::from_str(&encoded).is_ok());
+        assert_eq!(decode_signatories_header(&encoded).unwrap(), sigs);
+    }
+
+    #[test]
+    fn signatories_header_refuses_anything_else() {
+        use base64::Engine as _;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        // A bare comma list, as the old query string carried it.
+        assert!(decode_signatories_header("alice,bob").is_err());
+        assert!(decode_signatories_header("").is_err());
+        assert!(decode_signatories_header(&b64("alice,bob")).is_err());
+        assert!(decode_signatories_header(&b64(r#"{"a":"b"}"#)).is_err());
+        assert!(decode_signatories_header(&b64(r#"["alice", 7]"#)).is_err());
+        assert!(decode_signatories_header(&b64("\"alice\"")).is_err());
+    }
+
+    #[test]
+    fn upload_headers_parse() {
+        let kc = "q".repeat(43) + "=";
+        let sigs = encode_signatories_header(&names(&["alice", "bob"]));
+        let h = headers(&[
+            ("x-blackbook-key-component", kc.as_bytes()),
+            ("x-blackbook-external-meta", b"bWV0YQ=="),
+            ("x-blackbook-signatories", sigs.as_bytes()),
+        ]);
+        let u = UploadHeaders::parse(&h).unwrap();
+        assert_eq!(u.key_component.as_deref(), Some(kc.as_str()));
+        assert_eq!(u.meta.as_deref(), Some("bWV0YQ=="));
+        assert_eq!(u.signatories, Some(names(&["alice", "bob"])));
+
+        let none = UploadHeaders::parse(&HeaderMap::new()).unwrap();
+        assert!(none.key_component.is_none() && none.meta.is_none() && none.signatories.is_none());
+    }
+
+    #[test]
+    fn upload_headers_refuse_repeats_and_non_ascii() {
+        let twice = headers(&[
+            ("x-blackbook-key-component", b"AAAA"),
+            ("x-blackbook-key-component", b"BBBB"),
+        ]);
+        assert!(UploadHeaders::parse(&twice).is_err());
+        let non_ascii = headers(&[("x-blackbook-external-meta", "m\u{e9}ta".as_bytes())]);
+        assert!(UploadHeaders::parse(&non_ascii).is_err());
+        let bad_sigs = headers(&[("x-blackbook-signatories", b"alice,bob")]);
+        assert!(UploadHeaders::parse(&bad_sigs).is_err());
+    }
+
+    fn query(q: &str) -> FilePolicyQuery {
+        web::Query::<FilePolicyQuery>::from_query(q)
+            .unwrap()
+            .into_inner()
+    }
+
+    #[test]
+    fn key_material_in_the_url_is_found() {
+        assert!(query("resident=true&mfa_required=true&quorum=2&key_id=k1")
+            .url_borne_secrets()
+            .is_empty());
+        assert_eq!(
+            query("resident=true&key_component=QUFBQQ%3D%3D").url_borne_secrets(),
+            vec!["key_component"]
+        );
+        // Empty still counts, and a percent-encoded name decodes to the same field.
+        assert_eq!(
+            query("key%5Fcomponent=").url_borne_secrets(),
+            vec!["key_component"]
+        );
+        assert_eq!(
+            query("external=true&meta=bWV0YQ&quorum=1&signatories=alice").url_borne_secrets(),
+            vec!["meta", "signatories"]
+        );
+    }
+
+    #[test]
+    fn access_policy_takes_signatories_from_the_header() {
+        let q = |k: Option<i32>| FilePolicyQuery {
+            quorum: k,
+            ..Default::default()
+        };
+        assert!(q(None).access_policy(None).unwrap().is_none());
+        assert!(q(Some(1)).access_policy(None).is_err());
+        assert!(q(None).access_policy(Some(&names(&["alice"]))).is_err());
+        assert!(q(Some(1)).access_policy(Some(&names(&[" ", ""]))).is_err());
+        let p = q(Some(2))
+            .access_policy(Some(&names(&[" alice ", "", "bob"])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.threshold_k, 2);
+        assert_eq!(p.signatories, names(&["alice", "bob"]));
     }
 }
 
@@ -661,6 +876,48 @@ fn actions_from_mask(mask: i32) -> Vec<String> {
         out.push("delete".into());
     }
     out
+}
+
+/// Checks a K-of-N policy in a store request: the threshold is between 1 and
+/// the number of *distinct* signatories. A repeated name is one signatory, so
+/// `--quorum 2 --signatories bob,bob` is refused here rather than stored as a
+/// quorum nobody can ever meet.
+fn invalid_policy(p: &AccessPolicy) -> Option<HttpResponse> {
+    let distinct: std::collections::HashSet<&str> =
+        p.signatories.iter().map(String::as_str).collect();
+    if distinct.is_empty() {
+        return Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "signatories list must not be empty",
+        ));
+    }
+    if p.threshold_k < 1 || (p.threshold_k as usize) > distinct.len() {
+        return Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "threshold_k must be 1..=the number of distinct signatories",
+        ));
+    }
+    None
+}
+
+/// An external item's key is rotated by its sealer, through a read that
+/// passes the item's K-of-N gate, and nobody approves their own read. So a
+/// sealer who is one of the signatories needs K *other* signatories. With
+/// fewer, the item could never be rotated, and so its key could never reach
+/// a new reader: refuse such a policy when the item is stored.
+fn unrotatable_policy(sealer: &str, ids: &[String], k: i32) -> Option<HttpResponse> {
+    let others = ids.iter().filter(|i| i.as_str() != sealer).count();
+    if ids.len() != others && (k.max(0) as usize) > others {
+        Some(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "you are one of this client-side-encrypted item's signatories, and nobody approves their own read, so you could never rotate its key for a new reader: name at least the quorum in signatories besides yourself, or lower the quorum",
+        ))
+    } else {
+        None
+    }
 }
 
 /// Extract `(threshold_k, signatory_count)` from a stored `access_policy`
@@ -1060,19 +1317,8 @@ pub async fn store_data(
         let flags_value = SqlxJson(req.flags.clone().unwrap_or_default());
         // Validate access policy if provided.
         if let Some(p) = &req.access_policy {
-            if p.threshold_k < 1 || (p.threshold_k as usize) > p.signatories.len() {
-                return Ok(err(
-                    StatusCode::BAD_REQUEST,
-                    "validation_error",
-                    "threshold_k must be 1..=signatories.len()",
-                ));
-            }
-            if p.signatories.is_empty() {
-                return Ok(err(
-                    StatusCode::BAD_REQUEST,
-                    "validation_error",
-                    "signatories list must not be empty",
-                ));
+            if let Some(resp) = invalid_policy(p) {
+                return Ok(resp);
             }
         }
         // Translate signatories (caller-supplied client *names*) into opaque
@@ -1083,14 +1329,19 @@ pub async fn store_data(
             Some(p) => {
                 let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
                 for name in &p.signatories {
-                    let row: Option<(String,)> =
-                        sqlx::query_as("SELECT id FROM blackbook_clients WHERE name_id = $1")
-                            .bind(client_name_id_hex(&state.name_index_key, name))
-                            .fetch_optional(&state.db)
-                            .await
-                            .map_err(actix_web::error::ErrorInternalServerError)?;
+                    let row: Option<(String,)> = sqlx::query_as(
+                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+                    )
+                    .bind(client_name_id_hex(&state.name_index_key, name))
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(actix_web::error::ErrorInternalServerError)?;
                     match row {
-                        Some((cid,)) => ids.push(cid),
+                        Some((cid,)) => {
+                            if !ids.contains(&cid) {
+                                ids.push(cid)
+                            }
+                        }
                         None => {
                             return Ok(err(
                                 StatusCode::BAD_REQUEST,
@@ -1098,6 +1349,11 @@ pub async fn store_data(
                                 format!("signatory '{name}' is not a known client"),
                             ))
                         }
+                    }
+                }
+                if is_external {
+                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                        return Ok(resp);
                     }
                 }
                 Some(SqlxJson(serde_json::json!({
@@ -1383,35 +1639,35 @@ pub async fn retrieve_data(
         }
     }
     let _ = read_count; // superseded by the atomic claim below
-                        // K-of-N threshold gate (live approvals ∪ advance grants).
+                        // K-of-N threshold gate (live approvals ∪ advance grants). It only
+                        // decides here; the approval is spent after the MFA gate passes, so a
+                        // read MFA refuses doesn't use up anyone's approval.
+    let mut kofn: Option<KofnRelease> = None;
     if let Some(SqlxJson(policy)) = policy_opt.as_ref() {
         let request_id_hdr = http_req
             .headers()
             .get("X-Blackbook-Request-Id")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        if let Some(resp) = threshold_gate(
+        match threshold_gate(
             &state,
             &client,
             "secret",
             &domain_id,
+            &res_id,
             &res_name,
             policy,
             request_id_hdr,
         )
         .await?
         {
-            return Ok(resp);
+            KofnVerdict::Deny(resp) => return Ok(resp),
+            KofnVerdict::Release(r) => kofn = Some(r),
         }
     }
 
     if flags.mfa_required {
-        let code = http_req
-            .headers()
-            .get("X-Blackbook-MFA")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let Some(code) = code else {
+        if let Err(denial) = mfa_check(&state, &client.id, &http_req).await? {
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -1420,42 +1676,18 @@ pub async fn retrieve_data(
                 "read",
                 Some(&res_name),
                 AuditStatus::Denied,
-                Some("missing MFA"),
+                Some(denial.audit_message()),
             )
             .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_required",
-                "this resource requires X-Blackbook-MFA <code>",
-            ));
-        };
-        let kek_bytes = state
-            .keys
-            .read()
-            .await
-            .mfa_secret_kek
-            .handle()
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let ok = auth::verify_totp(&state.db, &kek_bytes, &client.id, &code)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        if !ok {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&client.id),
-                "read",
-                Some(&res_name),
-                AuditStatus::Denied,
-                Some("MFA verification failed"),
-            )
-            .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_failed",
-                "invalid TOTP code",
-            ));
+            return Ok(mfa_denied(denial, "this resource"));
+        }
+    }
+
+    // Every gate passed: spend the K-of-N approval now, before the read is
+    // claimed, so a request consumed concurrently costs no read.
+    if let Some(r) = kofn {
+        if let Some(resp) = r.commit(&state, &client).await? {
+            return Ok(resp);
         }
     }
 
@@ -1562,7 +1794,7 @@ pub async fn retrieve_data(
             .bind(&res_id)
             .execute(&state.db)
             .await;
-        log::info!("delete_on_read consumed resource {res_name} (id {res_id})");
+        log::info!("delete_on_read consumed resource {res_id}");
         Some("consumed by delete_on_read")
     } else if reached_max {
         // Final allowed read: scrub all crypto material in place — including
@@ -1576,7 +1808,7 @@ pub async fn retrieve_data(
         .bind(&res_id)
         .execute(&state.db)
         .await;
-        log::info!("max_reads exhausted; tombstoned resource {res_name} (id {res_id})");
+        log::info!("max_reads exhausted; tombstoned resource {res_id}");
         Some("tombstoned: max_reads reached on this read")
     } else {
         None
@@ -1956,6 +2188,25 @@ pub async fn upload_file(
     pol: web::Query<FilePolicyQuery>,
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
+    // Key material and names travel in headers, never the URL, which ends up
+    // in logs. A client that still puts them in the query is refused before
+    // anything reads them.
+    let url_borne = pol.url_borne_secrets();
+    if !url_borne.is_empty() {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "client_outdated",
+            format!(
+                "this bbk sends {} in the URL, which this server refuses because URLs end up \
+                 in logs; update bbk and upload again",
+                url_borne.join(", ")
+            ),
+        ));
+    }
+    let upload_headers = match UploadHeaders::parse(req.headers()) {
+        Ok(h) => h,
+        Err(msg) => return Ok(err(StatusCode::BAD_REQUEST, "validation_error", msg)),
+    };
     let name = path.into_inner();
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return Ok(err(
@@ -2073,15 +2324,11 @@ pub async fn upload_file(
     // resource's existing policy, like secrets).
     let flags = pol.flags();
     let access_policy = pol
-        .access_policy()
+        .access_policy(upload_headers.signatories.as_deref())
         .map_err(|e| actix_web::error::ErrorBadRequest(e))?;
     if let Some(p) = &access_policy {
-        if p.threshold_k < 1 || (p.threshold_k as usize) > p.signatories.len() {
-            return Ok(err(
-                StatusCode::BAD_REQUEST,
-                "validation_error",
-                "threshold_k must be 1..=signatories.len()",
-            ));
+        if let Some(resp) = invalid_policy(p) {
+            return Ok(resp);
         }
     }
 
@@ -2097,10 +2344,27 @@ pub async fn upload_file(
     let is_resident = pol.resident.unwrap_or(false);
     let is_external = !is_resident && pol.external.unwrap_or(false);
     let want_server_copy = is_resident && pol.server_copy.unwrap_or(false);
+    // Key material is taken only for the mode that uses it, never ignored.
+    if upload_headers.key_component.is_some() && !is_resident {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            format!("{KEY_COMPONENT_HEADER} is only for a resident upload"),
+        ));
+    }
+    if upload_headers.meta.is_some() && !is_external {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            format!("{EXTERNAL_META_HEADER} is only for an external upload"),
+        ));
+    }
 
     let external_meta: Option<Vec<u8>> = if is_external {
-        let m = pol.meta.as_deref().ok_or_else(|| {
-            actix_web::error::ErrorBadRequest("external upload requires the `meta` query parameter")
+        let m = upload_headers.meta.as_deref().ok_or_else(|| {
+            actix_web::error::ErrorBadRequest(format!(
+                "external upload requires the {EXTERNAL_META_HEADER} header"
+            ))
         })?;
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -2122,10 +2386,10 @@ pub async fn upload_file(
     // so a DB thief can't read it without the server's file_dek_kek.
     let server_key_component_wrapped: Option<Vec<u8>> = if is_resident {
         use base64::Engine as _;
-        let kc_b64 = pol.key_component.as_deref().ok_or_else(|| {
-            actix_web::error::ErrorBadRequest(
-                "resident upload requires the `key_component` query parameter",
-            )
+        let kc_b64 = upload_headers.key_component.as_deref().ok_or_else(|| {
+            actix_web::error::ErrorBadRequest(format!(
+                "resident upload requires the {KEY_COMPONENT_HEADER} header"
+            ))
         })?;
         let kc = base64::engine::general_purpose::STANDARD
             .decode(kc_b64)
@@ -2374,14 +2638,19 @@ pub async fn upload_file(
             Some(p) => {
                 let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
                 for sig in &p.signatories {
-                    let row: Option<(String,)> =
-                        sqlx::query_as("SELECT id FROM blackbook_clients WHERE name_id = $1")
-                            .bind(client_name_id_hex(&state.name_index_key, sig))
-                            .fetch_optional(&mut *tx)
-                            .await
-                            .map_err(actix_web::error::ErrorInternalServerError)?;
+                    let row: Option<(String,)> = sqlx::query_as(
+                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+                    )
+                    .bind(client_name_id_hex(&state.name_index_key, sig))
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(actix_web::error::ErrorInternalServerError)?;
                     match row {
-                        Some((cid,)) => ids.push(cid),
+                        Some((cid,)) => {
+                            if !ids.contains(&cid) {
+                                ids.push(cid)
+                            }
+                        }
                         None => {
                             return Ok(err(
                                 StatusCode::BAD_REQUEST,
@@ -2389,6 +2658,11 @@ pub async fn upload_file(
                                 format!("signatory '{sig}' is not a known client"),
                             ))
                         }
+                    }
+                }
+                if is_external {
+                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                        return Ok(resp);
                     }
                 }
                 Some(SqlxJson(serde_json::json!({
@@ -2689,34 +2963,33 @@ pub async fn download_file(
     }
     let _ = read_count; // superseded by the atomic claim below
                         // K-of-N threshold gate (live approvals ∪ advance grants), kind = "file".
+                        // It only decides here; the approval is spent after the MFA gate passes.
+    let mut kofn: Option<KofnRelease> = None;
     if let Some(SqlxJson(policy)) = policy_opt.as_ref() {
         let request_id_hdr = http_req
             .headers()
             .get("X-Blackbook-Request-Id")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        if let Some(resp) = threshold_gate(
+        match threshold_gate(
             &state,
             &client,
             "file",
             &domain_id,
+            &page_id,
             &name,
             policy,
             request_id_hdr,
         )
         .await?
         {
-            return Ok(resp);
+            KofnVerdict::Deny(resp) => return Ok(resp),
+            KofnVerdict::Release(r) => kofn = Some(r),
         }
     }
     // mfa_required.
     if flags.mfa_required {
-        let code = http_req
-            .headers()
-            .get("X-Blackbook-MFA")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let Some(code) = code else {
+        if let Err(denial) = mfa_check(&state, &client.id, &http_req).await? {
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2725,42 +2998,18 @@ pub async fn download_file(
                 "file.read",
                 Some(&name),
                 AuditStatus::Denied,
-                Some("missing MFA"),
+                Some(denial.audit_message()),
             )
             .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_required",
-                "this resource requires X-Blackbook-MFA <code>",
-            ));
-        };
-        let kek_bytes = state
-            .keys
-            .read()
-            .await
-            .mfa_secret_kek
-            .handle()
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let ok = auth::verify_totp(&state.db, &kek_bytes, &client.id, &code)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        if !ok {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&client.id),
-                "file.read",
-                Some(&name),
-                AuditStatus::Denied,
-                Some("MFA verification failed"),
-            )
-            .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_failed",
-                "invalid TOTP code",
-            ));
+            return Ok(mfa_denied(denial, "this resource"));
+        }
+    }
+
+    // Every gate passed: spend the K-of-N approval now, before the read is
+    // claimed, so a request consumed concurrently costs no read.
+    if let Some(r) = kofn {
+        if let Some(resp) = r.commit(&state, &client).await? {
+            return Ok(resp);
         }
     }
 
@@ -2867,7 +3116,7 @@ pub async fn download_file(
             let _ = sqlx::query(
                 "UPDATE blackbook_pages SET server_key_component = NULL, exhausted_at = NOW() WHERE id = $1",
             ).bind(&page_id).execute(&state.db).await;
-            log::info!("max_reads exhausted; tombstoned resident file {name} (page {page_id})");
+            log::info!("max_reads exhausted; tombstoned resident file page {page_id}");
             Some("tombstoned: max_reads reached on this read")
         } else {
             None
@@ -2919,7 +3168,7 @@ pub async fn download_file(
     // `served` is what we hand back; `kek_opt` is kept only for rotate-on-read.
     let (served, kek_opt): (Vec<u8>, Option<Vec<u8>>) = if is_external {
         if stored_hash_id != expected_hash_id {
-            log::error!("stored ciphertext hash mismatch for external file {name}");
+            log::error!("stored ciphertext hash mismatch for external file page {page_id}");
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2953,7 +3202,7 @@ pub async fn download_file(
         hp.update(&plain);
         let got_hash_id = file_hash_id_hex(&state.name_index_key, &hex::encode(hp.finalize()));
         if got_hash_id != expected_hash_id {
-            log::error!("plaintext hash mismatch for {name}");
+            log::error!("plaintext hash mismatch for file page {page_id}");
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2972,7 +3221,7 @@ pub async fn download_file(
             ));
         }
         if plain.len() as i64 != plaintext_size {
-            log::error!("plaintext size mismatch for {name}");
+            log::error!("plaintext size mismatch for file page {page_id}");
             return Ok(err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "integrity_error",
@@ -2998,7 +3247,7 @@ pub async fn download_file(
             .execute(&state.db)
             .await;
         let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&storage_path)).await;
-        log::info!("delete_on_read consumed file {name} (page {page_id})");
+        log::info!("delete_on_read consumed file page {page_id}");
         Some("consumed by delete_on_read")
     } else if reached_max {
         // Tombstone: scrub the DEK + remove the blob, keep the page row (and
@@ -3008,7 +3257,7 @@ pub async fn download_file(
             "UPDATE blackbook_pages SET wrapped_dek = ''::bytea, exhausted_at = NOW() WHERE id = $1",
         ).bind(&page_id).execute(&state.db).await;
         let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&storage_path)).await;
-        log::info!("max_reads exhausted; tombstoned file {name} (page {page_id})");
+        log::info!("max_reads exhausted; tombstoned file page {page_id}");
         Some("tombstoned: max_reads reached on this read")
     } else if flags.rotate_on_read && !is_external {
         // Re-key the per-file DEK (counter already incremented by the claim).
@@ -3018,7 +3267,7 @@ pub async fn download_file(
             if let Err(e) =
                 rekey_file_dek(&state, &page_id, &content_id, &storage_path, &served, kek).await
             {
-                log::warn!("rotate_on_read re-key failed for {name}: {e}");
+                log::warn!("rotate_on_read re-key failed for file page {page_id}: {e}");
             }
         }
         Some("dek rotated on read")
@@ -3485,9 +3734,15 @@ pub async fn rotate_file(
 pub async fn create_client_endpoint(
     state: web::Data<AppState>,
     req: web::Json<CreateClientRequest>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.create", Some(&req.name)).await?
+    {
         return Ok(resp);
     }
     if req.name.trim().is_empty() {
@@ -3549,12 +3804,18 @@ pub async fn rotate_client_endpoint(
     state: web::Data<AppState>,
     path: web::Path<String>,
     body: web::Json<RotateClientRequest>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
     let name = path.into_inner();
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.rotate", Some(&name)).await?
+    {
+        return Ok(resp);
+    }
     match auth::rotate_client(
         &state.db,
         &state.ca,
@@ -3565,6 +3826,8 @@ pub async fn rotate_client_endpoint(
     .await
     {
         Ok(Some(new)) => {
+            // Tunnels authenticated with the old credentials end with them.
+            state.tunnels.close_for(&name).await;
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -3628,12 +3891,18 @@ pub async fn list_clients_endpoint(
 pub async fn revoke_client_endpoint(
     state: web::Data<AppState>,
     path: web::Path<String>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
     let name = path.into_inner();
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.revoke", Some(&name)).await?
+    {
+        return Ok(resp);
+    }
     if name == caller.name {
         return Ok(err(
             StatusCode::BAD_REQUEST,
@@ -3677,6 +3946,8 @@ pub async fn revoke_client_endpoint(
             format!("no active client named '{name}'"),
         ));
     }
+    // Its live tunnels were authenticated with the credentials just revoked.
+    state.tunnels.close_for(&name).await;
     let sharing = access_after(&state, &caller, Some(&scope), before).await?;
     audit(
         &state.db,
@@ -4399,6 +4670,9 @@ pub struct MfaEnrollResponse {
     pub secret_base32: String,
     /// Reminder string — show to the user.
     pub instructions: String,
+    /// The new secret will replace a verified one, which stays in force
+    /// until the new one is confirmed.
+    pub replaces_existing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4406,41 +4680,261 @@ pub struct MfaVerifyRequest {
     pub code: String,
 }
 
-/// Enroll the caller in TOTP. Generates a fresh secret, encrypts and stores
-/// it. The provisioning URI is returned exactly once — the caller imports it
-/// into an authenticator app, then proves possession by calling /mfa/verify.
-pub async fn mfa_enroll(
-    state: web::Data<AppState>,
-    caller: AuthenticatedClient,
-) -> Result<HttpResponse> {
-    let kek_bytes = state
+/// The key that seals clients' TOTP secrets.
+async fn mfa_kek(state: &AppState) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let kek = state
         .keys
         .read()
         .await
         .mfa_secret_kek
         .handle()
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    match auth::enroll_totp(&state.db, &kek_bytes, &caller.id, &caller.name).await {
-        Ok((uri, b32)) => {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&caller.id),
-                "mfa.enroll",
-                None,
-                AuditStatus::Ok,
-                None,
-            )
-            .await;
-            Ok(HttpResponse::Ok().json(MfaEnrollResponse {
-                provisioning_uri: uri,
-                secret_base32: b32,
-                instructions: "Import the URI (or paste the base32 secret) into an authenticator app, then call /api/v1/mfa/verify with the displayed code to confirm enrollment.".to_string(),
-            }))
-        }
-        Err(e) => Err(actix_web::error::ErrorInternalServerError(e.to_string())),
+    Ok(zeroize::Zeroizing::new(kek))
+}
+
+/// The code a request carries in `X-Blackbook-MFA`, if any.
+fn mfa_code(http_req: &actix_web::HttpRequest) -> Option<&str> {
+    http_req
+        .headers()
+        .get("X-Blackbook-MFA")
+        .and_then(|v| v.to_str().ok())
+}
+
+/// The MFA gate of every protected read or use (secrets, files, managed keys,
+/// an admin's MFA reset): the request's `X-Blackbook-MFA` must be a valid code
+/// from the client's verified authenticator, for a time step not used before.
+/// Passing uses the code up.
+pub(crate) async fn mfa_check(
+    state: &AppState,
+    client_id: &str,
+    http_req: &actix_web::HttpRequest,
+) -> Result<std::result::Result<(), auth::MfaDenial>> {
+    let Some(code) = mfa_code(http_req) else {
+        return Ok(Err(auth::MfaDenial::Missing));
+    };
+    let kek = mfa_kek(state).await?;
+    auth::check_mfa(&state.db, &kek, client_id, Some(code))
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))
+}
+
+/// The response refusing a request that failed its MFA check. `what` names
+/// what needs the code.
+pub(crate) fn mfa_denied(denial: auth::MfaDenial, what: &str) -> HttpResponse {
+    err(
+        StatusCode::UNAUTHORIZED,
+        denial.code(),
+        denial.explain(what),
+    )
+}
+
+/// Step-up for an admin's credential operations (client create, rotate and
+/// revoke, MFA reset): an admin with a verified authenticator must send a
+/// valid code from it, which this uses up. An admin without one passes as
+/// before; requiring one is a deployment decision. Returns the refusal,
+/// audited under `action`, if any.
+async fn admin_step_up(
+    state: &AppState,
+    caller: &AuthenticatedClient,
+    http_req: &actix_web::HttpRequest,
+    action: &str,
+    resource: Option<&str>,
+) -> Result<Option<HttpResponse>> {
+    let enrolled = auth::totp_is_enrolled(&state.db, &caller.id)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    if !enrolled {
+        return Ok(None);
     }
+    let Err(denial) = mfa_check(state, &caller.id, http_req).await? else {
+        return Ok(None);
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        action,
+        resource,
+        AuditStatus::Denied,
+        Some(denial.audit_message()),
+    )
+    .await;
+    Ok(Some(mfa_denied(
+        denial,
+        "you have an authenticator, so this admin operation",
+    )))
+}
+
+/// Stage a new TOTP secret for the caller. The provisioning URI is returned
+/// exactly once: the caller imports it into an authenticator app, then proves
+/// possession with /mfa/verify, which makes it the active secret. A caller
+/// that already has a verified authenticator must send a current code from it
+/// in `X-Blackbook-MFA`, so its certificate and token alone can't replace it,
+/// and the old one stays in force until /mfa/verify.
+pub async fn mfa_enroll(
+    state: web::Data<AppState>,
+    http_req: actix_web::HttpRequest,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    let kek = mfa_kek(&state).await?;
+    let outcome = auth::enroll_totp(
+        &state.db,
+        &kek,
+        &caller.id,
+        &caller.name,
+        mfa_code(&http_req),
+    )
+    .await
+    .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let ttl_min = auth::TOTP_PENDING_TTL_SECS / 60;
+    let (status, message) = match &outcome {
+        auth::EnrollOutcome::Staged {
+            replaces_active: true,
+            ..
+        } => (AuditStatus::Ok, "staged a replacement authenticator"),
+        auth::EnrollOutcome::Staged { .. } => (AuditStatus::Ok, "staged an authenticator"),
+        auth::EnrollOutcome::Denied(denial) => (AuditStatus::Denied, denial.audit_message()),
+        auth::EnrollOutcome::PendingWaiting => (AuditStatus::Denied, "enrollment pending"),
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        "mfa.enroll",
+        None,
+        status,
+        Some(message),
+    )
+    .await;
+    Ok(match outcome {
+        auth::EnrollOutcome::Staged {
+            provisioning_uri,
+            secret_base32,
+            replaces_active,
+        } => {
+            let until = if replaces_active {
+                format!(
+                    " within {ttl_min} minutes. Until then your current authenticator stays in force."
+                )
+            } else {
+                ". It isn't used until then.".to_string()
+            };
+            HttpResponse::Ok().json(MfaEnrollResponse {
+                provisioning_uri,
+                secret_base32,
+                instructions: format!(
+                    "Import the URI (or paste the base32 secret) into an authenticator app, then \
+                     confirm it with a code from it: `bbk mfa verify CODE` (POST /api/v1/mfa/verify){until}"
+                ),
+                replaces_existing: replaces_active,
+            })
+        }
+        auth::EnrollOutcome::Denied(auth::MfaDenial::Missing) => err(
+            StatusCode::UNAUTHORIZED,
+            auth::MfaDenial::Missing.code(),
+            format!(
+                "this client already has a verified authenticator. To replace it, pass a \
+                 current code from it: `bbk --mfa CODE mfa enroll`. If it's lost, an admin can \
+                 clear it with `bbk client mfa-reset {}`",
+                caller.name
+            ),
+        ),
+        auth::EnrollOutcome::Denied(denial) => mfa_denied(denial, "replacing your authenticator"),
+        auth::EnrollOutcome::PendingWaiting => err(
+            StatusCode::CONFLICT,
+            "mfa_pending",
+            format!(
+                "an authenticator you enrolled is waiting to be confirmed: run `bbk mfa verify \
+                 CODE` with a code from it. To start over instead, wait until {ttl_min} minutes \
+                 after that enrollment, or ask an admin to run `bbk client mfa-reset {}`",
+                caller.name
+            ),
+        ),
+    })
+}
+
+/// Recovery for a lost authenticator: an admin clears another client's TOTP
+/// secrets, active and pending, so it can enroll afresh. Admins can't reset
+/// their own, which would let one admin's certificate and token alone replace
+/// its authenticator; another admin must. An admin who has an authenticator
+/// must also send a current code from it. Audited, refusals included.
+pub async fn mfa_reset_endpoint(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    http_req: actix_web::HttpRequest,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    let name = path.into_inner();
+    let refused = |why: &'static str| {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&caller.id),
+            "mfa.reset",
+            Some(&name),
+            AuditStatus::Denied,
+            Some(why),
+        )
+    };
+    if let Err(resp) = require_admin(&caller) {
+        refused("admin role required").await;
+        return Ok(resp);
+    }
+    let not_found = || {
+        err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("no active client named '{name}'"),
+        )
+    };
+    let target: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(client_name_id_hex(&state.name_index_key, &name))
+    .fetch_optional(&state.db)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+    let Some((target_id,)) = target else {
+        return Ok(not_found());
+    };
+    if target_id == caller.id {
+        refused("own MFA").await;
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "self_reset",
+            "an admin can't reset their own MFA, or their certificate and token alone could \
+             replace their authenticator: another admin must do it",
+        ));
+    }
+    if let Some(resp) = admin_step_up(&state, &caller, &http_req, "mfa.reset", Some(&name)).await? {
+        return Ok(resp);
+    }
+    let Some(had) = auth::reset_totp(&state.db, &target_id)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
+    else {
+        return Ok(not_found());
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        "mfa.reset",
+        Some(&name),
+        AuditStatus::Ok,
+        Some(if had {
+            "cleared a verified authenticator"
+        } else {
+            "no verified authenticator to clear"
+        }),
+    )
+    .await;
+    Ok(HttpResponse::Ok()
+        .json(serde_json::json!({"reset": true, "name": name, "had_authenticator": had})))
 }
 
 // ---------------------------------------------------------------------------
@@ -4459,6 +4953,7 @@ pub async fn create_access_request(
     requester: &AuthenticatedClient,
     resource_kind: &str,
     domain_id: &str,
+    resource_id: &str,
     resource_name: &str,
     policy: &AccessPolicy,
 ) -> std::result::Result<AccessRequestSummary, sqlx::Error> {
@@ -4490,7 +4985,7 @@ pub async fn create_access_request(
         "SELECT id, threshold_k, approvers, created_at, expires_at
          FROM blackbook_access_requests
          WHERE requester_id = $1 AND resource_kind = $2 AND domain_id = $3
-           AND resource_name_id = $4
+           AND resource_name_id = $4 AND resource_id = $5
            AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP
          ORDER BY created_at DESC LIMIT 1",
     )
@@ -4498,6 +4993,7 @@ pub async fn create_access_request(
     .bind(resource_kind)
     .bind(domain_id)
     .bind(&resource_name_id)
+    .bind(resource_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -4547,8 +5043,8 @@ pub async fn create_access_request(
     sqlx::query(
         "INSERT INTO blackbook_access_requests
             (id, requester_id, resource_kind, domain_id, resource_name_enc,
-             resource_name_id, threshold_k, signatory_ids, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             resource_name_id, threshold_k, signatory_ids, expires_at, resource_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&requester.id)
@@ -4559,6 +5055,7 @@ pub async fn create_access_request(
     .bind(policy.threshold_k)
     .bind(SqlxJson(&ids))
     .bind(expires_at)
+    .bind(resource_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -4579,16 +5076,14 @@ pub async fn create_access_request(
     })
 }
 
-/// Atomically check & mark-consumed an access request. Returns true iff:
-///   - the request matches the resource being read,
-///   - the requester is the caller,
-///   - it's not expired or already consumed,
-///   - approvers.len() >= threshold_k.
 /// Distinct signatories who have an *active advance grant* covering this read,
 /// restricted to the resource's own signatory set. Returns `(signatory_id,
 /// grant_id)` — one usable grant per signatory. A grant counts only if it's
 /// in-window, not revoked, under its use cap, and its encrypted pattern
-/// matches the resource name.
+/// matches the resource name. A signatory's grant to themself never counts:
+/// K-of-N is a rule about other people, so nobody pre-approves their own reads.
+/// [`effective_approvers`] makes the final cut (current signatories, active
+/// clients, not the reader).
 async fn advance_approvers(
     state: &AppState,
     grantee_id: &str,
@@ -4601,6 +5096,7 @@ async fn advance_approvers(
         "SELECT id, signatory_id, pattern_enc
          FROM blackbook_access_grants
          WHERE grantee_id = $1 AND domain_id = $2 AND resource_kind = $3
+           AND signatory_id <> grantee_id
            AND revoked_at IS NULL
            AND (not_before IS NULL OR not_before <= CURRENT_TIMESTAMP)
            AND expires_at > CURRENT_TIMESTAMP
@@ -4631,6 +5127,63 @@ async fn advance_approvers(
     Ok(out)
 }
 
+/// The approvals that count toward `policy` for a read by `requester_id`.
+/// Of the candidates (the live approvers on a request, and the signatories
+/// whose advance grants cover the read), a candidate counts once, and only
+/// if it is
+///   - one of the resource's signatories *now*: the policy stored with the
+///     item is the authority, never a copy kept with a request;
+///   - not the requester: K-of-N is a rule about other people, so a reader
+///     who is also a signatory can't approve their own read;
+///   - a client that is still active (not revoked, not expired): approvals
+///     and grants from a client that lost its access stop counting with it.
+async fn effective_approvers<'a>(
+    db: &PgPool,
+    requester_id: &str,
+    policy: &AccessPolicy,
+    candidates: impl IntoIterator<Item = &'a String>,
+) -> sqlx::Result<std::collections::HashSet<String>> {
+    let sigs: std::collections::HashSet<&str> =
+        policy.signatories.iter().map(String::as_str).collect();
+    let wanted: std::collections::HashSet<String> = candidates
+        .into_iter()
+        .filter(|c| c.as_str() != requester_id && sigs.contains(c.as_str()))
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let wanted: Vec<String> = wanted.into_iter().collect();
+    let active: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients
+         WHERE id = ANY($1) AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",
+    )
+    .bind(&wanted)
+    .fetch_all(db)
+    .await?;
+    Ok(active.into_iter().map(|(id,)| id).collect())
+}
+
+/// The advance grants to spend on a read that `effective` approved: grants
+/// only fill the gap the live approvals leave, so a grant is used up only by
+/// a read it was needed for.
+fn grants_to_spend(
+    advance: &[(String, String)],
+    effective: &std::collections::HashSet<String>,
+    live: &std::collections::HashSet<String>,
+    k: i32,
+) -> Vec<String> {
+    let from_live = effective.iter().filter(|a| live.contains(*a)).count();
+    let needed = (k.max(0) as usize).saturating_sub(from_live);
+    advance
+        .iter()
+        .filter(|(sig, _)| effective.contains(sig) && !live.contains(sig))
+        .take(needed)
+        .map(|(_, gid)| gid.clone())
+        .collect()
+}
+
 /// Increment `use_count` on each named advance grant (best-effort).
 async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
     for id in grant_ids {
@@ -4646,27 +5199,125 @@ async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
     }
 }
 
+/// What the K-of-N gate decided for a read.
+enum KofnVerdict {
+    /// Refused (412 / 403): return this response.
+    Deny(HttpResponse),
+    /// Approved, but nothing spent yet. The caller runs its remaining gates
+    /// (MFA) and then [`KofnRelease::commit`], so a read another gate refuses
+    /// doesn't use up the request or anyone's advance grants.
+    Release(KofnRelease),
+}
+
+/// An approved K-of-N read, not yet spent: the request it consumes (if any),
+/// the advance grants it uses, and what to audit when it's committed.
+struct KofnRelease {
+    request_id: Option<String>,
+    grants: Vec<String>,
+    audit_action: &'static str,
+    resource_name: String,
+    note: String,
+}
+
+impl KofnRelease {
+    /// Spends the approval: marks the request consumed (only if nobody else
+    /// consumed it meanwhile) and bumps the advance grants' uses. Returns a
+    /// 412 if the request was consumed concurrently.
+    async fn commit(
+        self,
+        state: &AppState,
+        client: &AuthenticatedClient,
+    ) -> Result<Option<HttpResponse>> {
+        if let Some(rid) = &self.request_id {
+            let affected = sqlx::query(
+                "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
+            )
+            .bind(rid)
+            .execute(&state.db)
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?
+            .rows_affected();
+            if affected == 0 {
+                return Ok(Some(err(
+                    StatusCode::PRECONDITION_FAILED,
+                    "approval_pending",
+                    "request was already consumed",
+                )));
+            }
+        }
+        consume_grant_uses(&state.db, &self.grants).await;
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&client.id),
+            self.audit_action,
+            Some(&self.resource_name),
+            AuditStatus::Ok,
+            Some(&self.note),
+        )
+        .await;
+        Ok(None)
+    }
+}
+
 /// The unified K-of-N gate for a read, shared by secrets and files.
 ///
-/// Approval credit is the union of (a) distinct live approvers on an open
-/// per-request request and (b) distinct signatories with a matching advance
-/// grant. If that union reaches `threshold_k` the read proceeds; advance
-/// grants relied upon have a use consumed.
+/// The item's own stored `policy` is the authority: the threshold is its
+/// `threshold_k`, and approval credit is [`effective_approvers`] over the
+/// union of (a) the live approvers on this reader's open request *for this
+/// item* and (b) signatories with a matching advance grant.
 ///
-/// Returns `Ok(None)` to proceed with the read, or `Ok(Some(resp))` to
-/// short-circuit (412 / 404 / etc.). `request_id_hdr` carries the optional
-/// `X-Blackbook-Request-Id`.
+/// A request id from `X-Blackbook-Request-Id` releases only the read it was
+/// opened for: same requester, kind, domain, name, and the same item
+/// (`resource_id`: the secret's resource id or the file's page id), so it
+/// can't release a same-named item in another domain or an item created
+/// again under the old name. A request's stored threshold and signatories
+/// are never used to decide.
+///
+/// Deciding writes nothing but a new request: an approved read comes back as
+/// a [`KofnRelease`], committed by the caller after its other gates pass.
 async fn threshold_gate(
     state: &AppState,
     client: &AuthenticatedClient,
     kind: &str,
     domain_id: &str,
+    resource_id: &str,
     resource_name: &str,
     policy: &AccessPolicy,
     request_id_hdr: Option<String>,
-) -> Result<Option<HttpResponse>> {
+) -> Result<KofnVerdict> {
     let k = policy.threshold_k;
     let audit_action = if kind == "file" { "file.read" } else { "read" };
+    let release = |request_id: Option<String>, grants: Vec<String>, note: String| {
+        KofnVerdict::Release(KofnRelease {
+            request_id,
+            grants,
+            audit_action,
+            resource_name: resource_name.to_string(),
+            note,
+        })
+    };
+    // The store path only writes 1..=signatories. A stored policy outside
+    // that was changed behind the server's back; it is not "no gate".
+    if k < 1 || policy.signatories.is_empty() {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&client.id),
+            audit_action,
+            Some(resource_name),
+            AuditStatus::Denied,
+            Some("malformed K-of-N policy"),
+        )
+        .await;
+        return Ok(KofnVerdict::Deny(err(
+            StatusCode::FORBIDDEN,
+            "invalid_policy",
+            "this resource's approval policy is malformed; an administrator must store it again",
+        )));
+    }
     let advance = advance_approvers(
         state,
         &client.id,
@@ -4677,38 +5328,53 @@ async fn threshold_gate(
     )
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
+    let resource_name_id = name_id_hex(&state.name_index_key, domain_id, resource_name);
 
     match request_id_hdr {
         Some(rid) => {
-            let row: Option<(String, String, Vec<u8>, i32, SqlxJson<Vec<String>>, chrono::NaiveDateTime, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-                "SELECT requester_id, resource_kind, resource_name_enc, threshold_k, approvers, expires_at, consumed_at
+            let row: Option<(
+                String,
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                SqlxJson<Vec<String>>,
+                chrono::NaiveDateTime,
+                Option<chrono::NaiveDateTime>,
+            )> = sqlx::query_as(
+                "SELECT requester_id, resource_kind, domain_id, resource_name_id, resource_id,
+                        approvers, expires_at, consumed_at
                  FROM blackbook_access_requests WHERE id = $1",
-            ).bind(&rid).fetch_optional(&state.db).await
+            )
+            .bind(&rid)
+            .fetch_optional(&state.db)
+            .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
             let Some((
                 requester_id,
                 rkind,
-                rname_enc,
-                tk,
+                rdomain,
+                rname_id,
+                rresource,
                 SqlxJson(approvers),
                 expires_at,
                 consumed_at,
             )) = row
             else {
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
                     "request is not yet fully approved (or expired/consumed)",
                 )));
             };
-            let rname = aead_open(&rname_enc, &state.metadata_enc_key)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
+            // Bound to this exact read. A request with no recorded item
+            // (opened before requests were bound) releases nothing.
             let valid = consumed_at.is_none()
                 && requester_id == client.id
                 && rkind == kind
-                && rname == resource_name
+                && rdomain.as_deref() == Some(domain_id)
+                && rname_id == resource_name_id
+                && rresource.as_deref() == Some(resource_id)
                 && expires_at > chrono::Utc::now().naive_utc();
             if !valid {
                 audit(
@@ -4719,26 +5385,27 @@ async fn threshold_gate(
                     audit_action,
                     Some(resource_name),
                     AuditStatus::Denied,
-                    Some("approval request not ready"),
+                    Some(&format!(
+                        "approval request {rid} is not for this read, or is not ready"
+                    )),
                 )
                 .await;
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
-                    "request is not yet fully approved (or expired/consumed)",
+                    "request is not yet fully approved (or expired/consumed), or was opened for a different item",
                 )));
             }
-            let mut approver_set: std::collections::HashSet<String> =
-                approvers.into_iter().collect();
-            let advance_used: Vec<String> = advance
-                .iter()
-                .filter(|(sig, _)| !approver_set.contains(sig))
-                .map(|(_, gid)| gid.clone())
-                .collect();
-            for (sig, _) in &advance {
-                approver_set.insert(sig.clone());
-            }
-            if (approver_set.len() as i32) < tk {
+            let live: std::collections::HashSet<String> = approvers.into_iter().collect();
+            let effective = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                live.iter().chain(advance.iter().map(|(sig, _)| sig)),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (effective.len() as i32) < k {
                 audit(
                     &state.db,
                     &state.audit_hmac_key,
@@ -4747,53 +5414,43 @@ async fn threshold_gate(
                     audit_action,
                     Some(resource_name),
                     AuditStatus::Denied,
-                    Some("approval request not ready"),
+                    Some(&format!(
+                        "approval request {rid} not ready ({}/{k})",
+                        effective.len()
+                    )),
                 )
                 .await;
-                return Ok(Some(err(
+                return Ok(KofnVerdict::Deny(err(
                     StatusCode::PRECONDITION_FAILED,
                     "approval_pending",
                     "request is not yet fully approved (or expired/consumed)",
                 )));
             }
-            let affected = sqlx::query(
-                "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
-            ).bind(&rid).execute(&state.db).await
-            .map_err(actix_web::error::ErrorInternalServerError)?.rows_affected();
-            if affected == 0 {
-                return Ok(Some(err(
-                    StatusCode::PRECONDITION_FAILED,
-                    "approval_pending",
-                    "request was already consumed",
-                )));
-            }
-            consume_grant_uses(&state.db, &advance_used).await;
-            Ok(None)
+            let note = format!("approved via request {rid} ({}/{k})", effective.len());
+            let grants = grants_to_spend(&advance, &effective, &live, k);
+            Ok(release(Some(rid), grants, note))
         }
         None => {
             // Advance grants alone satisfy the threshold → no request, no wait.
-            if (advance.len() as i32) >= k {
-                let used: Vec<String> = advance
-                    .iter()
-                    .take(k as usize)
-                    .map(|(_, g)| g.clone())
-                    .collect();
-                consume_grant_uses(&state.db, &used).await;
-                audit(
-                    &state.db,
-                    &state.audit_hmac_key,
-                    &state.metadata_enc_key,
-                    Some(&client.id),
-                    audit_action,
-                    Some(resource_name),
-                    AuditStatus::Ok,
-                    Some("approved via advance grants"),
-                )
-                .await;
-                return Ok(None);
+            let no_live = std::collections::HashSet::new();
+            let from_grants = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                advance.iter().map(|(sig, _)| sig),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (from_grants.len() as i32) >= k {
+                let grants = grants_to_spend(&advance, &from_grants, &no_live, k);
+                return Ok(release(
+                    None,
+                    grants,
+                    "approved via advance grants".to_string(),
+                ));
             }
-            // Otherwise find-or-create the live request; advance grants give
-            // partial credit toward its threshold.
+            // Otherwise find-or-create this reader's live request for this
+            // item; advance grants give partial credit toward its threshold.
             let req = match create_access_request(
                 &state.db,
                 &state.metadata_enc_key,
@@ -4801,6 +5458,7 @@ async fn threshold_gate(
                 client,
                 kind,
                 domain_id,
+                resource_id,
                 resource_name,
                 policy,
             )
@@ -4815,47 +5473,23 @@ async fn threshold_gate(
                     .fetch_one(&state.db)
                     .await
                     .map_err(actix_web::error::ErrorInternalServerError)?;
-            let mut set: std::collections::HashSet<String> =
-                approver_ids.0 .0.into_iter().collect();
-            let advance_used: Vec<String> = advance
-                .iter()
-                .filter(|(sig, _)| !set.contains(sig))
-                .map(|(_, gid)| gid.clone())
-                .collect();
-            for (sig, _) in &advance {
-                set.insert(sig.clone());
+            let live: std::collections::HashSet<String> = approver_ids.0 .0.into_iter().collect();
+            let effective = effective_approvers(
+                &state.db,
+                &client.id,
+                policy,
+                live.iter().chain(advance.iter().map(|(sig, _)| sig)),
+            )
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+            if (effective.len() as i32) >= k {
+                let note = format!("approved via request {} ({}/{k})", req.id, effective.len());
+                let grants = grants_to_spend(&advance, &effective, &live, k);
+                return Ok(release(Some(req.id), grants, note));
             }
-            if (set.len() as i32) >= k {
-                let affected = sqlx::query(
-                    "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
-                ).bind(&req.id).execute(&state.db).await
-                .map_err(actix_web::error::ErrorInternalServerError)?.rows_affected();
-                if affected > 0 {
-                    consume_grant_uses(&state.db, &advance_used).await;
-                    audit(
-                        &state.db,
-                        &state.audit_hmac_key,
-                        &state.metadata_enc_key,
-                        Some(&client.id),
-                        audit_action,
-                        Some(resource_name),
-                        AuditStatus::Ok,
-                        Some("approved via advance grants + live approvals"),
-                    )
-                    .await;
-                    return Ok(None);
-                }
-            }
-            let effective = set.len();
-            let message = if (effective as i32) >= k {
-                format!(
-                    "request {} is approved ({}/{}) — retry with --request-id {}",
-                    req.id, effective, k, req.id
-                )
-            } else {
-                format!("threshold {} of {} required — request {} has {} approval(s) (incl. advance grants); approvers run `blackbook approve {}`",
-                        k, policy.signatories.len(), req.id, effective, req.id)
-            };
+            let effective = effective.len();
+            let message = format!("threshold {} of {} required — request {} has {} approval(s) (incl. advance grants); approvers run `blackbook approve {}`",
+                        k, policy.signatories.len(), req.id, effective, req.id);
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -4870,7 +5504,7 @@ async fn threshold_gate(
                 )),
             )
             .await;
-            Ok(Some(
+            Ok(KofnVerdict::Deny(
                 HttpResponse::build(StatusCode::PRECONDITION_FAILED).json(serde_json::json!({
                     "error": "approval_required",
                     "message": message,
@@ -4898,22 +5532,49 @@ pub async fn approve_access_request(
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
     let row: Option<(
+        String,
         SqlxJson<Vec<String>>,
         SqlxJson<Vec<String>>,
         chrono::NaiveDateTime,
         Option<chrono::NaiveDateTime>,
     )> = sqlx::query_as(
-        "SELECT signatory_ids, approvers, expires_at, consumed_at
+        "SELECT requester_id, signatory_ids, approvers, expires_at, consumed_at
          FROM blackbook_access_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(&request_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
-    let Some((SqlxJson(signatories), SqlxJson(mut approvers), expires_at, consumed_at)) = row
+    let Some((
+        requester_id,
+        SqlxJson(signatories),
+        SqlxJson(mut approvers),
+        expires_at,
+        consumed_at,
+    )) = row
     else {
         return Ok(err(StatusCode::NOT_FOUND, "not_found", "no such request"));
     };
+    // K-of-N is a rule about other people: a reader who is also a signatory
+    // can't approve their own read. (The gate wouldn't count it either.)
+    if requester_id == caller.id {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&caller.id),
+            "approval",
+            Some(&request_id),
+            AuditStatus::Denied,
+            Some("own request"),
+        )
+        .await;
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "you can't approve your own request: it needs approval from other signatories",
+        ));
+    }
     if consumed_at.is_some() {
         return Ok(err(
             StatusCode::CONFLICT,
@@ -5270,6 +5931,15 @@ pub async fn create_access_grant(
             format!("'{}' is not a known client", body.grantee),
         ));
     };
+    // An advance grant is a signatory's approval of *someone else's* reads.
+    // The gate never counts a grant to oneself; refuse to create one.
+    if grantee_id == caller.id {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "a signatory can't pre-approve their own reads; K-of-N needs other people",
+        ));
+    }
     // Resolve expiry: explicit RFC3339 wins, else now + ttl_hours. Required.
     let expires_at = match (&body.expires_at, body.ttl_hours) {
         (Some(s), _) => chrono::DateTime::parse_from_rfc3339(s)
@@ -5462,21 +6132,25 @@ pub async fn revoke_access_grant(
     Ok(HttpResponse::Ok().json(serde_json::json!({"revoked": true, "id": id})))
 }
 
+/// Confirm an authenticator with a code from it. With a secret staged by
+/// /mfa/enroll, a valid code from that one makes it the active secret; with
+/// none, the code is checked against the active one. Either way the code is
+/// used up, as at a gate.
 pub async fn mfa_verify(
     state: web::Data<AppState>,
     req: web::Json<MfaVerifyRequest>,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
-    let kek_bytes = state
-        .keys
-        .read()
-        .await
-        .mfa_secret_kek
-        .handle()
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    let ok = auth::verify_totp(&state.db, &kek_bytes, &caller.id, &req.code)
+    let kek = mfa_kek(&state).await?;
+    let outcome = auth::verify_totp(&state.db, &kek, &caller.id, &req.code)
         .await
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let (status, message) = match &outcome {
+        auth::VerifyOutcome::Activated => (AuditStatus::Ok, Some("activated")),
+        auth::VerifyOutcome::Confirmed => (AuditStatus::Ok, None),
+        auth::VerifyOutcome::PendingExpired => (AuditStatus::Denied, Some("enrollment expired")),
+        auth::VerifyOutcome::Denied(denial) => (AuditStatus::Denied, Some(denial.audit_message())),
+    };
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -5484,23 +6158,34 @@ pub async fn mfa_verify(
         Some(&caller.id),
         "mfa.verify",
         None,
-        if ok {
-            AuditStatus::Ok
-        } else {
-            AuditStatus::Denied
-        },
-        None,
+        status,
+        message,
     )
     .await;
-    if ok {
-        Ok(HttpResponse::Ok().json(serde_json::json!({"verified": true})))
-    } else {
-        Ok(err(
-            StatusCode::UNAUTHORIZED,
-            "mfa_failed",
-            "invalid TOTP code",
-        ))
-    }
+    Ok(match outcome {
+        auth::VerifyOutcome::Activated => {
+            HttpResponse::Ok().json(serde_json::json!({"verified": true, "activated": true}))
+        }
+        auth::VerifyOutcome::Confirmed => {
+            HttpResponse::Ok().json(serde_json::json!({"verified": true, "activated": false}))
+        }
+        auth::VerifyOutcome::PendingExpired => err(
+            StatusCode::CONFLICT,
+            "mfa_pending_expired",
+            format!(
+                "the authenticator `mfa enroll` staged wasn't confirmed within {} minutes, so \
+                 it won't replace your current one, which stays in force. Start again with \
+                 `bbk --mfa CODE mfa enroll`",
+                auth::TOTP_PENDING_TTL_SECS / 60
+            ),
+        ),
+        auth::VerifyOutcome::Denied(auth::MfaDenial::NotEnrolled) => err(
+            StatusCode::CONFLICT,
+            auth::MfaDenial::NotEnrolled.code(),
+            "nothing to verify: run `bbk mfa enroll` first",
+        ),
+        auth::VerifyOutcome::Denied(denial) => mfa_denied(denial, "verifying"),
+    })
 }
 
 pub async fn list_domain_members(
@@ -5609,46 +6294,159 @@ pub async fn list_audit(
     Ok(HttpResponse::Ok().json(serde_json::json!({"entries": items, "count": items.len()})))
 }
 
-/// Recompute the audit hash chain from the genesis row forward and report
-/// the first row (if any) whose stored `row_hash` disagrees with the
-/// recomputed value — i.e. the earliest point at which the log was tampered,
-/// truncated, or reordered. Admin only.
-pub async fn verify_audit(
-    state: web::Data<AppState>,
-    caller: AuthenticatedClient,
-) -> Result<HttpResponse> {
-    if let Err(resp) = require_admin(&caller) {
-        return Ok(resp);
-    }
-    let rows: Vec<(
-        i64,
-        chrono::NaiveDateTime,
-        Option<String>,
-        String,
-        Option<Vec<u8>>,
-        String,
-        Option<Vec<u8>>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
-             FROM blackbook_audit ORDER BY id ASC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(actix_web::error::ErrorInternalServerError)?;
+use crate::audit_integrity;
 
+/// One `blackbook_audit` row as stored: id, ts, client_id, action,
+/// resource_enc, status, message_enc, prev_hash, row_hash.
+type AuditDbRow = (
+    i64,
+    chrono::NaiveDateTime,
+    Option<String>,
+    String,
+    Option<Vec<u8>>,
+    String,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The latest archive anchor and every live audit row, from one snapshot.
+async fn audit_snapshot(
+    db: &PgPool,
+) -> sqlx::Result<(Option<audit_integrity::AnchorRow>, Vec<AuditDbRow>)> {
+    let mut tx = audit_integrity::snapshot(db).await?;
+    let anchor = audit_integrity::latest_anchor(&mut tx).await?;
+    let rows: Vec<AuditDbRow> = sqlx::query_as(
+        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
+         FROM blackbook_audit ORDER BY id ASC",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((anchor, rows))
+}
+
+/// The head checkpoint file under the data directory.
+fn audit_head_path(state: &AppState) -> PathBuf {
+    crate::persistence::DataPaths::under(&state.data_dir).audit_head
+}
+
+/// The outcome of [`check_audit_log`].
+struct AuditCheck {
+    verified: i64,
+    /// Where the live chain starts, once the anchor is authenticated.
+    start: Option<audit_integrity::ChainStart>,
+    /// The head checkpoint checked against, if there is one yet.
+    checkpoint: Option<audit_integrity::HeadCheckpoint>,
+    /// `None` if the log verifies; else the first bad row (if it's a row) and why.
+    failure: Option<(Option<i64>, String)>,
+    /// Ranges of ids missing from the live sequence (reported, not failed on:
+    /// see `audit_integrity::id_gaps`).
+    gaps: Vec<(i64, i64)>,
+}
+
+impl AuditCheck {
+    fn fail(mut self, id: Option<i64>, why: impl Into<String>) -> Self {
+        self.failure = Some((id, why.into()));
+        self
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "ok": self.failure.is_none(), "verified_through": self.verified,
+        });
+        if let Some((id, why)) = &self.failure {
+            if let Some(id) = id {
+                v["first_bad_id"] = (*id).into();
+            }
+            v["reason"] = why.as_str().into();
+        }
+        if let Some(s) = &self.start {
+            v["anchor_through_id"] = s.through_id.into();
+        }
+        if !self.gaps.is_empty() {
+            let missing: i64 = self.gaps.iter().map(|(a, b)| b - a + 1).sum();
+            let ranges: Vec<_> = self.gaps.iter().take(20).map(|(a, b)| [a, b]).collect();
+            v["id_gaps"] = serde_json::json!({"missing": missing, "ranges": ranges});
+        }
+        if let Some(c) = &self.checkpoint {
+            v["head_checkpoint"] = serde_json::json!({
+                "last_id": c.last_id, "row_hash": c.row_hash,
+                "live_count": c.live_count, "written_at": c.written_at,
+            });
+        }
+        v
+    }
+}
+
+/// Check the whole audit log, reporting the first problem found:
+///
+/// 1. The head checkpoint file authenticates and hasn't gone backwards.
+/// 2. The latest archive anchor carries a valid MAC, and the first live row
+///    comes after it.
+/// 3. Every live row's hash chains from the anchor (or from genesis).
+/// 4. The database still holds the checkpointed head row, with its hash, and
+///    no fewer rows before it than the checkpoint recorded.
+///
+/// Before those, it fails on anything found while the server ran: a trigger,
+/// rule or row-level security on the audit tables besides the guard, or a row
+/// this server wrote that has since vanished (`audit_integrity::findings`).
+/// Gaps in the id sequence are reported, not failed on.
+///
+/// The caller holds the head lock, so the checkpoint can't move meanwhile.
+async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> Result<AuditCheck> {
     let key = state.audit_hmac_key.as_slice();
-    // Resume from the latest archive anchor (if old rows were archived+pruned)
-    // so the first surviving row's prev_hash chains correctly; else genesis.
-    let mut prev = match latest_audit_anchor(&state.db)
-        .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
-    {
-        Some((_id, h)) => h,
-        None => [0u8; 32],
+    let mut out = AuditCheck {
+        verified: 0,
+        start: None,
+        checkpoint: None,
+        failure: None,
+        gaps: Vec::new(),
     };
-    let mut verified: i64 = 0;
+    audit_integrity::confirm_written(&state.db, key).await;
+    audit_integrity::inspect_guard(&state.db).await;
+    let findings = audit_integrity::findings();
+    if !findings.is_empty() {
+        return Ok(out.fail(None, findings.join("; ")));
+    }
+    let file = audit_integrity::read_checkpoint(key, &audit_head_path(state)).await;
+    out.checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
+        Ok(c) => c,
+        Err(e) => return Ok(out.fail(None, e)),
+    };
+    // After reading the checkpoint, so the snapshot is never older than it.
+    let (anchor, rows) = audit_snapshot(&state.db)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    let start = match audit_integrity::authenticate_anchor(key, anchor.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return Ok(out.fail(None, e)),
+    };
+    out.start = Some(start);
+    if start.through_id > 0 {
+        match rows.first() {
+            None => {
+                return Ok(out.fail(
+                    None,
+                    "the log has an archive anchor but no live rows: a prune always keeps \
+                     one, so the newest rows were deleted",
+                ));
+            }
+            Some(r) if r.0 <= start.through_id => {
+                return Ok(out.fail(
+                    Some(r.0),
+                    format!(
+                        "row id {} is at or before the archive anchor's last archived id {}",
+                        r.0, start.through_id
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut prev = start.prev_hash;
+    let mut seen: Vec<(i64, String)> = Vec::with_capacity(rows.len());
     for (id, ts, client_id, action, resource_enc, status, message_enc, stored_prev, stored_row) in
         rows
     {
@@ -5658,42 +6456,33 @@ pub async fn verify_audit(
         let resource: Option<String> = match resource_enc {
             Some(b) => match dec_str(&state.metadata_enc_key, &b) {
                 Ok(s) => Some(s),
-                Err(_) => {
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "ok": false, "verified_through": verified, "first_bad_id": id,
-                        "reason": "resource_enc failed to decrypt",
-                    })));
-                }
+                Err(_) => return Ok(out.fail(Some(id), "resource_enc failed to decrypt")),
             },
             None => None,
         };
         let message: Option<String> = match message_enc {
             Some(b) => match dec_str(&state.metadata_enc_key, &b) {
                 Ok(s) => Some(s),
-                Err(_) => {
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "ok": false, "verified_through": verified, "first_bad_id": id,
-                        "reason": "message_enc failed to decrypt",
-                    })));
-                }
+                Err(_) => return Ok(out.fail(Some(id), "message_enc failed to decrypt")),
             },
             None => None,
         };
         // A row with no row_hash never went through the chained writer and
         // wasn't backfilled — treat it as the first broken link.
         let Some(stored_row) = stored_row else {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row has no row_hash (unchained insert?)",
-            })));
+            return Ok(out.fail(Some(id), "row has no row_hash (unchained insert?)"));
         };
         // prev_hash on the row must equal the running chain value.
-        let expected_prev_hex = hex::encode(prev);
-        if stored_prev.as_deref() != Some(expected_prev_hex.as_str()) {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "prev_hash does not match the preceding row (deletion or reorder?)",
-            })));
+        if stored_prev.as_deref() != Some(hex::encode(prev).as_str()) {
+            let why = match (out.verified, start.through_id) {
+                (0, 0) => "the first row doesn't start the chain (older rows were deleted?)",
+                (0, _) => {
+                    "the first live row doesn't continue from the archive anchor \
+                           (rows after it were deleted?)"
+                }
+                _ => "prev_hash does not match the preceding row (deletion or reorder?)",
+            };
+            return Ok(out.fail(Some(id), why));
         }
         let computed = auth::compute_audit_hash(
             key,
@@ -5706,55 +6495,354 @@ pub async fn verify_audit(
             message.as_deref(),
         );
         if hex::encode(computed) != stored_row {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row_hash mismatch (row contents were altered?)",
-            })));
+            return Ok(out.fail(Some(id), "row_hash mismatch (row contents were altered?)"));
         }
-        let mut next = [0u8; 32];
-        if hex::decode_to_slice(&stored_row, &mut next).is_err() {
-            return Ok(HttpResponse::Ok().json(serde_json::json!({
-                "ok": false, "verified_through": verified, "first_bad_id": id,
-                "reason": "row_hash is not valid hex",
-            })));
-        }
-        prev = next;
-        verified += 1;
+        prev = computed;
+        out.verified += 1;
+        seen.push((id, stored_row));
     }
+
+    let ids: Vec<i64> = seen.iter().map(|(id, _)| *id).collect();
+    out.gaps = audit_integrity::id_gaps(start.through_id, &ids);
+    let head_ok = out.checkpoint.as_ref().map(|cp| {
+        let view = audit_integrity::ChainView::from_rows(
+            start,
+            seen.iter().map(|(id, h)| (*id, h.as_str())),
+            cp.last_id,
+        );
+        audit_integrity::check_head(cp, &view)
+    });
+    if let Some(Err(e)) = head_ok {
+        return Ok(out.fail(None, e));
+    }
+    Ok(out)
+}
+
+/// Verify the audit log: the hash chain of every live row from the
+/// authenticated archive anchor, and the head checkpoint (see
+/// [`check_audit_log`]). Reports the first problem: an altered, deleted or
+/// reordered row, a forged or deleted anchor, or rows deleted from the end
+/// before the last checkpoint. On success the checkpoint moves up to the
+/// rows just verified. Admin only.
+pub async fn verify_audit(
+    state: web::Data<AppState>,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    let path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&path).await;
+    let check = check_audit_log(&state, &head).await?;
+    let mut body = check.json();
+    match &check.failure {
+        None => {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&caller.id),
+                "audit.verify",
+                None,
+                AuditStatus::Ok,
+                Some(&format!("verified {} rows", check.verified)),
+            )
+            .await;
+            if let Err(e) =
+                audit_integrity::advance_head(&state.db, &state.audit_hmac_key, &path, &mut head)
+                    .await
+            {
+                body["head_checkpoint_error"] = e.into();
+            }
+        }
+        Some((_, why)) => {
+            log::error!("AUDIT LOG TAMPERING DETECTED by audit --verify: {why}");
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&caller.id),
+                "audit.verify",
+                None,
+                AuditStatus::Error,
+                Some(&format!("verification failed: {why}")),
+            )
+            .await;
+        }
+    }
+    Ok(HttpResponse::Ok().json(body))
+}
+
+/// Accept the latest archive anchor without proof. For an anchor written
+/// before anchors carried a MAC whose archive file is lost: until it has a
+/// MAC, verification fails and the head checkpoint is paused. Admin only, and
+/// recorded in the audit log. Refuses an anchor whose MAC is present but wrong
+/// (that's forgery, not age) and one the live log doesn't continue from.
+pub async fn audit_anchor_accept(
+    state: web::Data<AppState>,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    let key = state.audit_hmac_key.as_slice();
+    let path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&path).await;
+    let conflict =
+        |why: &str| Ok(HttpResponse::Conflict().json(serde_json::json!({ "error": why })));
+    let latest: Option<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, archived_through_id, final_row_hash, archive_file, mac
+         FROM blackbook_audit_anchors ORDER BY archived_through_id DESC, id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+    let Some((row_id, through, final_row_hash, archive_file, mac)) = latest else {
+        return Ok(HttpResponse::NotFound()
+            .json(serde_json::json!({"error": "there is no archive anchor"})));
+    };
+    let anchor = audit_integrity::AnchorRow {
+        archived_through_id: through,
+        final_row_hash,
+        archive_file,
+        mac,
+    };
+    if anchor.mac.is_some() {
+        return match audit_integrity::authenticate_anchor(key, Some(&anchor)) {
+            Ok(_) => Ok(HttpResponse::Ok().json(serde_json::json!({
+                "accepted": false, "message": "the latest anchor is already authenticated"}))),
+            Err(e) => conflict(&format!("refusing: {e}")),
+        };
+    }
+    let Some(final_hash) = audit_integrity::hex32(anchor.final_row_hash.trim()) else {
+        return conflict("refusing: the anchor's final_row_hash is not hex");
+    };
+    let first: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, prev_hash FROM blackbook_audit ORDER BY id ASC LIMIT 1")
+            .fetch_optional(&state.db)
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+    let continues = matches!(&first, Some((id, Some(prev)))
+        if *id > through && audit_integrity::hex32(prev.trim()) == Some(final_hash));
+    if !continues {
+        return conflict(
+            "refusing: the live audit log doesn't continue from this anchor, so accepting it \
+             wouldn't make the log verify",
+        );
+    }
+    let mac = audit_integrity::anchor_mac(key, through, &final_hash, &anchor.archive_file);
+    audit_integrity::set_anchor_mac(&state.db, row_id, &mac)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    log::warn!(
+        "audit: the archive anchor through id {through} was accepted without proof by {}",
+        caller.id
+    );
     audit(
         &state.db,
         &state.audit_hmac_key,
         &state.metadata_enc_key,
         Some(&caller.id),
-        "audit.verify",
-        None,
+        "audit.anchor.accept",
+        Some(&anchor.archive_file),
         AuditStatus::Ok,
-        Some(&format!("verified {verified} rows")),
+        Some(&format!(
+            "accepted the archive anchor through id {through} without proof from its archive"
+        )),
     )
     .await;
+    // Pin the row that records this, and resume checkpointing.
+    let _ = audit_integrity::advance_head(&state.db, key, &path, &mut head).await;
     Ok(HttpResponse::Ok().json(serde_json::json!({
-        "ok": true, "verified_through": verified,
+        "accepted": true, "archived_through_id": through, "archive_file": anchor.archive_file,
     })))
+}
+
+/// At startup: write the first head checkpoint if there is none (MAC'ing any
+/// anchors from before anchors carried a MAC, if their archives prove them),
+/// check an existing one against the database, then move it forward every
+/// [`audit_integrity::CHECKPOINT_INTERVAL`] while rows are being added.
+/// Problems are logged loudly, never fatal: the server starts anyway, and
+/// `audit --verify` reports them.
+pub async fn start_audit_head_checkpoint(state: &AppState) {
+    let path = audit_head_path(state);
+    let key = state.audit_hmac_key.clone();
+    {
+        let mut head = audit_integrity::lock_head(&path).await;
+        if audit_integrity::read_checkpoint(&key, &path).await
+            == audit_integrity::CheckpointFile::Missing
+        {
+            log::warn!(
+                "audit: no head checkpoint at {}; writing one from the database as it stands \
+                 (expected on the first start of this version, or after it was moved aside)",
+                path.display()
+            );
+            authenticate_legacy_anchors(state).await;
+        }
+        audit_integrity::inspect_guard(&state.db).await;
+        let _ = audit_integrity::advance_head(&state.db, &key, &path, &mut head).await;
+    }
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(audit_integrity::CHECKPOINT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // completes at once; the checkpoint was just written
+        let mut last_seen: Option<Option<i64>> = None;
+        loop {
+            tick.tick().await;
+            // Every interval, whether or not rows were added: a trigger that
+            // deletes each new row leaves max(id) where it was.
+            audit_integrity::confirm_written(&db, &key).await;
+            audit_integrity::inspect_guard(&db).await;
+            let newest: Option<i64> =
+                match sqlx::query_scalar("SELECT max(id) FROM blackbook_audit")
+                    .fetch_one(&db)
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(e) => {
+                        log::warn!("audit head checkpoint: database: {e}");
+                        continue;
+                    }
+                };
+            // Only when rows were added (or removed) since the last step that
+            // succeeded. A failed step (tampering found) runs, and logs, again
+            // every interval until someone deals with it.
+            if last_seen == Some(newest) {
+                continue;
+            }
+            let mut head = audit_integrity::lock_head(&path).await;
+            if audit_integrity::advance_head(&db, &key, &path, &mut head)
+                .await
+                .is_ok()
+            {
+                last_seen = Some(newest);
+            }
+        }
+    });
+}
+
+/// MAC the archive anchors written before anchors carried one, oldest first,
+/// each only if the archive file it names proves it (see
+/// `audit_integrity::legacy_anchor_matches_archive`). Runs only when the server
+/// starts without a head checkpoint, which is the first start of this version:
+/// an anchor without a MAC that appears later is refused, never adopted. The
+/// first anchor that can't be proven stops it, and verification then fails
+/// closed on it.
+async fn authenticate_legacy_anchors(state: &AppState) {
+    use audit_integrity::{AnchorRow, ChainStart};
+    let rows: Vec<(i64, i64, String, String, Option<String>)> = match sqlx::query_as(
+        "SELECT id, archived_through_id, final_row_hash, archive_file, mac
+         FROM blackbook_audit_anchors ORDER BY archived_through_id ASC, id ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("audit: can't read the archive anchors: {e}");
+            return;
+        }
+    };
+    if rows.iter().all(|r| r.4.is_some()) {
+        return;
+    }
+    let key = state.audit_hmac_key.as_slice();
+    let enc_key = {
+        let keys = state.keys.read().await;
+        audit_archive_enc_key(&keys)
+    };
+    let enc_key = match enc_key {
+        Ok(k) => k,
+        Err(e) => {
+            log::error!("audit: can't derive the archive key: {e}");
+            return;
+        }
+    };
+    let archives = state.data_dir.join("audit-archives");
+    let mut prev = ChainStart::GENESIS;
+    for (row_id, through, final_row_hash, archive_file, mac) in rows {
+        let anchor = AnchorRow {
+            archived_through_id: through,
+            final_row_hash,
+            archive_file,
+            mac,
+        };
+        let stop = |why: String| {
+            log::error!(
+                "audit: can't authenticate the archive anchor through id {through}: {why}. \
+                 `bbk audit --verify` fails until this is resolved; later anchors are left \
+                 as they are."
+            )
+        };
+        if anchor.mac.is_some() {
+            match audit_integrity::authenticate_anchor(key, Some(&anchor)) {
+                Ok(s) => {
+                    prev = s;
+                    continue;
+                }
+                Err(e) => return stop(e),
+            }
+        }
+        let proof = async {
+            if !safe_archive_name(&anchor.archive_file) {
+                return Err(format!(
+                    "its archive file name {:?} isn't a plain *.bbka name",
+                    anchor.archive_file
+                ));
+            }
+            let path = archives.join(&anchor.archive_file);
+            let blob = tokio::fs::read(&path).await.map_err(|e| {
+                format!(
+                    "its archive {} can't be read ({e}); put it back, move the head \
+                     checkpoint aside and restart the server",
+                    path.display()
+                )
+            })?;
+            let archive =
+                audit_archive::open_archive(&enc_key, &blob).map_err(|e| e.to_string())?;
+            let v = audit_archive::verify_archive(key, &archive);
+            audit_integrity::legacy_anchor_matches_archive(&anchor, &archive, v.ok, prev)
+        }
+        .await;
+        if let Err(e) = proof {
+            return stop(e);
+        }
+        let Some(final_hash) = audit_integrity::hex32(anchor.final_row_hash.trim()) else {
+            return stop("its final_row_hash isn't hex".into());
+        };
+        let mac = audit_integrity::anchor_mac(key, through, &final_hash, &anchor.archive_file);
+        if let Err(e) = audit_integrity::set_anchor_mac(&state.db, row_id, &mac).await {
+            return stop(format!("database: {e}"));
+        }
+        log::info!(
+            "audit: authenticated the archive anchor through id {through} from its archive {}",
+            anchor.archive_file
+        );
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            None,
+            "audit.anchor",
+            Some(&anchor.archive_file),
+            AuditStatus::Ok,
+            Some(&format!(
+                "MAC'd the archive anchor through id {through}, written before anchors \
+                 carried a MAC, after its archive proved it"
+            )),
+        )
+        .await;
+        prev = ChainStart {
+            through_id: through,
+            prev_hash: final_hash,
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Audit-log archival (compress + encrypt + chain-verify old rows off the DB)
 // ---------------------------------------------------------------------------
-
-/// The latest archive anchor: `(archived_through_id, final_row_hash)` of the
-/// most recent prune, or `None` if nothing has been pruned.
-async fn latest_audit_anchor(db: &PgPool) -> sqlx::Result<Option<(i64, [u8; 32])>> {
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT archived_through_id, final_row_hash FROM blackbook_audit_anchors
-         ORDER BY archived_through_id DESC LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await?;
-    Ok(row.and_then(|(id, h)| {
-        let mut buf = [0u8; 32];
-        hex::decode_to_slice(&h, &mut buf).ok().map(|_| (id, buf))
-    }))
-}
 
 /// Dedicated AES key for encrypting archive files — domain-separated from the
 /// metadata key and the audit MAC key.
@@ -5806,6 +6894,12 @@ pub struct ArchiveQuery {
 /// chain-verifiable archive on the data volume; optionally prune them. Admin.
 /// At least one row is always kept live so the running chain head stays a real
 /// row.
+///
+/// It refuses unless the anchor it continues from is authenticated and the
+/// database still holds the checkpointed head row, and it holds the head
+/// checkpoint throughout, so a prune can't archive past rows deleted behind
+/// the checkpoint and launder their deletion. The prune's DELETE and its new,
+/// MAC'd anchor commit in one transaction.
 pub async fn audit_archive_create(
     state: web::Data<AppState>,
     q: web::Query<ArchiveQuery>,
@@ -5814,29 +6908,51 @@ pub async fn audit_archive_create(
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
-    let (anchor_id, genesis_prev) = latest_audit_anchor(&state.db)
+    let key = state.audit_hmac_key.as_slice();
+    let head_path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&head_path).await;
+    let refuse = |why: String| {
+        log::error!("audit archive refused: {why}");
+        HttpResponse::Conflict()
+            .json(serde_json::json!({"error": format!("refusing to archive: {why}")}))
+    };
+    audit_integrity::confirm_written(&state.db, key).await;
+    audit_integrity::inspect_guard(&state.db).await;
+    let findings = audit_integrity::findings();
+    if !findings.is_empty() {
+        return Ok(refuse(findings.join("; ")));
+    }
+    let file = audit_integrity::read_checkpoint(key, &head_path).await;
+    let checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
+        Ok(c) => c,
+        Err(e) => return Ok(refuse(e)),
+    };
+    let (anchor, rows) = audit_snapshot(&state.db)
         .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
-        .unwrap_or((0i64, [0u8; 32]));
-
-    let rows: Vec<(
-        i64,
-        chrono::NaiveDateTime,
-        Option<String>,
-        String,
-        Option<Vec<u8>>,
-        String,
-        Option<Vec<u8>>,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, ts, client_id, action, resource_enc, status, message_enc, prev_hash, row_hash
-             FROM blackbook_audit WHERE id > $1 ORDER BY id ASC",
-    )
-    .bind(anchor_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(actix_web::error::ErrorInternalServerError)?;
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    let start = match audit_integrity::authenticate_anchor(key, anchor.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return Ok(refuse(e)),
+    };
+    if let Some(first) = rows.first() {
+        if first.0 <= start.through_id {
+            return Ok(refuse(format!(
+                "row id {} is at or before the archive anchor's last archived id {}",
+                first.0, start.through_id
+            )));
+        }
+    }
+    if let Some(cp) = &checkpoint {
+        let view = audit_integrity::ChainView::from_rows(
+            start,
+            rows.iter().map(|r| (r.0, r.8.as_deref().unwrap_or(""))),
+            cp.last_id,
+        );
+        if let Err(e) = audit_integrity::check_head(cp, &view) {
+            return Ok(refuse(e));
+        }
+    }
+    let (anchor_id, genesis_prev) = (start.through_id, start.prev_hash);
     let total = rows.len();
     if total <= 1 {
         return Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -5886,7 +7002,7 @@ pub async fn audit_archive_create(
             resource: dec(resource_enc)?,
             message: dec(message_enc)?,
             prev_hash: prev_hash.clone().unwrap_or_default(),
-            row_hash: row_hash.clone(),
+            row_hash: row_hash.clone().unwrap_or_default(),
         });
     }
     let first_id = arows.first().unwrap().id;
@@ -5916,6 +7032,7 @@ pub async fn audit_archive_create(
     .map_err(actix_web::error::ErrorInternalServerError)?;
     let blob = audit_archive::build_archive(&enc_key, &archive)
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let size_bytes = blob.len();
 
     let dir = state.data_dir.join("audit-archives");
     tokio::fs::create_dir_all(&dir)
@@ -5925,23 +7042,39 @@ pub async fn audit_archive_create(
         "audit-{first_id:010}-{last_id:010}-{}.bbka",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     );
-    tokio::fs::write(dir.join(&fname), &blob)
+    // On disk (fsync'd) before any row is deleted: after a prune the archive
+    // is the only copy of these rows.
+    let target = dir.join(&fname);
+    tokio::task::spawn_blocking(move || audit_integrity::write_private_atomic(&target, &blob))
         .await
+        .map_err(actix_web::error::ErrorInternalServerError)?
         .map_err(actix_web::error::ErrorInternalServerError)?;
 
     let mut pruned = 0u64;
     if q.prune {
-        let res = sqlx::query("DELETE FROM blackbook_audit WHERE id > $1 AND id <= $2")
-            .bind(anchor_id)
-            .bind(last_id)
-            .execute(&state.db)
-            .await
-            .map_err(actix_web::error::ErrorInternalServerError)?;
-        pruned = res.rows_affected();
-        sqlx::query("INSERT INTO blackbook_audit_anchors (archived_through_id, final_row_hash, archive_file)
-                     VALUES ($1, $2, $3)")
-            .bind(last_id).bind(&final_row_hash).bind(&fname).execute(&state.db).await
-            .map_err(actix_web::error::ErrorInternalServerError)?;
+        let final_hash = audit_integrity::hex32(&final_row_hash)
+            .ok_or_else(|| actix_web::error::ErrorInternalServerError("row_hash is not hex"))?;
+        let mac = audit_integrity::anchor_mac(key, last_id, &final_hash, &fname);
+        match prune_audit_rows(
+            &state.db,
+            anchor_id,
+            last_id,
+            archive.count,
+            &final_row_hash,
+            &fname,
+            &mac,
+        )
+        .await
+        {
+            Ok(n) => pruned = n,
+            Err(e) => {
+                log::error!("audit prune failed; nothing was deleted: {e}");
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": format!("archived to {fname}, but the prune failed and nothing was deleted: {e}"),
+                    "file": fname,
+                })));
+            }
+        }
     }
     audit(
         &state.db,
@@ -5957,10 +7090,75 @@ pub async fn audit_archive_create(
         )),
     )
     .await;
+    // A prune moved the start of the chain: record that in the checkpoint now.
+    let _ = audit_integrity::advance_head(&state.db, key, &head_path, &mut head).await;
+    drop(head);
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "archived": archive.count, "first_id": first_id, "last_id": last_id,
-        "file": fname, "pruned": pruned, "size_bytes": blob.len(),
+        "file": fname, "pruned": pruned, "size_bytes": size_bytes,
     })))
+}
+
+/// Delete the archived rows `(anchor_id, last_id]` and record their MAC'd
+/// anchor, in one transaction: both happen, or neither.
+async fn prune_audit_rows(
+    db: &PgPool,
+    anchor_id: i64,
+    last_id: i64,
+    expected: usize,
+    final_row_hash: &str,
+    archive_file: &str,
+    mac: &str,
+) -> std::result::Result<u64, String> {
+    let e = |e: sqlx::Error| format!("database: {e}");
+    let mut tx = db.begin().await.map_err(e)?;
+    // One prune at a time, across every server on this database.
+    sqlx::query("SELECT pg_advisory_xact_lock(7919003)")
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+    let latest = audit_integrity::latest_anchor(&mut tx)
+        .await
+        .map_err(e)?
+        .map_or(0, |a| a.archived_through_id);
+    if latest != anchor_id {
+        return Err(format!(
+            "another prune moved the archive anchor to id {latest} meanwhile"
+        ));
+    }
+    // Lets the guard trigger through, for this transaction only.
+    sqlx::query("SELECT set_config($1, 'on', true)")
+        .bind(audit_integrity::MAINTENANCE_SETTING)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+    let deleted = sqlx::query("DELETE FROM blackbook_audit WHERE id > $1 AND id <= $2")
+        .bind(anchor_id)
+        .bind(last_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?
+        .rows_affected();
+    if deleted != expected as u64 {
+        // Dropping the transaction rolls the DELETE back.
+        return Err(format!(
+            "expected to delete {expected} archived row(s) but found {deleted}: \
+             the log changed during the prune"
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO blackbook_audit_anchors (archived_through_id, final_row_hash, archive_file, mac)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(last_id)
+    .bind(final_row_hash)
+    .bind(archive_file)
+    .bind(mac)
+    .execute(&mut *tx)
+    .await
+    .map_err(e)?;
+    tx.commit().await.map_err(e)?;
+    Ok(deleted)
 }
 
 #[derive(Debug, Deserialize)]
@@ -6038,18 +7236,18 @@ pub async fn audit_archive_list(
 /// Build the OpenSSL acceptor for the API server.
 ///
 /// - Pins to TLS 1.3 (no SSLv3/TLS1.0/1.1/1.2 fallback).
-/// - Loads the auto-generated server cert + key.
+/// - Takes the server cert, its private key and the CA cert from memory, as
+///   persistence loaded and checked them (the key rests sealed under the
+///   master key), so no file can be swapped between that check and this use.
 /// - Trusts only our internal CA for client cert verification.
 /// - Accepts client certs (`SslVerifyMode::PEER`) but does NOT require them
 ///   at the TLS layer — the app layer decides between cert-or-token paths.
 fn build_ssl_acceptor(
-    cert_path: &str,
-    key_path: &str,
-    ca_path: &str,
+    cert_pem: &str,
+    key_pem: &[u8],
+    ca_pem: &str,
 ) -> std::io::Result<openssl::ssl::SslAcceptorBuilder> {
-    use openssl::ssl::{
-        SslAcceptor, SslFiletype, SslMethod, SslOptions, SslVerifyMode, SslVersion,
-    };
+    use openssl::ssl::{SslAcceptor, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 
     let mut acceptor = SslAcceptor::mozilla_modern_v5(SslMethod::tls())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -6058,18 +7256,25 @@ fn build_ssl_acceptor(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor.set_options(SslOptions::NO_COMPRESSION | SslOptions::NO_RENEGOTIATION);
 
-    acceptor
-        .set_certificate_chain_file(cert_path)
+    let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
-        .set_private_key_file(key_path, SslFiletype::PEM)
+        .set_certificate(&cert)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let key = openssl::pkey::PKey::private_key_from_pem(key_pem)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    acceptor
+        .set_private_key(&key)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
         .check_private_key()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+    let ca = openssl::x509::X509::from_pem(ca_pem.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
-        .set_ca_file(ca_path)
+        .cert_store_mut()
+        .add_cert(ca)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     // PEER alone = request and validate cert if presented; no failure if absent.
     // The app layer then decides whether to accept token-only requests.
@@ -6154,7 +7359,7 @@ pub async fn offer_tunnel(
         "tunnel.offer",
         Some(&req.target),
         AuditStatus::Ok,
-        None,
+        Some(&format!("tunnel {id}")),
     )
     .await;
     Ok(HttpResponse::Created().json(serde_json::json!({ "tunnel_id": id, "target": req.target })))
@@ -6182,36 +7387,86 @@ pub async fn tunnel_ws(
     use crate::tunnel_relay::{RelayMsg, Vouch};
     use futures_util::StreamExt as _;
 
-    // Identify this caller's role within the tunnel and reject anyone who isn't
-    // one of the two authorized parties.
+    // Identify this caller's role within the tunnel, and the peer's name, and
+    // reject anyone who isn't one of the two authorized parties.
     let role = state
         .tunnels
         .with_lock(|map| {
             map.get(&tunnel_id).map(|t| {
                 if t.offerer_name == client.name {
-                    Some(true)
-                }
-                // offerer/initiator
-                else if t.target_name == client.name {
-                    Some(false)
-                }
-                // target/answerer
-                else {
+                    // offerer/initiator
+                    Some((true, t.target_name.clone()))
+                } else if t.target_name == client.name {
+                    // target/answerer
+                    Some((false, t.offerer_name.clone()))
+                } else {
                     None
                 }
             })
         })
         .await;
-    let is_initiator = match role {
+    let (is_initiator, peer_name) = match role {
         Some(Some(r)) => r,
         Some(None) => {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&client.id),
+                "tunnel.attach",
+                None,
+                AuditStatus::Denied,
+                Some(&format!("not a party to tunnel {tunnel_id}")),
+            )
+            .await;
             return Ok(err(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "not a party to this tunnel",
-            ))
+            ));
         }
         None => return Ok(err(StatusCode::NOT_FOUND, "not_found", "no such tunnel")),
+    };
+
+    // An answerer must declare that it enforces `--from` and `--allow`. Older
+    // `bbk tunnel accept` takes any offer and dials whatever the peer sends,
+    // so the relay won't connect one. The offerer needs no marker: its side
+    // never dials for the peer.
+    if !is_initiator {
+        let marker = req
+            .headers()
+            .get(crate::tunnel_relay::ACCEPTOR_HEADER)
+            .and_then(|v| v.to_str().ok());
+        if !crate::tunnel_relay::acceptor_declares_policy(marker) {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&client.id),
+                "tunnel.attach",
+                Some(&peer_name),
+                AuditStatus::Denied,
+                Some(&format!("outdated acceptor, tunnel {tunnel_id}")),
+            )
+            .await;
+            return Ok(err(
+                StatusCode::UPGRADE_REQUIRED,
+                "client_outdated",
+                "update bbk to accept tunnels; this version would dial anything the peer \
+                 asks. Then run: bbk tunnel accept --from PEER --allow HOST:PORT",
+            ));
+        }
+    }
+
+    // The vouch carries this client's current certificate fingerprint. A
+    // client revoked since its request authenticated has none: refuse it
+    // rather than vouch an empty fingerprint.
+    let Some(my_fp) = client_fingerprint(&state, &client.name).await else {
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "no active certificate for this client",
+        ));
     };
 
     let (resp, ws_session, mut msg_stream) = actix_ws::handle(&req, body)
@@ -6223,9 +7478,6 @@ pub async fn tunnel_ws(
     // Register our side and, if the peer is already attached, capture both
     // vouches + the peer's sender so we can wire the pair.
     let my_name = client.name.clone();
-    let my_fp = client_fingerprint(&state, &client.name)
-        .await
-        .unwrap_or_default();
     let tunnels = state.tunnels.clone();
     let tid = tunnel_id.clone();
 
@@ -6236,13 +7488,24 @@ pub async fn tunnel_ws(
     }
     let wiring = tunnels
         .with_lock(|map| {
+            // Gone since the role check: the peer left, or a party was revoked.
             let Some(t) = map.get_mut(&tid) else {
-                return Wiring {
-                    peer_tx: None,
-                    my_vouch: None,
-                    peer_vouch_and_tx: None,
-                };
+                return Err((StatusCode::NOT_FOUND, "not_found", "no such tunnel"));
             };
+            // One connection per side. A second attach would take over the
+            // first one's frames and re-run the introduction mid-session.
+            let taken = if is_initiator {
+                t.to_offerer.is_some()
+            } else {
+                t.to_answerer.is_some()
+            };
+            if taken {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "already attached to this tunnel",
+                ));
+            }
             if is_initiator {
                 t.offerer_name = my_name.clone();
                 t.offerer_fp = my_fp.clone();
@@ -6272,20 +7535,25 @@ pub async fn tunnel_ws(
                 } else {
                     (ans_v, off_v, t.to_offerer.clone().unwrap())
                 };
-                Wiring {
+                Ok(Wiring {
                     peer_tx: Some(peer_tx.clone()),
                     my_vouch: Some(my_vouch),
                     peer_vouch_and_tx: Some((peer_vouch, peer_tx)),
-                }
+                })
             } else {
-                Wiring {
+                Ok(Wiring {
                     peer_tx: None,
                     my_vouch: None,
                     peer_vouch_and_tx: None,
-                }
+                })
             }
         })
         .await;
+    let wiring = match wiring {
+        Ok(w) => w,
+        // Not upgraded: dropping the session and stream answers plain HTTP.
+        Err((code, kind, message)) => return Ok(err(code, kind, message)),
+    };
 
     // If we completed the pair, deliver both vouches now (mine into my own
     // queue, the peer's into theirs). If we're first, the second arrival does it.
@@ -6296,6 +7564,17 @@ pub async fn tunnel_ws(
     if let Some((v, ptx)) = wiring.peer_vouch_and_tx {
         let _ = ptx.send(RelayMsg::Vouch(v));
     }
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&client.id),
+        "tunnel.attach",
+        Some(&peer_name),
+        AuditStatus::Ok,
+        Some(&format!("tunnel {tunnel_id}")),
+    )
+    .await;
 
     // Outbound pump: RelayMsg → this WebSocket.
     let mut out = ws_session.clone();
@@ -6325,15 +7604,17 @@ pub async fn tunnel_ws(
     // lazily (the peer may attach after us) by re-reading the hub on first frame.
     let tunnels2 = state.tunnels.clone();
     let tid2 = tunnel_id.clone();
+    let state2 = state.clone();
+    let my_id = client.id.clone();
     actix_web::rt::spawn(async move {
         let mut peer_tx = peer_tx_for_frames;
         while let Some(Ok(msg)) = msg_stream.next().await {
             match msg {
                 actix_ws::Message::Binary(b) => {
                     if peer_tx.is_none() {
-                        peer_tx = tunnels2
+                        let lookup = tunnels2
                             .with_lock(|map| {
-                                map.get(&tid2).and_then(|t| {
+                                map.get(&tid2).map(|t| {
                                     if is_initiator {
                                         t.to_answerer.clone()
                                     } else {
@@ -6342,6 +7623,10 @@ pub async fn tunnel_ws(
                                 })
                             })
                             .await;
+                        // Gone from the hub (the peer left, or a party was
+                        // revoked or rotated): stop relaying.
+                        let Some(tx) = lookup else { break };
+                        peer_tx = tx;
                     }
                     if let Some(tx) = &peer_tx {
                         if tx.send(RelayMsg::Frame(b.to_vec())).is_err() {
@@ -6373,6 +7658,17 @@ pub async fn tunnel_ws(
         if let Some(tx) = peer {
             let _ = tx.send(RelayMsg::PeerGone);
         }
+        audit(
+            &state2.db,
+            &state2.audit_hmac_key,
+            &state2.metadata_enc_key,
+            Some(&my_id),
+            "tunnel.close",
+            Some(&peer_name),
+            AuditStatus::Ok,
+            Some(&format!("tunnel {tid2}")),
+        )
+        .await;
     });
 
     Ok(resp)
@@ -6391,15 +7687,198 @@ fn net_client_key(req: &actix_web::dev::ServiceRequest) -> String {
     format!("ip:{ip}")
 }
 
+/// What the request log prints, in place of the path, for a request that
+/// matched no route.
+const UNMATCHED_ROUTE: &str = "<unmatched>";
+
+/// The request log's label for a request: its method and the route *pattern*
+/// it matched (`PUT /api/v1/files/{name}`). Never the concrete path or the
+/// query, which carry item, key, client and domain names. A method outside
+/// the standard set prints as `OTHER`, so a client can't write its own text
+/// into the log.
+fn request_log_label(method: &actix_web::http::Method, pattern: Option<&str>) -> String {
+    use actix_web::http::Method;
+    let method = [
+        Method::GET,
+        Method::HEAD,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::PATCH,
+        Method::OPTIONS,
+        Method::CONNECT,
+        Method::TRACE,
+    ]
+    .iter()
+    .find(|m| *m == method)
+    .map_or("OTHER", |m| m.as_str());
+    format!("{method} {}", pattern.unwrap_or(UNMATCHED_ROUTE))
+}
+
+/// The request-log middleware: method and route pattern, status, and time
+/// taken, e.g. `PUT /api/v1/files/{name} 200 3.141593ms`. No path, query,
+/// header, peer address or body. `match_pattern` looks the path up in the
+/// route table itself, so it holds here, before the router runs.
+fn request_logger() -> middleware::Logger {
+    middleware::Logger::new("%{route}xi %s %Dms").custom_request_replace("route", |req| {
+        request_log_label(req.method(), req.match_pattern().as_deref())
+    })
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use actix_web::http::Method;
+    use actix_web::test as atest;
+
+    #[test]
+    fn label_is_method_and_pattern() {
+        assert_eq!(
+            request_log_label(&Method::PUT, Some("/api/v1/files/{name}")),
+            "PUT /api/v1/files/{name}"
+        );
+        assert_eq!(
+            request_log_label(
+                &Method::DELETE,
+                Some("/api/v1/domains/{name}/members/{client}")
+            ),
+            "DELETE /api/v1/domains/{name}/members/{client}"
+        );
+        assert_eq!(request_log_label(&Method::GET, None), "GET <unmatched>");
+        let custom = Method::from_bytes(b"SECRET-NAME").unwrap();
+        assert_eq!(request_log_label(&custom, None), "OTHER <unmatched>");
+    }
+
+    /// The label as the logger computes it: from an App-level middleware,
+    /// before routing, the way `Logger` calls `custom_request_replace`.
+    async fn labels(requests: Vec<atest::TestRequest>) -> Vec<String> {
+        use actix_web::dev::Service as _;
+        use futures_util::future::FutureExt as _;
+        let app = atest::init_service(
+            App::new()
+                .wrap_fn(|req, srv| {
+                    let label = request_log_label(req.method(), req.match_pattern().as_deref());
+                    srv.call(req).map(move |res| {
+                        res.map(|mut r| {
+                            r.headers_mut().insert(
+                                actix_web::http::header::HeaderName::from_static("x-label"),
+                                actix_web::http::header::HeaderValue::from_str(&label).unwrap(),
+                            );
+                            r
+                        })
+                    })
+                })
+                .route("/api/v1/files/{name}", web::put().to(HttpResponse::Ok))
+                .route(
+                    "/api/v1/files/{name}/rotate",
+                    web::post().to(HttpResponse::Ok),
+                )
+                .route(
+                    "/api/v1/domains/{name}/members/{client}",
+                    web::delete().to(HttpResponse::Ok),
+                ),
+        )
+        .await;
+        let mut out = Vec::new();
+        for r in requests {
+            let res = atest::call_service(&app, r.to_request()).await;
+            out.push(
+                res.headers()
+                    .get("x-label")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        out
+    }
+
+    #[actix_web::test]
+    async fn label_never_carries_the_path_or_query() {
+        let got = labels(vec![
+            atest::TestRequest::put()
+                .uri("/api/v1/files/payroll.xlsx?domain=finance&key_component=S2V5SGFsZg%3D%3D"),
+            atest::TestRequest::post().uri("/api/v1/files/payroll.xlsx/rotate?domain=finance"),
+            atest::TestRequest::delete().uri("/api/v1/domains/finance/members/alice"),
+            atest::TestRequest::get().uri("/api/v1/files/payroll.xlsx/extra?domain=finance"),
+            atest::TestRequest::get().uri("/finance/payroll.xlsx"),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                "PUT /api/v1/files/{name}",
+                "POST /api/v1/files/{name}/rotate",
+                "DELETE /api/v1/domains/{name}/members/{client}",
+                "GET <unmatched>",
+                "GET <unmatched>",
+            ]
+        );
+        for label in &got {
+            for leak in ["payroll", "finance", "alice", "S2V5", "key_component", "?"] {
+                assert!(!label.contains(leak), "{label} carries {leak}");
+            }
+        }
+    }
+
+    /// Collects what actix-web's request logger writes.
+    struct Capture(std::sync::Mutex<Vec<String>>);
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.target() == "actix_web::middleware::logger"
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                self.0.lock().unwrap().push(r.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: Capture = Capture(std::sync::Mutex::new(Vec::new()));
+
+    #[actix_web::test]
+    async fn request_log_line_is_label_status_and_time() {
+        log::set_logger(&CAPTURE).expect("only this test installs a global logger");
+        log::set_max_level(log::LevelFilter::Info);
+        let app = atest::init_service(
+            App::new()
+                .wrap(request_logger())
+                .route("/api/v1/files/{name}", web::put().to(HttpResponse::Ok)),
+        )
+        .await;
+        let req = atest::TestRequest::put()
+            .uri("/api/v1/files/payroll-zq7.xlsx?domain=finance-zq7&key_component=S2V5SGFsZg%3D%3D")
+            .insert_header((KEY_COMPONENT_HEADER, "S2V5SGFsZg=="))
+            .insert_header(("authorization", "Bearer bbk_token-zq7"))
+            .to_request();
+        let res = atest::call_service(&app, req).await;
+        // The line is written once the body has gone out.
+        let _ = atest::read_body(res).await;
+        let lines = CAPTURE.0.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (label, rest) = lines[0]
+            .split_once(" 200 ")
+            .unwrap_or_else(|| panic!("unexpected line: {}", lines[0]));
+        assert_eq!(label, "PUT /api/v1/files/{name}");
+        let ms = rest.strip_suffix("ms").expect("time in ms");
+        assert!(ms.parse::<f64>().is_ok(), "{rest}");
+        for leak in ["zq7", "S2V5", "key_component", "Bearer"] {
+            assert!(!lines[0].contains(leak), "{} carries {leak}", lines[0]);
+        }
+    }
+}
+
 pub async fn run_server(
     state: AppState,
     bind_addr: &str,
-    cert_path: &str,
-    key_path: &str,
-    ca_path: &str,
+    cert_pem: &str,
+    key_pem: zeroize::Zeroizing<Vec<u8>>,
+    ca_pem: &str,
 ) -> std::io::Result<()> {
     log::info!("Starting Blackbook HTTPS server on {bind_addr}");
-    let acceptor = build_ssl_acceptor(cert_path, key_path, ca_path)?;
+    let acceptor = build_ssl_acceptor(cert_pem, &key_pem, ca_pem)?;
+    drop(key_pem); // OpenSSL holds its own copy now; wipe ours.
 
     // Tier 1: one shared, loose per-client network rate limiter across workers.
     let net_limiter = std::sync::Arc::new(crate::net_ratelimit::NetRateLimiter::from_env());
@@ -6411,7 +7890,7 @@ pub async fn run_server(
             // Generous-ish payload limit so file uploads work; per-route guard
             // also enforces MAX_FILE_BYTES.
             .app_data(web::PayloadConfig::new(MAX_FILE_BYTES))
-            .wrap(middleware::Logger::default())
+            .wrap(request_logger())
             .wrap(middleware::Compress::default())
             // Coarse anti-DoS gate before anything else runs.
             .wrap_fn(move |req, srv| {
@@ -6434,7 +7913,7 @@ pub async fn run_server(
             // Public
             .route("/health", web::get().to(health_check))
             // Authenticated user-level
-            .route("/api/v1/whoami", web::get().to(whoami))
+            .route(auth::WHOAMI_ROUTE, web::get().to(whoami))
             // Secrets
             .route("/api/v1/store", web::post().to(store_data))
             .route("/api/v1/retrieve", web::post().to(retrieve_data))
@@ -6506,6 +7985,10 @@ pub async fn run_server(
             // MFA
             .route("/api/v1/mfa/enroll", web::post().to(mfa_enroll))
             .route("/api/v1/mfa/verify", web::post().to(mfa_verify))
+            .route(
+                "/api/v1/clients/{name}/mfa-reset",
+                web::post().to(mfa_reset_endpoint),
+            )
             // Threshold approvals
             .route(
                 "/api/v1/access-requests",
@@ -6542,6 +8025,10 @@ pub async fn run_server(
             )
             .route("/api/v1/audit", web::get().to(list_audit))
             .route("/api/v1/audit/verify", web::get().to(verify_audit))
+            .route(
+                "/api/v1/audit/anchor/accept",
+                web::post().to(audit_anchor_accept),
+            )
             .route(
                 "/api/v1/audit/archive",
                 web::post().to(audit_archive_create),
@@ -6647,5 +8134,65 @@ mod tests {
             name_id_hex(b"key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "default", "api-key"),
             name_id_hex(b"key-bbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "default", "api-key")
         );
+    }
+
+    fn policy(k: i32, sigs: &[&str]) -> super::AccessPolicy {
+        super::AccessPolicy {
+            threshold_k: k,
+            signatories: sigs.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn policy_threshold_counts_distinct_signatories() {
+        use super::invalid_policy;
+        assert!(invalid_policy(&policy(2, &["bob", "carol"])).is_none());
+        assert!(invalid_policy(&policy(1, &["bob"])).is_none());
+        // A repeated name is one signatory: 2 of {bob, bob} could never be met.
+        assert!(invalid_policy(&policy(2, &["bob", "bob"])).is_some());
+        assert!(invalid_policy(&policy(0, &["bob"])).is_some());
+        assert!(invalid_policy(&policy(-1, &["bob"])).is_some());
+        assert!(invalid_policy(&policy(3, &["bob", "carol"])).is_some());
+        assert!(invalid_policy(&policy(1, &[])).is_some());
+    }
+
+    #[test]
+    fn a_sealer_signatory_needs_k_others() {
+        use super::unrotatable_policy;
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        // Not a signatory: anything the store path already accepts is fine.
+        assert!(unrotatable_policy("alice", &ids(&["bob", "carol"]), 2).is_none());
+        // A signatory with enough others.
+        assert!(unrotatable_policy("alice", &ids(&["alice", "bob", "carol"]), 2).is_none());
+        // A signatory who would have to approve their own rotation.
+        assert!(unrotatable_policy("alice", &ids(&["alice", "bob"]), 2).is_some());
+        assert!(unrotatable_policy("alice", &ids(&["alice"]), 1).is_some());
+    }
+
+    #[test]
+    fn grants_fill_only_the_gap_live_approvals_leave() {
+        use super::grants_to_spend;
+        use std::collections::HashSet;
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let advance = vec![
+            ("bob".to_string(), "g-bob".to_string()),
+            ("carol".to_string(), "g-carol".to_string()),
+            ("dave".to_string(), "g-dave".to_string()),
+        ];
+        // Live approvals already meet k = 2: no grant is spent.
+        let spent = grants_to_spend(
+            &advance,
+            &set(&["bob", "carol"]),
+            &set(&["bob", "carol"]),
+            2,
+        );
+        assert!(spent.is_empty());
+        // One live approval (bob): exactly one grant fills the gap, never bob's.
+        let spent = grants_to_spend(&advance, &set(&["bob", "carol", "dave"]), &set(&["bob"]), 2);
+        assert_eq!(spent.len(), 1);
+        assert!(!spent.contains(&"g-bob".to_string()));
+        // A grant whose signatory didn't count (not in `effective`) is never spent.
+        let spent = grants_to_spend(&advance, &set(&["carol"]), &set(&[]), 1);
+        assert_eq!(spent, vec!["g-carol".to_string()]);
     }
 }

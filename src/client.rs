@@ -61,6 +61,430 @@ pub fn profile_opened() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Profile names
+// ---------------------------------------------------------------------------
+
+/// The longest profile name, and the longest name a new client can have.
+pub const MAX_PROFILE_NAME_LEN: usize = 64;
+
+/// What a profile name may be, for error messages.
+const PROFILE_NAME_RULE: &str = "1 to 64 characters from A-Z, a-z, 0-9, '.', '_' and '-', \
+                                 starting with a letter or digit";
+
+/// Why `name` can't be used as one plain file name, or `None` when it can:
+/// empty; a path separator (`/` or `\`); `:` (a drive or a Windows stream); a
+/// control character; a leading `.` (so never `.`, `..` or a hidden file); a
+/// trailing `.` or space (which Windows drops, so `alice.` is `alice`); a
+/// Windows device name (`CON`, `nul.txt`); or anything else that isn't
+/// exactly one ordinary path component. The base of both profile-name tiers
+/// and of `file get`'s default output name.
+pub fn file_component_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("it is empty")
+    } else if name.contains(['/', '\\']) {
+        Some("it contains a path separator")
+    } else if name.contains(':') {
+        Some("it contains ':' (a drive or stream)")
+    } else if name.chars().any(char::is_control) {
+        Some("it contains a control character")
+    } else if name.starts_with('.') {
+        Some("it starts with '.'")
+    } else if name.ends_with(['.', ' ']) {
+        Some("it ends with '.' or a space (which Windows drops)")
+    } else if is_windows_device_name(name) {
+        Some("it is a Windows device name")
+    } else {
+        let mut parts = std::path::Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(n)), None) if n == name => None,
+            _ => Some("it isn't a plain file name"),
+        }
+    }
+}
+
+/// The longest name an existing local profile may have.
+const MAX_LOCAL_PROFILE_NAME_LEN: usize = 200;
+
+/// Why `name` can't name an existing local profile, or `None` when it can.
+///
+/// The rule for *opening and using* a profile, at every place a profile name
+/// becomes part of a path: the profile itself (`~/.bbk/profiles/<name>.json`),
+/// its default domain (`domains/<name>`), key store (`share/<name>.json`),
+/// sync state and lock (`sync/<name>.json`, `.lock`) and unlock cache
+/// (`credstore::agent_*`). A name comes from `-P`, `$BLACKBOOK_PROFILE`,
+/// `~/.bbk/active`, or the server, and none of them is trusted. It must be a
+/// plain file name ([`file_component_problem`]), so no traversal, drive,
+/// device or hidden name gets through, but it may hold characters the strict
+/// rule for new names refuses (`ops@corp`), so profiles saved by older
+/// versions still open.
+pub fn local_profile_name_problem(name: &str) -> Option<String> {
+    if let Some(why) = file_component_problem(name) {
+        return Some(why.into());
+    }
+    if name.len() > MAX_LOCAL_PROFILE_NAME_LEN {
+        return Some(format!(
+            "it is longer than {MAX_LOCAL_PROFILE_NAME_LEN} bytes"
+        ));
+    }
+    None
+}
+
+/// Why `name` can't be the name of a *new* profile, or `None` when it can.
+///
+/// The strict rule, for a profile `login` creates (named by `-P` or by the
+/// server's `whoami`) and for new client names on the server
+/// (`auth::create_client`), so a new client's name is always a usable profile
+/// name. A name is [`PROFILE_NAME_RULE`], and also passes
+/// [`local_profile_name_problem`]: so never empty, hidden, a path, a user
+/// domain (`~`), a group (`@`), a Windows device name, or ending in `.`.
+pub fn profile_name_problem(name: &str) -> Option<String> {
+    let Some(first) = name.chars().next() else {
+        return Some("it is empty".into());
+    };
+    if name.len() > MAX_PROFILE_NAME_LEN {
+        return Some(format!(
+            "it is longer than {MAX_PROFILE_NAME_LEN} characters"
+        ));
+    }
+    if !first.is_ascii_alphanumeric() {
+        return Some("it must start with a letter or digit".into());
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Some(format!(
+            "it contains {c:?}; only A-Z, a-z, 0-9, '.', '_' and '-' are allowed"
+        ));
+    }
+    local_profile_name_problem(name)
+}
+
+/// `name`, if it can name an existing local profile (see
+/// [`local_profile_name_problem`]); otherwise an error that says why.
+pub fn check_profile_name(name: &str) -> Result<&str> {
+    match local_profile_name_problem(name) {
+        None => Ok(name),
+        Some(why) => Err(ClientError::BadProfileName(format!(
+            "{name:?} can't be a profile name: {why}"
+        ))),
+    }
+}
+
+/// `name`, if it can be the name of a new profile (see
+/// [`profile_name_problem`]); otherwise an error that says why and what a
+/// name may be.
+pub fn check_new_profile_name(name: &str) -> Result<&str> {
+    match profile_name_problem(name) {
+        None => Ok(name),
+        Some(why) => Err(ClientError::BadProfileName(format!(
+            "{name:?} can't be the name of a new profile: {why} (a profile name is \
+             {PROFILE_NAME_RULE})"
+        ))),
+    }
+}
+
+/// The name among `existing` that differs from `profile` only in case, if
+/// any. On Windows and macOS such names are the same file.
+pub fn case_twin<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+    profile: &str,
+) -> Option<&'a str> {
+    existing
+        .into_iter()
+        .find(|n| *n != profile && n.eq_ignore_ascii_case(profile))
+}
+
+/// Whether two client certificates name the same identity (their Common
+/// Name, which is the client's name). A certificate that's missing or doesn't
+/// parse matches nothing.
+pub fn same_identity(a: Option<&str>, b: Option<&str>) -> bool {
+    let cn = |pem: Option<&str>| crate::tls::extract_cn(pem?).ok().flatten();
+    matches!((cn(a), cn(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether Windows opens `name` as a device rather than a file: `CON`, `PRN`,
+/// `AUX`, `NUL`, `COM0`-`COM9` and `LPT0`-`LPT9`, in any case, and with any
+/// extension (`nul.txt`, `Com1.json`).
+pub fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// Whether `domain` is a well-formed private user domain: `~` and then a name
+/// that passes [`profile_name_problem`]. `login` saves the server's word for the
+/// user's domain as the profile's default only if it is.
+pub fn is_private_domain_name(domain: &str) -> bool {
+    domain
+        .strip_prefix('~')
+        .is_some_and(|name| profile_name_problem(name).is_none())
+}
+
+/// Whether two server URLs name the same server: compared parsed, so
+/// `https://Host:8443` and `https://host:8443/` match. A URL that doesn't parse
+/// matches only itself.
+pub fn same_server(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+/// Whether two CA PEMs hold the same certificates, whatever their line endings
+/// or order. A PEM that doesn't parse, or holds none, matches nothing.
+pub fn same_ca(a: &str, b: &str) -> bool {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let ders = |pem: &str| -> Option<Vec<Vec<u8>>> {
+        let mut v = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .map(|c| c.ok().map(|c| c.to_vec()))
+            .collect::<Option<Vec<_>>>()?;
+        v.sort();
+        (!v.is_empty()).then_some(v)
+    };
+    matches!((ders(a), ders(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Keys this process has derived from a passphrase to open a profile, by
+/// profile name: in memory only, so the command's own later opens of the same
+/// profile (and the sync after it) don't ask again. Nothing here reaches the
+/// disk; only `bbk unlock` and `bbk login` write the unlock cache.
+static OPENED_KEKS: std::sync::Mutex<
+    std::collections::BTreeMap<String, zeroize::Zeroizing<[u8; 32]>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn opened_kek(profile: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    OPENED_KEKS.lock().ok()?.get(profile).cloned()
+}
+
+fn remember_kek(profile: &str, kek: &[u8; 32]) {
+    if let Ok(mut m) = OPENED_KEKS.lock() {
+        m.insert(profile.to_string(), zeroize::Zeroizing::new(*kek));
+    }
+}
+
+#[cfg(test)]
+mod profile_name_tests {
+    use super::*;
+
+    #[test]
+    fn profile_names_are_plain_and_bounded() {
+        for ok in [
+            "admin",
+            "alice",
+            "Bob-2",
+            "ci_runner",
+            "a",
+            "a.b",
+            "a..b",
+            "0day",
+            "console",
+            "com10",
+            "lpt",
+            &"x".repeat(64),
+        ] {
+            assert_eq!(profile_name_problem(ok), None, "{ok:?}");
+            assert!(check_profile_name(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-flag",
+            "_x",
+            "~alice",
+            "@ops",
+            "a@b",
+            "a/b",
+            "a\\b",
+            "../../AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/u.cmd",
+            "../../.config/autostart/x.desktop",
+            "C:evil",
+            "c:\\x",
+            "a b",
+            "tab\there",
+            "nl\n",
+            "nul\0",
+            "é",
+            "CON",
+            "con.json",
+            "Nul.txt",
+            "aux",
+            "PRN",
+            "com1",
+            "LPT9.x",
+            &"x".repeat(65),
+        ] {
+            assert!(profile_name_problem(bad).is_some(), "{bad:?}");
+            let err = check_new_profile_name(bad).unwrap_err().to_string();
+            // The message escapes the name, so a control character in a
+            // server-supplied name never reaches the terminal raw.
+            assert!(!err.contains('\n') && !err.contains('\0'), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn per_profile_paths_refuse_bad_names_before_touching_the_disk() {
+        for bad in ["../x", "a/b", "a\\b", "", "..", "alice.", "C:x", "CON"] {
+            assert!(
+                Session::profile_file("sync", bad, ".json").is_err(),
+                "{bad:?}"
+            );
+            assert!(Session::path_for(bad).is_err(), "{bad:?}");
+            assert!(Session::domain_pointer_path(bad).is_err(), "{bad:?}");
+            assert!(Session::exists(bad).is_err(), "{bad:?}");
+            assert!(Session::write_active_pointer(bad).is_err(), "{bad:?}");
+            assert!(Session::write_domain_pref(bad, "~x").is_err(), "{bad:?}");
+            assert!(Session::read_domain_pref(bad).is_none(), "{bad:?}");
+        }
+        let p = Session::profile_file("share", "alice", ".json").unwrap();
+        assert!(p.ends_with(std::path::Path::new("share").join("alice.json")));
+    }
+
+    #[test]
+    fn private_domain_names() {
+        assert!(is_private_domain_name("~alice"));
+        assert!(is_private_domain_name("~ci-runner.01"));
+        for bad in [
+            "",
+            "~",
+            "alice",
+            "~~alice",
+            "~../x",
+            "~a/b",
+            "~a\\b",
+            "~a\nb",
+            "~a\u{1b}[31m",
+            "~con",
+            " ~alice",
+        ] {
+            assert!(!is_private_domain_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn two_tiers_new_names_strict_existing_names_safe() {
+        // Names an older bbk could save: they open, but `login` won't make one.
+        for legacy in [
+            "ops@corp",
+            "Bob Smith",
+            "~alice",
+            "a+b",
+            "_x",
+            "-x",
+            "caf\u{e9}",
+        ] {
+            assert_eq!(local_profile_name_problem(legacy), None, "{legacy:?}");
+            assert!(check_profile_name(legacy).is_ok(), "{legacy:?}");
+            assert!(profile_name_problem(legacy).is_some(), "{legacy:?}");
+            assert!(check_new_profile_name(legacy).is_err(), "{legacy:?}");
+        }
+        // Both tiers block every traversal, drive, stream, device, hidden name,
+        // control character, and the trailing dot or space Windows drops.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            ".hidden",
+            "../../AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/u.cmd",
+            "..\\..\\x",
+            "a/b",
+            "a\\b",
+            "/etc",
+            "C:x",
+            "C:\\x",
+            "x:stream",
+            "\\\\server\\share",
+            "nl\n",
+            "nul\0",
+            "esc\u{1b}",
+            "alice.",
+            "alice ",
+            "alice..",
+            "CON",
+            "con.json",
+            "Com1",
+        ] {
+            assert!(local_profile_name_problem(bad).is_some(), "{bad:?}");
+            assert!(profile_name_problem(bad).is_some(), "{bad:?}");
+            assert!(Session::path_for(bad).is_err(), "{bad:?}");
+        }
+        assert!(local_profile_name_problem(&"x".repeat(200)).is_none());
+        assert!(local_profile_name_problem(&"x".repeat(201)).is_some());
+    }
+
+    #[test]
+    fn case_twins_collide() {
+        let names = ["alice", "Bob", "ops@corp"];
+        assert_eq!(case_twin(names, "Alice"), Some("alice"));
+        assert_eq!(case_twin(names, "ALICE"), Some("alice"));
+        assert_eq!(case_twin(names, "bob"), Some("Bob"));
+        assert_eq!(case_twin(names, "OPS@CORP"), Some("ops@corp"));
+        // The same name is a re-login, not a twin; a new name has none.
+        assert_eq!(case_twin(names, "alice"), None);
+        assert_eq!(case_twin(names, "carol"), None);
+    }
+
+    #[test]
+    fn identity_is_the_certificate_name() {
+        let ca = crate::tls::Ca::generate().unwrap();
+        let cert = |name: &str| {
+            crate::tls::issue_client_cert(&ca, name, 1)
+                .unwrap()
+                .cert_pem
+        };
+        let (alice, alice2, bob) = (cert("alice"), cert("alice"), cert("bob"));
+        assert!(same_identity(Some(&alice), Some(&alice2)), "rotated");
+        assert!(!same_identity(Some(&alice), Some(&bob)));
+        assert!(!same_identity(None, Some(&alice)));
+        assert!(!same_identity(Some("junk"), Some("junk")));
+    }
+
+    #[test]
+    fn windows_device_names() {
+        for d in [
+            "CON",
+            "con",
+            "con.txt",
+            "CON .txt",
+            "Com1",
+            "lpt0.json",
+            "AUX",
+        ] {
+            assert!(is_windows_device_name(d), "{d:?}");
+        }
+        for n in ["console", "com", "com10", "comx", "nul_", "xcon"] {
+            assert!(!is_windows_device_name(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn server_and_ca_pins_compare_by_meaning() {
+        assert!(same_server("https://host:8443", "https://HOST:8443/"));
+        assert!(same_server(" https://host:8443/ ", "https://host:8443"));
+        assert!(same_server("https://host:443", "https://host"));
+        assert!(!same_server("https://host:8443", "https://evil:8443"));
+        assert!(!same_server("https://host:8443", "https://host:9443"));
+        assert!(!same_server("https://host:8443", "http://host:8443"));
+        assert!(!same_server("not a url", "https://host"));
+
+        let a = crate::tls::Ca::generate().unwrap().cert_pem;
+        let b = crate::tls::Ca::generate().unwrap().cert_pem;
+        assert!(same_ca(&a, &a));
+        assert!(same_ca(&a, &a.replace('\n', "\r\n")));
+        assert!(!same_ca(&a, &b));
+        assert!(!same_ca(&a, &format!("{a}{b}")));
+        assert!(!same_ca("", ""));
+        assert!(!same_ca("junk", "junk"));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -71,6 +495,10 @@ pub enum ClientError {
 
     #[error("session file at {path}: {detail}")]
     SessionIo { path: String, detail: String },
+
+    /// A profile name that fails [`profile_name_problem`].
+    #[error("{0}")]
+    BadProfileName(String),
 
     #[error("http: {}", http_error_detail(.0))]
     Http(#[from] reqwest::Error),
@@ -256,11 +684,19 @@ impl Session {
         Ok(home.join(".bbk"))
     }
 
+    /// `~/.bbk/<dir>/<profile><suffix>`, for a profile name that passes
+    /// [`check_profile_name`]. Every per-profile file under `~/.bbk` is named
+    /// through here; `dir` and `suffix` are the caller's own constants.
+    pub(crate) fn profile_file(dir: &str, profile: &str, suffix: &str) -> Result<PathBuf> {
+        let profile = check_profile_name(profile)?;
+        Ok(Self::bbk_dir()?
+            .join(dir)
+            .join(format!("{profile}{suffix}")))
+    }
+
     /// `~/.bbk/profiles/<profile>.json`.
     pub fn path_for(profile: &str) -> Result<PathBuf> {
-        Ok(Self::bbk_dir()?
-            .join("profiles")
-            .join(format!("{profile}.json")))
+        Self::profile_file("profiles", profile, ".json")
     }
 
     /// Legacy single-session path, read as the `default` profile if no
@@ -291,6 +727,7 @@ impl Session {
 
     /// Persist the active-profile pointer.
     pub fn write_active_pointer(name: &str) -> Result<()> {
+        let name = check_profile_name(name)?;
         let path = Self::active_pointer_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -305,7 +742,7 @@ impl Session {
     /// plaintext pointer (the domain name is not a secret; the credentials it
     /// gates remain in the encrypted profile).
     fn domain_pointer_path(profile: &str) -> Result<PathBuf> {
-        Ok(Self::bbk_dir()?.join("domains").join(profile))
+        Self::profile_file("domains", profile, "")
     }
 
     /// Read a profile's saved default domain, if any.
@@ -322,6 +759,12 @@ impl Session {
 
     /// Persist a profile's default domain.
     pub fn write_domain_pref(profile: &str, domain: &str) -> Result<()> {
+        if domain.trim().is_empty() || domain.chars().any(char::is_control) {
+            return Err(ClientError::SessionIo {
+                path: format!("domains/{profile}"),
+                detail: format!("{domain:?} is not a domain name"),
+            });
+        }
         let path = Self::domain_pointer_path(profile)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -351,8 +794,12 @@ impl Session {
                 let entry = entry?;
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    // A file whose name isn't a valid profile name can't be
+                    // opened as one, so it isn't listed.
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        names.push(stem.to_string());
+                        if local_profile_name_problem(stem).is_none() {
+                            names.push(stem.to_string());
+                        }
                     }
                 }
             }
@@ -417,42 +864,106 @@ impl Session {
 
     /// Parse raw profile bytes that may be either a `v2` encrypted envelope
     /// or a legacy plaintext `Session`. Encrypted profiles are decrypted using
-    /// the unlock agent or an available passphrase, prompted for only if
-    /// `prompt`.
+    /// a key this process already has for the profile, the unlock cache, or an
+    /// available passphrase, prompted for only if `prompt`.
     fn from_profile_bytes(profile: &str, bytes: &[u8], prompt: bool) -> Result<Self> {
         // Try the encrypted envelope first; fall back to plaintext.
-        if let Ok(env) = serde_json::from_slice::<crate::credstore::EncryptedProfile>(bytes) {
-            if env.v >= 2 {
-                // 1) cached KEK from the agent (no prompt, no Argon2id re-run).
-                if let Some(kek) = crate::credstore::agent_get(profile) {
-                    if let Ok(inner) = env.open_with_kek(kek.as_slice()) {
-                        return Ok(serde_json::from_slice(&inner)?);
-                    }
-                    // Stale/rotated KEK: fall through to passphrase.
+        if let Some(env) = crate::credstore::sealed_profile(bytes) {
+            // 1) a key this process derived from the passphrase, then the
+            //    unlock cache that `bbk unlock` and `bbk login` write (no
+            //    prompt, no Argon2id re-run). A key from the cache isn't
+            //    remembered, so `bbk lock` and expiry stop a long-running
+            //    process (`bbk mcp`) from opening the profile again.
+            for kek in [opened_kek(profile), crate::credstore::agent_get(profile)]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(inner) = env.open_with_kek(kek.as_slice()) {
+                    return Ok(serde_json::from_slice(&inner)?);
                 }
-                // 2) passphrase (env var or interactive prompt). Refresh the
-                //    agent so subsequent commands in the TTL don't re-prompt.
-                let from_env = std::env::var("BLACKBOOK_PASSPHRASE").is_ok_and(|p| !p.is_empty());
-                if !prompt && !from_env {
-                    return Err(crate::credstore::CredError::Locked.into());
-                }
-                let pass = crate::credstore::resolve_passphrase(
-                    None,
-                    &format!("Passphrase for profile '{profile}': "),
-                    false,
-                )?;
-                let kek = env.derive_kek(&pass)?;
-                let inner = env.open_with_kek(kek.as_slice())?;
-                let _ = crate::credstore::agent_store(
-                    profile,
-                    kek.as_slice(),
-                    crate::credstore::DEFAULT_AGENT_TTL_SECS,
-                );
-                return Ok(serde_json::from_slice(&inner)?);
+                // Stale/rotated KEK: try the next source.
             }
+            // 2) passphrase (env var or interactive prompt). The derived key
+            //    is kept in this process only: nothing is written to the
+            //    unlock cache, so a later command asks again unless the user
+            //    ran `bbk unlock`.
+            let from_env = std::env::var("BLACKBOOK_PASSPHRASE").is_ok_and(|p| !p.is_empty());
+            if !prompt && !from_env {
+                return Err(crate::credstore::CredError::Locked.into());
+            }
+            let pass = crate::credstore::resolve_passphrase(
+                None,
+                &format!("Passphrase for profile '{profile}': "),
+                false,
+            )?;
+            let kek = env.derive_kek(&pass)?;
+            let inner = env.open_with_kek(kek.as_slice())?;
+            remember_kek(profile, &kek);
+            return Ok(serde_json::from_slice(&inner)?);
         }
         // Legacy plaintext profile.
         Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// The saved bytes of `profile`, if it has been saved (the legacy
+    /// `session.json` counts as `default`). Reads only: opens nothing.
+    pub fn read_saved(profile: &str) -> Result<Option<Vec<u8>>> {
+        let mut path = Self::path_for(profile)?;
+        if !path.exists() {
+            let legacy = Self::legacy_path()?;
+            if profile == "default" && legacy.exists() {
+                path = legacy;
+            } else {
+                return Ok(None);
+            }
+        }
+        fs::read(&path)
+            .map(Some)
+            .map_err(|e| ClientError::SessionIo {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            })
+    }
+
+    /// A saved profile whose name differs from `profile` only in case, if
+    /// any (see [`case_twin`]).
+    pub fn case_twin_of(profile: &str) -> Result<Option<String>> {
+        let names = Self::list_profiles()?;
+        // On a case-sensitive filesystem `alice` and `Alice` can both exist
+        // already; each is then its own profile, and logs in as itself.
+        if names.iter().any(|n| n == profile) {
+            return Ok(None);
+        }
+        Ok(case_twin(names.iter().map(String::as_str), profile).map(str::to_string))
+    }
+
+    /// Whether `profile` has been saved.
+    pub fn exists(profile: &str) -> Result<bool> {
+        Ok(Self::path_for(profile)?.exists()
+            || (profile == "default" && Self::legacy_path()?.exists()))
+    }
+
+    /// Rename `profile`'s saved file (and the legacy `session.json`, for
+    /// `default`) to `<file>.replaced-<unix time>`, out of the way of a new
+    /// login but not deleted. Returns where each went.
+    pub fn set_aside(profile: &str) -> Result<Vec<PathBuf>> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut moved = Vec::new();
+        let mut files = vec![Self::path_for(profile)?];
+        if profile == "default" {
+            files.push(Self::legacy_path()?);
+        }
+        for path in files.into_iter().filter(|p| p.exists()) {
+            let mut aside = path.clone().into_os_string();
+            aside.push(format!(".replaced-{secs}"));
+            let aside = PathBuf::from(aside);
+            fs::rename(&path, &aside)?;
+            moved.push(aside);
+        }
+        Ok(moved)
     }
 
     /// Generate a fresh random Client Master Key if this session doesn't have
@@ -484,11 +995,16 @@ impl Session {
         Some(out)
     }
 
-    /// Encrypt + save into a named profile under `passphrase`, seed the unlock
-    /// agent so the next command doesn't re-prompt, and mark the profile
-    /// active. This is the Phase 2 login path — credentials are never written
+    /// Encrypt + save into a named profile under `passphrase` (owner-only,
+    /// written atomically), and mark the profile active. Returns the file and
+    /// the envelope's KEK, which `login` caches; this writes no unlock cache
+    /// itself. This is the Phase 2 login path — credentials are never written
     /// to disk in the clear.
-    pub fn save_encrypted(&self, profile: &str, passphrase: &str) -> Result<PathBuf> {
+    pub fn save_encrypted(
+        &self,
+        profile: &str,
+        passphrase: &str,
+    ) -> Result<(PathBuf, zeroize::Zeroizing<[u8; 32]>)> {
         // The serialized session is the credential bundle in the clear; wipe it
         // once it has been sealed into the on-disk envelope.
         let inner = zeroize::Zeroizing::new(serde_json::to_vec(self)?);
@@ -498,15 +1014,9 @@ impl Session {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, serde_json::to_vec_pretty(&env)?)?;
-        Self::harden(&path)?;
-        let _ = crate::credstore::agent_store(
-            profile,
-            kek.as_slice(),
-            crate::credstore::DEFAULT_AGENT_TTL_SECS,
-        );
+        crate::credstore::write_private(&path, &serde_json::to_vec_pretty(&env)?)?;
         Self::write_active_pointer(profile)?;
-        Ok(path)
+        Ok((path, kek))
     }
 
     // NOTE: the former plaintext `save()` / `save_named()` writers were removed
@@ -1053,13 +1563,21 @@ impl BlackbookClient {
     /// Open the tunnel relay WebSocket for `tunnel_id` by upgrading the existing
     /// mTLS reqwest client — so the client cert + pinned CA come for free, the
     /// same posture as every REST call. The bearer token rides an Authorization
-    /// header set before the upgrade.
-    pub async fn tunnel_connect_ws(&self, tunnel_id: &str) -> Result<TunnelWs> {
+    /// header set before the upgrade. `acceptor` declares that this side
+    /// enforces `tunnel accept --from/--allow`; the relay refuses an answerer
+    /// that doesn't.
+    pub async fn tunnel_connect_ws(&self, tunnel_id: &str, acceptor: bool) -> Result<TunnelWs> {
         use reqwest_websocket::RequestBuilderExt as _;
         let url = format!("{}/api/v1/tunnels/{}/ws", self.server, tunnel_id);
         let mut rb = self.http.request(reqwest::Method::GET, &url);
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
+        }
+        if acceptor {
+            rb = rb.header(
+                crate::tunnel_relay::ACCEPTOR_HEADER,
+                crate::tunnel_relay::ACCEPTOR_POLICY,
+            );
         }
         let resp = rb
             .upgrade()
@@ -1530,6 +2048,13 @@ impl BlackbookClient {
         self.handle(resp).await
     }
 
+    /// Admin-only: clear another client's MFA so it can enroll afresh.
+    pub async fn mfa_reset_client(&self, name: &str) -> Result<serde_json::Value> {
+        let url = format!("/api/v1/clients/{}/mfa-reset", urlencoding_simple(name));
+        let resp = self.req(reqwest::Method::POST, &url).send().await?;
+        self.handle(resp).await
+    }
+
     /// Admin-only: purge tombstoned secrets in the current domain. Returns
     /// the count deleted, the count of preserve_on_cleanup rows that were
     /// kept, and the names of every row that was removed.
@@ -1568,7 +2093,9 @@ impl BlackbookClient {
         opts: &FilePutOpts<'_>,
     ) -> Result<FileSummary> {
         let url = format!("/api/v1/files/{}", urlencoding_simple(name));
-        // Flags + K-of-N ride as query params (the body is the raw file).
+        // Flags, the quorum and key ids ride as query params (the body is the
+        // raw file). Key material and client names go in headers, below: a
+        // URL ends up in logs, and the server refuses them there.
         let mut qs: Vec<(String, String)> = Vec::new();
         if self.domain != "default" {
             qs.push(("domain".into(), self.domain.clone()));
@@ -1597,20 +2124,11 @@ impl BlackbookClient {
         if let Some(k) = opts.quorum {
             qs.push(("quorum".into(), k.to_string()));
         }
-        if !opts.signatories.is_empty() {
-            qs.push(("signatories".into(), opts.signatories.join(",")));
-        }
         if opts.external {
             qs.push(("external".into(), "true".into()));
         }
-        if let Some(m) = &opts.external_meta {
-            qs.push(("meta".into(), m.clone()));
-        }
         if opts.resident {
             qs.push(("resident".into(), "true".into()));
-        }
-        if let Some(kc) = &opts.key_component {
-            qs.push(("key_component".into(), kc.clone()));
         }
         if opts.server_copy {
             qs.push(("server_copy".into(), "true".into()));
@@ -1624,6 +2142,18 @@ impl BlackbookClient {
         let mut rb = self.req(reqwest::Method::PUT, &url).query(&qs).body(body);
         if let Some(m) = opts.mime {
             rb = rb.header(reqwest::header::CONTENT_TYPE, m);
+        }
+        if !opts.signatories.is_empty() {
+            rb = rb.header(
+                crate::server::SIGNATORIES_HEADER,
+                sensitive_header(&crate::server::encode_signatories_header(&opts.signatories))?,
+            );
+        }
+        if let Some(m) = &opts.external_meta {
+            rb = rb.header(crate::server::EXTERNAL_META_HEADER, sensitive_header(m)?);
+        }
+        if let Some(kc) = &opts.key_component {
+            rb = rb.header(crate::server::KEY_COMPONENT_HEADER, sensitive_header(kc)?);
         }
         let resp = rb.send().await?;
         self.handle(resp).await
@@ -1841,12 +2371,22 @@ impl BlackbookClient {
         self.handle(resp).await
     }
 
-    /// Verify the audit log hash chain. Returns the server's verdict as a
-    /// raw JSON value: `{ok: true, verified_through: N}` or
-    /// `{ok: false, verified_through: N, first_bad_id: M, reason: "…"}`.
+    /// Verify the audit log: hash chain, archive anchor, head checkpoint.
+    /// Returns the server's verdict as a raw JSON value: `{ok: true,
+    /// verified_through: N, anchor_through_id, head_checkpoint}` or `{ok:
+    /// false, verified_through: N, first_bad_id (if a row), reason: "…"}`.
     pub async fn audit_verify(&self) -> Result<serde_json::Value> {
         let resp = self
             .req(reqwest::Method::GET, "/api/v1/audit/verify")
+            .send()
+            .await?;
+        self.handle(resp).await
+    }
+
+    /// Accept the latest archive anchor without proof (admin; audited).
+    pub async fn audit_accept_anchor(&self) -> Result<serde_json::Value> {
+        let resp = self
+            .req(reqwest::Method::POST, "/api/v1/audit/anchor/accept")
             .send()
             .await?;
         self.handle(resp).await
@@ -2141,6 +2681,36 @@ fn urlencoding_simple(s: &str) -> String {
         }
     }
     out
+}
+
+/// A request header value marked sensitive, for key material and names:
+/// `Debug` hides it, and HTTP/2 would never add it to its compression table.
+/// An invalid value is refused here rather than sent; the error doesn't echo
+/// it.
+fn sensitive_header(value: &str) -> Result<reqwest::header::HeaderValue> {
+    let mut v = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "an upload header value is not valid ASCII",
+        ))
+    })?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+#[cfg(test)]
+mod upload_header_tests {
+    use super::sensitive_header;
+
+    #[test]
+    fn sensitive_header_hides_its_value() {
+        let v = sensitive_header("S2V5SGFsZg==").unwrap();
+        assert!(v.is_sensitive());
+        assert_eq!(v.to_str().unwrap(), "S2V5SGFsZg==");
+        assert!(!format!("{v:?}").contains("S2V5"));
+        assert!(sensitive_header("caf\u{e9}").is_err());
+        assert!(sensitive_header("a\nb").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 mod audit_archive;
+mod audit_integrity;
 pub mod auth;
 pub mod blackbook_core;
 mod client;
@@ -26,6 +27,7 @@ mod share_cli;
 mod share_crypto;
 mod sync_cli;
 pub mod tls;
+mod tunnel_allow;
 mod tunnel_client;
 mod tunnel_crypto;
 mod tunnel_relay;
@@ -71,8 +73,13 @@ struct Cli {
     #[arg(short = 'd', long, env = "DATABASE_URL")]
     database_url: Option<String>,
 
-    #[arg(short = 'L', long, default_value = "info")]
-    log_level: String,
+    /// Log level: off, error, warn, info, debug or trace. Overrides $RUST_LOG
+    /// when given; otherwise $RUST_LOG applies, and `info` when neither is
+    /// set. It raises only Blackbook's own logs: other crates (HTTP, TLS, the
+    /// web framework) never log above `info`, so they can't print URLs,
+    /// headers or bodies.
+    #[arg(short = 'L', long, value_parser = parse_log_level)]
+    log_level: Option<log::LevelFilter>,
 
     /// Domain to target for resource commands. Overrides $BLACKBOOK_DOMAIN and
     /// the profile's saved default (`domain use`). Falls back to `default`.
@@ -80,7 +87,10 @@ struct Cli {
     domain: Option<String>,
 
     /// Provide a 6-digit TOTP code; sent as X-Blackbook-MFA on every request.
-    /// Required when accessing a resource flagged `mfa_required`.
+    /// Required when accessing a resource flagged `mfa_required`, to replace
+    /// a verified authenticator (`mfa enroll`), and for an admin who has one
+    /// to run `client create`, `rotate`, `revoke` or `mfa-reset`. Each code is
+    /// accepted once: one code passes one MFA check.
     #[arg(short = 'm', long, global = true)]
     mfa: Option<String>,
 
@@ -104,10 +114,17 @@ enum Commands {
     /// Launch the web console — a browser front-end that drives this CLI.
     /// It serves one local page and runs your commands by re-invoking
     /// `blackbook`, so every command and flag stays in sync automatically.
+    /// It prints the address to open, carrying a per-launch token; only
+    /// requests with that token, naming that address, are served.
     Web {
         /// Address to bind (loopback by default — it's a local convenience).
         #[arg(short, long, default_value = "127.0.0.1:8088")]
         bind: String,
+        /// The only directory the console's commands read and write files in
+        /// (default ~/bbk-web, created if missing). Refused if it is your home
+        /// directory, is in or holds ~/.bbk, or holds secrets/, .env, .git or .ssh.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
     },
 
     /// Run an MCP (Model Context Protocol) server on stdio so AI agents can use
@@ -142,7 +159,18 @@ enum Commands {
     ///
     /// By default the profile is named after the authenticated identity
     /// (`admin` → profile `admin`, `dave` → profile `dave`). Override the
-    /// target profile with the global `--profile/-P`.
+    /// target profile with the global `--profile/-P`, which you must do if
+    /// the identity's name can't be a profile name (1-64 characters from
+    /// A-Z, a-z, 0-9, '.', '_', '-', starting with a letter or digit).
+    ///
+    /// Logging in to a profile that already exists is a re-login (after
+    /// `client rotate`, say): it takes the profile's passphrase and keeps its
+    /// client master key. It is refused if the bundle's CA or identity (its
+    /// certificate's name) differs from the profile's, unless you pass
+    /// --replace. With the same CA, the profile keeps its own server URL
+    /// even if the bundle names another; `-s` moves it.
+    ///
+    /// The profile is then active, and unlocked for 15 minutes.
     Login {
         /// Path to the bundle JSON (or `-` to read it from stdin).
         bundle: String,
@@ -150,18 +178,31 @@ enum Commands {
         /// admin bundle's default `127.0.0.1` isn't how you reach the host).
         #[arg(short = 's', long)]
         server: Option<String>,
+        /// Start an existing profile of the same name over, even though it's
+        /// pinned to another server or CA, or you can't open it. The old
+        /// profile file is renamed to `<name>.json.replaced-<time>`, not
+        /// deleted; its cached unlock key and default domain are cleared. The
+        /// new profile gets a new passphrase and a new client master key, so
+        /// items sealed under the old one (`--external-key`, resident files)
+        /// don't open from it.
+        #[arg(long)]
+        replace: bool,
     },
     /// Forget the active profile's saved session.
     Logout,
-    /// Unlock an encrypted profile for a while, caching the derived key in the
-    /// local agent so subsequent commands don't re-prompt. The passphrase
-    /// comes from $BLACKBOOK_PASSPHRASE or an interactive prompt.
+    /// Unlock an encrypted profile for a while, caching its derived key so
+    /// later commands don't ask for the passphrase. Only `unlock` and `login`
+    /// cache it: a command that asks for the passphrase doesn't. The
+    /// passphrase comes from $BLACKBOOK_PASSPHRASE or an interactive prompt.
+    /// While unlocked, the key is in $XDG_RUNTIME_DIR/bbk-agent (when that is
+    /// a private directory, as on most Linux systems) or else ~/.bbk/agent;
+    /// on Unix only you can read it. `lock` clears it.
     Unlock {
-        /// Minutes to keep the profile unlocked (default 15).
+        /// Minutes to keep the profile unlocked: 1 to 1440 (24 hours).
         #[arg(short = 't', long, default_value_t = 15)]
         ttl_minutes: u64,
     },
-    /// Clear the active profile's cached unlock key from the agent.
+    /// Clear the active profile's cached unlock key.
     Lock,
     /// Change the passphrase that encrypts the active profile (the credential
     /// bundle is re-sealed locally; the embedded client master key is preserved
@@ -342,9 +383,11 @@ enum Commands {
 
     /// Do what this client does to keep in step with the server: publish
     /// its share identity, rotate the keys of items you sealed whose readers
-    /// changed, and send the keys others asked for. Asks first unless --yes.
+    /// changed, and send the keys others asked for, to clients you trusted.
+    /// Asks first unless --yes, including whether to trust a new client.
     /// `--watch` keeps it running; `--auto on` makes it follow your other
-    /// commands.
+    /// commands. Neither asks, so neither sends to a client you haven't
+    /// trusted.
     Sync(sync_cli::SyncArgs),
 
     /// Manage API clients (admin only).
@@ -358,6 +401,7 @@ enum Commands {
     Domain(DomainCmd),
     /// Enroll / verify time-based one-time-password (TOTP) MFA for your
     /// own client. Required to read resources flagged `--mfa-required`.
+    /// Replacing a verified authenticator takes a code from it (`--mfa`).
     #[command(subcommand)]
     Mfa(MfaCmd),
     /// Approve another client's pending K-of-N access request.
@@ -380,8 +424,12 @@ enum Commands {
     Audit {
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: i64,
-        /// Instead of listing entries, verify the tamper-evidence hash
-        /// chain and report the first broken row (if any).
+        /// Instead of listing entries, verify the log and exit non-zero if it
+        /// was tampered with: every row's hash chain from the authenticated
+        /// archive anchor, and that the newest row the server checkpointed
+        /// is still there. Detects edited, deleted or reordered rows, and
+        /// truncation of rows older than the last checkpoint (taken every
+        /// minute and at each verify); not the removal of newer rows.
         #[arg(short = 'v', long)]
         verify: bool,
         /// Archive the oldest audit rows to a compressed, encrypted,
@@ -396,8 +444,8 @@ enum Commands {
         /// (RFC3339 or `YYYY-MM-DD[ HH:MM:SS]`).
         #[arg(long)]
         before: Option<String>,
-        /// With --archive: delete the archived rows from the DB (a chain
-        /// anchor is recorded so `--verify` still works on what remains).
+        /// With --archive: delete the archived rows from the DB, recording a
+        /// MAC'd chain anchor so `--verify` still works on what remains.
         #[arg(long)]
         prune: bool,
         /// Verify a named archive file's hash chain end to end.
@@ -406,6 +454,13 @@ enum Commands {
         /// List archive files on the server's data volume.
         #[arg(long)]
         list_archives: bool,
+        /// Accept the latest archive anchor without proof. Only for an anchor
+        /// written before anchors carried a MAC whose archive file is lost:
+        /// until then `--verify` fails and the head checkpoint is paused.
+        /// Recorded in the audit log. Prefer restoring the archive file and
+        /// restarting the server, which proves it instead.
+        #[arg(long)]
+        accept_anchor: bool,
     },
     /// Purge tombstoned secrets (whose `max_reads` was hit and whose crypto
     /// material has already been scrubbed) in the current domain. Secrets
@@ -418,27 +473,53 @@ enum TunnelCmd {
     /// Listener side: offer a tunnel to PEER, bind a local port, and forward
     /// each connection to the peer, who relays it to TARGET. ssh -L style.
     /// e.g. `tunnel forward bob --listen 127.0.0.1:5432 --to 10.0.0.5:5432`
+    ///
+    /// The peer dials TARGET only if they accepted with `--allow` naming it
+    /// exactly; otherwise each connection is closed and the reason they sent
+    /// is printed here.
     Forward {
         /// Peer client name to tunnel to (must be online to `accept`).
         peer: String,
         /// Local address to bind (host:port).
         #[arg(short = 'l', long)]
         listen: String,
-        /// Address the peer should dial for each connection (host:port).
+        /// Address the peer should dial for each connection (host:port). It
+        /// must match one of the peer's `tunnel accept --allow` entries.
         #[arg(short = 't', long = "to")]
         target: String,
         /// Forward UDP instead of TCP.
         #[arg(short = 'u', long)]
         udp: bool,
     },
-    /// Target side: wait for a tunnel offer addressed to you and serve the
-    /// peer's dial requests (connecting to whatever host:port they ask for).
-    /// Run this on the machine that can reach the target service.
+    /// Target side: accept PEER's tunnel offer and dial, for each connection
+    /// they open, only the destinations you allow. Run this on the machine
+    /// that can reach the target service.
+    /// e.g. `tunnel accept --from alice --allow 10.0.0.5:5432`
+    ///
+    /// Each --allow names one HOST:PORT exactly: the same port, and the same
+    /// host name (any case) or IP address. No wildcards or ranges. Any other
+    /// destination is refused and logged, and the tunnel stays up.
+    ///
+    /// A host name is resolved once per connection and the connection goes to
+    /// the addresses checked. It is refused if any of them is loopback,
+    /// link-local, unspecified, multicast, broadcast or a cloud metadata
+    /// service; to reach one of those, allow its literal IP (e.g.
+    /// `--allow 127.0.0.1:8080`, not `localhost:8080`).
     Accept {
-        /// Only accept an offer from this client name (else accept any offerer
-        /// who targeted you).
-        #[arg(short = 'f', long)]
-        from: Option<String>,
+        /// The client whose offer to accept. Required: the tunnel is dropped
+        /// if the peer that authenticates end to end is anyone else.
+        #[arg(short = 'f', long, value_name = "PEER", value_parser = parse_tunnel_peer)]
+        from: String,
+        /// A destination PEER may ask you to dial, as HOST:PORT (IPv6 as
+        /// [ADDR]:PORT). Repeat for more. At least one is required.
+        #[arg(
+            short = 'a',
+            long = "allow",
+            value_name = "HOST:PORT",
+            required = true,
+            value_parser = tunnel_allow::parse_dest
+        )]
+        allow: Vec<tunnel_allow::Dest>,
         /// Seconds to wait for an offer before giving up (default 300).
         #[arg(long, default_value_t = 300)]
         wait_timeout: u64,
@@ -517,7 +598,10 @@ enum FileCmd {
         #[arg(long, hide = true)]
         external_passphrase_env: bool,
     },
-    /// Download a file. Output defaults to ./<name> (or `-` for stdout).
+    /// Download a file to PATH (`-` for stdout). Without PATH it goes to
+    /// ./NAME, which must not exist yet, and only if NAME is a plain file
+    /// name: one with a path separator, ':', a leading '.', a control
+    /// character or a Windows device name needs an explicit PATH.
     Get {
         name: String,
         path: Option<PathBuf>,
@@ -598,6 +682,17 @@ enum ClientCmd {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Clear another client's MFA, e.g. after it lost its authenticator, so
+    /// it can run `mfa enroll` afresh. Until it enrolls and verifies again,
+    /// it can't read anything that requires MFA. Audited. You can't reset
+    /// your own: another admin must. If you have an authenticator yourself,
+    /// pass a current code from it with --mfa.
+    MfaReset {
+        name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -642,9 +737,15 @@ enum AclCmd {
 #[derive(Subcommand)]
 enum MfaCmd {
     /// Enroll: server generates a TOTP secret, prints the provisioning URI.
-    /// Add the URI to your authenticator app, then run `mfa verify CODE`.
+    /// Add the URI to your authenticator app, then run `mfa verify CODE`; the
+    /// new secret isn't used until then. To replace an authenticator you have
+    /// verified, pass a current code from it: `bbk --mfa CODE mfa enroll`.
+    /// The old one stays in force until you verify the new one, within 15
+    /// minutes. Lost it? An admin can run `bbk client mfa-reset NAME`.
     Enroll,
-    /// Verify a 6-digit code against the enrolled secret.
+    /// Verify a 6-digit code from the authenticator `mfa enroll` set up, which
+    /// makes it the one every MFA check uses. With nothing pending, checks a
+    /// code from your current one. Each code is accepted once.
     Verify { code: String },
 }
 
@@ -814,6 +915,33 @@ impl Database {
             .execute(&self.pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_blackbook_clients_cert_fp ON blackbook_clients(cert_fingerprint) WHERE revoked_at IS NULL")
             .execute(&self.pool).await?;
+        // MFA (auth.rs, "TOTP / MFA"): a secret staged by `mfa enroll` waits
+        // in `totp_pending_enc` until `mfa verify` makes it the active one,
+        // and `totp_last_step` is the latest time step accepted, which no
+        // code may reuse. Only a verified secret is ever active: an
+        // unverified one from before becomes pending, to be verified again.
+        self.migrate_once(
+            3,
+            "MFA: pending secrets and replay protection",
+            "ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_pending_enc BYTEA;
+             ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_pending_at TIMESTAMPTZ;
+             ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0;
+             UPDATE blackbook_clients
+                SET totp_pending_enc = totp_secret_enc, totp_pending_at = NOW(), totp_secret_enc = NULL
+              WHERE totp_secret_enc IS NOT NULL AND NOT totp_enrolled AND totp_pending_enc IS NULL;
+             UPDATE blackbook_clients SET totp_enrolled = FALSE
+              WHERE totp_enrolled AND totp_secret_enc IS NULL",
+        )
+        .await?;
+        // When the bootstrap admin first authenticated while its first-run
+        // bundle was on the data volume: the signal that deletes the bundle,
+        // checked again at every start (persistence::reconcile_admin_bundle).
+        self.migrate_once(
+            5,
+            "first-run admin bundle pickup: bundle_claimed_at",
+            "ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS bundle_claimed_at TIMESTAMP",
+        )
+        .await?;
 
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS blackbook_domain_members (
@@ -942,6 +1070,16 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+        // Anchors carry a MAC, and a trigger keeps both audit tables
+        // append-only outside the prune (audit_integrity.rs). The trigger is
+        // reinstalled on every start, which re-arms one that was dropped.
+        self.migrate_once(
+            4,
+            "audit integrity: anchor MAC",
+            "ALTER TABLE blackbook_audit_anchors ADD COLUMN IF NOT EXISTS mac CHAR(64)",
+        )
+        .await?;
+        audit_integrity::install_guard(&self.pool).await?;
 
         // File blobs: encrypted on disk under per-file DEK. The row's
         // friendly name/MIME/size are AEAD ciphertext; the integrity hash is
@@ -1109,6 +1247,17 @@ impl Database {
              ALTER TABLE blackbook_pages ADD COLUMN IF NOT EXISTS sealed_by TEXT
                  REFERENCES blackbook_clients(id) ON DELETE SET NULL;
              ALTER TABLE blackbook_pages ADD COLUMN IF NOT EXISTS key_id CHAR(64)",
+        )
+        .await?;
+        // A K-of-N request names the exact item it was opened for (the
+        // secret's resource_id or the file's page id), so its approvals
+        // release that item and no other: not a same-named item in another
+        // domain, nor one deleted and created again under the same name.
+        // Requests opened before this have none, and release nothing.
+        self.migrate_once(
+            2,
+            "K-of-N requests bound to their item",
+            "ALTER TABLE blackbook_access_requests ADD COLUMN IF NOT EXISTS resource_id TEXT",
         )
         .await?;
         // A client's share identity: the public keys others encrypt key
@@ -1748,8 +1897,12 @@ where
 {
     let held = || share_cli::held_key(session, kind, bb.domain(), name);
     match read(held()).await {
-        Err(client::ClientError::KeyNeeded { share_ready, .. }) => {
-            match share_cli::on_key_needed(bb, session, kind, name, share_ready).await? {
+        Err(client::ClientError::KeyNeeded {
+            share_ready,
+            sealer,
+            ..
+        }) => {
+            match share_cli::on_key_needed(bb, session, kind, name, share_ready, &sealer).await? {
                 share_cli::KeyOutcome::Received => Ok(read(held()).await),
                 share_cli::KeyOutcome::Requested { sealer } => Err(AppError::Client(format!(
                     "'{name}' is encrypted client-side by {sealer}, and you don't have its key yet. \
@@ -2046,10 +2199,238 @@ struct LoginBundle {
     // unknown fields, so we don't model them here.
 }
 
+/// What a login finds already saved under the profile name it is to use.
+enum PriorProfile {
+    /// Nothing: a new profile.
+    New,
+    /// The same server and CA (a re-login, e.g. after `client rotate`): its
+    /// client master key carries over, sealed again under its passphrase
+    /// (`None` for a legacy plaintext profile, which had none).
+    Same {
+        cmk: Option<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+    /// `--replace`: set aside, and started over.
+    Replaced,
+}
+
+/// Look at the profile `profile` before a login saves `new` over it. A
+/// re-login has to open it (with its passphrase) and match its CA and
+/// identity (see [`check_relogin`]); otherwise it's refused unless `replace`.
+/// A new profile's name must pass the strict rule, and not differ only in
+/// case from an existing one. On disk nothing is changed here; `new.server`
+/// may be set back to the profile's pinned URL.
+fn prior_profile(
+    profile: &str,
+    new: &mut client::Session,
+    replace: bool,
+    server_explicit: bool,
+) -> Result<PriorProfile> {
+    // `Alice` and `alice` are one file on Windows and macOS: logging in as
+    // one would open (or overwrite) the other, under a name its key store's
+    // binding doesn't match.
+    if let Some(twin) = client::Session::case_twin_of(profile)? {
+        return Err(AppError::Config(format!(
+            "there's already a profile '{twin}', and '{profile}' differs from it only in \
+             case, which Windows and macOS treat as the same name. Log in to it as \
+             `bbk -P {twin} login …`, or choose another name with `-P NAME`."
+        )));
+    }
+    let Some(bytes) = client::Session::read_saved(profile)? else {
+        client::check_new_profile_name(profile).map_err(|e| {
+            AppError::Config(format!("{e}. Choose another: `bbk -P NAME login …`."))
+        })?;
+        return Ok(PriorProfile::New);
+    };
+    if replace {
+        return Ok(PriorProfile::Replaced);
+    }
+    let start_over = format!(
+        "use another profile name (`bbk -P NAME login …`), or pass --replace to set \
+         '{profile}' aside and start it over with a new client master key"
+    );
+    let (old, passphrase): (client::Session, _) = match credstore::sealed_profile(&bytes) {
+        Some(env) => {
+            let pass = credstore::resolve_passphrase(
+                None,
+                &format!("Passphrase for existing profile '{profile}': "),
+                false,
+            )
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "profile '{profile}' already exists and is passphrase-protected: {e}. \
+                     Logging in to it again needs its passphrase; or {start_over}."
+                ))
+            })?;
+            let inner = env.open_with_passphrase(&pass).map_err(|_| {
+                AppError::Config(format!(
+                    "that passphrase doesn't open the existing profile '{profile}'. Log in \
+                     again with its passphrase, or {start_over}."
+                ))
+            })?;
+            (serde_json::from_slice(&inner)?, Some(pass))
+        }
+        None => (
+            serde_json::from_slice(&bytes).map_err(|e| {
+                AppError::Config(format!(
+                    "the existing profile '{profile}' can't be read ({e}); {start_over}."
+                ))
+            })?,
+            None,
+        ),
+    };
+    for note in check_relogin(profile, &old, new, server_explicit)
+        .map_err(|e| AppError::Config(format!("{e} If you trust this bundle, {start_over}.")))?
+    {
+        eprintln!("note: {note}");
+    }
+    Ok(PriorProfile::Same {
+        cmk: old.cmk.clone(),
+        passphrase,
+    })
+}
+
+/// Whether a login may carry the profile `old` (and its client master key)
+/// over to the bundle `new`. Returns notes to show, or why it's refused.
+///
+/// - The CA must be the same: it is what the connection is verified against,
+///   so it pins the server. A legacy profile that pinned no CA has only its
+///   URL to go by, which then has to match.
+/// - The identity must be the same: the client certificates' Common Name, the
+///   client's name, which `client rotate` keeps.
+/// - With the same CA, a different URL is only another way to reach the same
+///   server (`client create` and `client rotate` write the admin's URL into
+///   the bundle). The profile keeps its pinned URL, unless `-s` was given
+///   (`server_explicit`), which moves it to that URL.
+fn check_relogin(
+    profile: &str,
+    old: &client::Session,
+    new: &mut client::Session,
+    server_explicit: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let same_url = client::same_server(&old.server, &new.server);
+    match (old.ca_pem.as_deref(), new.ca_pem.as_deref()) {
+        (Some(old_ca), Some(new_ca)) if client::same_ca(old_ca, new_ca) => {}
+        (Some(_), _) => {
+            return Err(format!(
+                "profile '{profile}' is pinned to the CA of {}, but this bundle has a \
+                 different CA. Logging in over it would carry the profile's client master key \
+                 to another server, so it is refused.",
+                old.server
+            ));
+        }
+        (None, _) if !same_url => {
+            return Err(format!(
+                "profile '{profile}' pinned no CA, only the server {}, and this bundle is for \
+                 {:?}. Logging in over it would carry the profile's client master key to \
+                 another server, so it is refused.",
+                old.server, new.server
+            ));
+        }
+        (None, _) => notes.push(format!(
+            "profile '{profile}' pinned no CA; from now on it is pinned to this bundle's."
+        )),
+    }
+    if !client::same_identity(old.cert_pem.as_deref(), new.cert_pem.as_deref()) {
+        let cn = |pem: Option<&str>| {
+            pem.and_then(|p| tls::extract_cn(p).ok().flatten())
+                .unwrap_or_else(|| "?".into())
+        };
+        return Err(format!(
+            "profile '{profile}' is the identity {:?}, but this bundle is for {:?}. Logging \
+             in over it would give the profile's client master key to another identity, so \
+             it is refused.",
+            cn(old.cert_pem.as_deref()),
+            cn(new.cert_pem.as_deref())
+        ));
+    }
+    if !same_url {
+        if server_explicit {
+            notes.push(format!(
+                "profile '{profile}' moves from {} to {:?} (same CA).",
+                old.server, new.server
+            ));
+        } else {
+            notes.push(format!(
+                "this bundle names the server {:?}; profile '{profile}' keeps its own URL, {}, \
+                 which has the same CA (pass -s URL to change it).",
+                new.server, old.server
+            ));
+            new.server = old.server.clone();
+        }
+    }
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod relogin_tests {
+    use super::*;
+
+    fn session(server: &str, ca: Option<&str>, cert: &str) -> client::Session {
+        client::Session {
+            server: server.into(),
+            token: Some("t".into()),
+            cert_pem: Some(cert.into()),
+            key_pem: Some("k".into()),
+            ca_pem: ca.map(str::to_string),
+            cmk: Some("cmk".into()),
+        }
+    }
+
+    #[test]
+    fn relogin_pins_ca_and_identity_not_the_url() {
+        let ca = tls::Ca::generate().unwrap();
+        let other_ca = tls::Ca::generate().unwrap();
+        let cert = |name: &str| tls::issue_client_cert(&ca, name, 1).unwrap().cert_pem;
+        let (alice, alice_rotated, bob) = (cert("alice"), cert("alice"), cert("bob"));
+        let pinned = "https://vault.internal:8443";
+        let old = session(pinned, Some(&ca.cert_pem), &alice);
+
+        // Same CA and identity, the same URL: a plain re-login.
+        let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
+        assert_eq!(check_relogin("alice", &old, &mut new, false), Ok(vec![]));
+
+        // The admin's URL in a rotated bundle: the profile keeps its own.
+        let mut new = session("https://127.0.0.1:8443", Some(&ca.cert_pem), &alice_rotated);
+        let notes = check_relogin("alice", &old, &mut new, false).unwrap();
+        assert_eq!(new.server, pinned);
+        assert!(notes[0].contains("keeps its own URL"), "{notes:?}");
+        // ...unless -s names a URL on purpose.
+        let mut new = session(
+            "https://bb.example:8443",
+            Some(&ca.cert_pem),
+            &alice_rotated,
+        );
+        check_relogin("alice", &old, &mut new, true).unwrap();
+        assert_eq!(new.server, "https://bb.example:8443");
+
+        // Another CA, whatever the URL: refused.
+        for url in [pinned, "https://evil:8443"] {
+            let mut new = session(url, Some(&other_ca.cert_pem), &alice_rotated);
+            let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+            assert!(err.contains("different CA"), "{err}");
+        }
+        // Another identity under the same CA: refused.
+        let mut new = session(pinned, Some(&ca.cert_pem), &bob);
+        let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+        assert!(err.contains("another identity"), "{err}");
+
+        // A legacy profile with no CA has only its URL to go by.
+        let legacy = session(pinned, None, &alice);
+        let mut new = session("https://evil:8443", Some(&ca.cert_pem), &alice_rotated);
+        assert!(check_relogin("alice", &legacy, &mut new, false).is_err());
+        let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
+        let notes = check_relogin("alice", &legacy, &mut new, false).unwrap();
+        assert!(notes[0].contains("pinned no CA"), "{notes:?}");
+    }
+}
+
 async fn cmd_login(
     bundle: String,
     server_override: Option<String>,
     profile_override: Option<String>,
+    replace: bool,
 ) -> Result<()> {
     let raw = if bundle == "-" {
         use std::io::Read;
@@ -2070,6 +2451,7 @@ async fn cmd_login(
         ca_pem: b.ca_pem,
         cmk: None,
     };
+    let server_explicit = server_override.is_some();
     if let Some(s) = server_override {
         session.server = s;
     }
@@ -2101,51 +2483,114 @@ async fn cmd_login(
         )));
     }
 
+    // The profile is looked at before the bundle's server is contacted, when
+    // its name is known: from `-P`, or else the existing profile named like
+    // the bundle's certificate (the client's name, which `whoami` should
+    // confirm). A re-login to another CA or identity stops here, and one to
+    // the same CA goes to the profile's own URL.
+    let early = profile_override.clone().or_else(|| {
+        let cn = session
+            .cert_pem
+            .as_deref()
+            .and_then(|c| tls::extract_cn(c).ok().flatten())?;
+        (client::local_profile_name_problem(&cn).is_none()
+            && client::Session::exists(&cn).unwrap_or(false))
+        .then_some(cn)
+    });
+    let mut prior = None;
+    if let Some(p) = early.as_deref() {
+        client::check_profile_name(p)?;
+        prior = Some(prior_profile(p, &mut session, replace, server_explicit)?);
+    }
+
     let bb = client::BlackbookClient::from_session(&session)?;
     let me = bb.whoami().await?;
     // Profile defaults to the authenticated identity's name; --profile/-P
-    // (or $BLACKBOOK_PROFILE) overrides.
-    let profile = profile_override.unwrap_or_else(|| me.name.clone());
+    // (or $BLACKBOOK_PROFILE) overrides. The server's name becomes a file
+    // name, so it has to be a valid profile name (and, for a new profile,
+    // pass the strict rule: `prior_profile` checks that).
+    let profile = match profile_override {
+        Some(p) => p,
+        None => {
+            if let Some(why) = client::local_profile_name_problem(&me.name) {
+                return Err(AppError::Config(format!(
+                    "the server calls this identity {:?}, which can't be a profile name ({why}). \
+                     Choose one: `bbk -P NAME login …`.",
+                    me.name
+                )));
+            }
+            if early.as_deref().is_some_and(|e| e != me.name) {
+                return Err(AppError::Config(format!(
+                    "this bundle's certificate is for {:?}, but the server calls the identity \
+                     {:?}; not logging in. Choose the profile with `bbk -P NAME login …`.",
+                    early.unwrap_or_default(),
+                    me.name
+                )));
+            }
+            me.name.clone()
+        }
+    };
 
     // Decide whether this is a *fresh* login (mint a new CMK + new passphrase)
     // or a *re-login* into an existing profile (carry the CMK forward, reuse
     // the existing passphrase) — the latter is what `client rotate` does, and
     // a fresh CMK there would orphan all prior CMK-sealed external data.
-    let existing = client::Session::load_named(&profile).ok();
-    let carried_cmk = existing.as_ref().and_then(|s| s.cmk.clone());
-    let reuse = carried_cmk.is_some();
-
-    let pass = if reuse {
-        // Re-login: the user must prove the existing passphrase (no confirm).
-        credstore::resolve_passphrase(
-            None,
-            &format!("Passphrase for existing profile '{profile}': "),
-            false,
-        )
-        .map_err(|e| {
-            AppError::Config(format!("the existing profile is passphrase-protected: {e}"))
-        })?
-    } else {
+    let prior = match prior {
+        Some(p) => p,
+        None => prior_profile(&profile, &mut session, replace, server_explicit)?,
+    };
+    let choose = || {
         credstore::resolve_passphrase(None, "Choose a passphrase to protect this profile: ", true)
             .map_err(|e| {
-            AppError::Config(format!(
-                "a passphrase is required to protect local credentials: {e}"
-            ))
-        })?
+                AppError::Config(format!(
+                    "a passphrase is required to protect local credentials: {e}"
+                ))
+            })
     };
+    let replacing = matches!(prior, PriorProfile::Replaced);
+    let (carried_cmk, pass) = match prior {
+        PriorProfile::Same {
+            cmk,
+            passphrase: Some(pass),
+        } => (cmk, pass),
+        PriorProfile::Same {
+            cmk,
+            passphrase: None,
+        } => (cmk, choose()?),
+        PriorProfile::New | PriorProfile::Replaced => (None, choose()?),
+    };
+    let reuse = carried_cmk.is_some();
 
     // Carry the prior CMK forward; only mint one if there was none.
     session.cmk = carried_cmk;
     let minted = session.ensure_cmk();
 
-    let path = session.save_encrypted(&profile, &pass)?;
+    if replacing {
+        credstore::agent_clear(&profile);
+        client::Session::clear_domain_pref(&profile)?;
+        for aside in client::Session::set_aside(&profile)? {
+            println!(
+                "Set the old profile '{profile}' aside as {} (--replace). Its client master key \
+                 is only in that file: items sealed under it don't open from the new profile.",
+                aside.display()
+            );
+        }
+    }
+    let (path, kek) = session.save_encrypted(&profile, &pass)?;
+    // `login` leaves the profile unlocked, as `bbk unlock` would for 15 minutes.
+    if let Err(e) =
+        credstore::agent_store(&profile, kek.as_slice(), credstore::DEFAULT_AGENT_TTL_SECS)
+    {
+        eprintln!("warning: couldn't cache the unlock key ({e}); run `bbk unlock` to unlock it");
+    }
     println!(
         "Logged in to {} as {} ({}) via {}.",
         session.server, me.name, me.role, me.auth_method
     );
     println!(
-        "Saved encrypted profile '{profile}' ({}); it is now active and unlocked.",
-        path.display()
+        "Saved encrypted profile '{profile}' ({}); it is now active, and unlocked for {} minutes.",
+        path.display(),
+        credstore::DEFAULT_AGENT_TTL_SECS / 60
     );
     if reuse && !minted {
         println!(
@@ -2162,8 +2607,16 @@ async fn cmd_login(
     // Default this profile to the identity's private user domain, so commands
     // land in the user's own namespace without needing -D. Only set it if the
     // user hasn't already chosen a default via `domain use` (explicit wins).
+    // The server names the domain, so it's saved only if it is a well-formed
+    // private domain name.
     if let Some(ud) = me.user_domain.as_deref() {
-        if client::Session::read_domain_pref(&profile).is_none() {
+        if !client::is_private_domain_name(ud) {
+            eprintln!(
+                "note: the server's name for your user domain, {ud:?}, isn't a well-formed \
+                 private domain name ('~' and a profile-style name), so it wasn't saved as \
+                 the profile's default (set one with `blackbook -P {profile} domain use NAME`)."
+            );
+        } else if client::Session::read_domain_pref(&profile).is_none() {
             client::Session::write_domain_pref(&profile, ud)?;
             println!("Default domain for '{profile}' set to your user domain '{ud}' (change with `blackbook -P {profile} domain use NAME`).");
         }
@@ -2181,15 +2634,29 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
                 return Ok(());
             }
             let active = client::active_profile();
+            let mut legacy = Vec::new();
             for n in names {
                 let mark = if n == active { "*" } else { " " };
                 println!("{mark} {n}");
+                if client::profile_name_problem(&n).is_some() {
+                    legacy.push(n);
+                }
+            }
+            // On stderr: the web console reads the list from stdout.
+            if !legacy.is_empty() {
+                eprintln!(
+                    "note: {} predate(s) the rule for new profile names (A-Z, a-z, 0-9, '.', \
+                     '_', '-'); such profiles still open, but `login` won't create one now.",
+                    legacy.join(", ")
+                );
             }
         }
         ProfileCmd::Use { name } => {
-            // Make sure it exists before switching.
-            client::Session::load_named(&name)
-                .map_err(|_| AppError::Config(format!("no such profile '{name}'")))?;
+            // Make sure it exists before switching. (Switching opens nothing,
+            // so it doesn't ask for the passphrase.)
+            if !client::Session::exists(&name)? {
+                return Err(AppError::Config(format!("no such profile '{name}'")));
+            }
             client::Session::write_active_pointer(&name)?;
             println!("active profile is now '{name}'");
         }
@@ -2217,6 +2684,9 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
                     return Ok(());
                 }
             }
+            client::check_profile_name(&name)?;
+            // Its cached unlock key goes with it.
+            credstore::agent_clear(&name);
             if client::Session::clear_named(&name)? {
                 println!("deleted profile '{name}'");
             } else {
@@ -2245,7 +2715,9 @@ fn build_client(
 
 async fn cmd_logout() -> Result<()> {
     let profile = client::active_profile();
-    // Drop any cached unlock key first so the credential can't be reopened.
+    client::check_profile_name(&profile)?;
+    // Drop any cached unlock key first, wherever it is, so the credential
+    // can't be reopened.
     credstore::agent_clear(&profile);
     if client::Session::clear()? {
         println!("Logged out of profile '{profile}'.");
@@ -2256,6 +2728,7 @@ async fn cmd_logout() -> Result<()> {
 }
 
 async fn cmd_unlock(ttl_minutes: u64) -> Result<()> {
+    let ttl = credstore::unlock_ttl_secs(ttl_minutes).map_err(AppError::Config)?;
     let profile = client::active_profile();
     let path = client::Session::path_for(&profile).map_err(|e| AppError::Config(e.to_string()))?;
     let bytes = std::fs::read(&path).map_err(|_| {
@@ -2277,15 +2750,15 @@ async fn cmd_unlock(ttl_minutes: u64) -> Result<()> {
         .map_err(|e| AppError::Config(e.to_string()))?;
     env.open_with_kek(kek.as_slice())
         .map_err(|_| AppError::Config("wrong passphrase — profile not unlocked".into()))?;
-    let ttl = ttl_minutes.saturating_mul(60);
     credstore::agent_store(&profile, kek.as_slice(), ttl)
         .map_err(|e| AppError::Config(e.to_string()))?;
-    println!("Profile '{profile}' unlocked for {ttl_minutes} minute(s).");
+    println!("Profile '{profile}' unlocked for {ttl_minutes} minute(s); `bbk lock` locks it now.");
     Ok(())
 }
 
 async fn cmd_lock() -> Result<()> {
     let profile = client::active_profile();
+    client::check_profile_name(&profile)?;
     if credstore::agent_clear(&profile) {
         println!("Profile '{profile}' locked (cached key cleared).");
     } else {
@@ -2343,17 +2816,18 @@ async fn cmd_passphrase(old: Option<String>, new: Option<String>) -> Result<()> 
         ));
     }
 
-    // Re-seal the exact inner bundle under the new passphrase, write atomically,
-    // and refresh the agent so the session stays unlocked.
+    // Re-seal the exact inner bundle under the new passphrase, and write it
+    // owner-only and atomically. A cached unlock key was for the old envelope
+    // and opens nothing now: clear it rather than cache a new one (only
+    // `unlock` and `login` cache keys).
     let sealed =
         credstore::seal_profile(&new_pp, &inner).map_err(|e| AppError::Config(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&sealed)?)?;
-    std::fs::rename(&tmp, &path)?;
-    if let Ok(kek) = sealed.derive_kek(&new_pp) {
-        let _ = credstore::agent_store(&profile, kek.as_slice(), credstore::DEFAULT_AGENT_TTL_SECS);
-    }
+    credstore::write_private(&path, &serde_json::to_vec_pretty(&sealed)?)?;
+    let was_unlocked = credstore::agent_clear(&profile);
     println!("✓ passphrase changed for profile '{profile}'. The client master key was preserved — all external data still decrypts.");
+    if was_unlocked {
+        println!("The profile is locked now; `bbk unlock` unlocks it with the new passphrase.");
+    }
     Ok(())
 }
 
@@ -2733,9 +3207,11 @@ async fn cmd_put(
     Ok(())
 }
 
-async fn cmd_mfa(cmd: MfaCmd) -> Result<()> {
+async fn cmd_mfa(cmd: MfaCmd, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
-    let bb = build_client(&session, None, None)?;
+    // `--mfa` carries a code from the current authenticator, which replacing
+    // a verified one takes.
+    let bb = build_client(&session, None, mfa)?;
     match cmd {
         MfaCmd::Enroll => {
             let resp = bb.mfa_enroll().await?;
@@ -2747,8 +3223,12 @@ async fn cmd_mfa(cmd: MfaCmd) -> Result<()> {
             println!("{}", resp.instructions);
         }
         MfaCmd::Verify { code } => {
-            bb.mfa_verify(&code).await?;
-            println!("MFA verified.");
+            let v = bb.mfa_verify(&code).await?;
+            if v.get("activated").and_then(|a| a.as_bool()) == Some(true) {
+                println!("MFA verified: this authenticator is now the one MFA checks use.");
+            } else {
+                println!("MFA verified: the code is right for your current authenticator.");
+            }
         }
     }
     Ok(())
@@ -3377,7 +3857,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
             let tid = bb.tunnel_offer(&peer).await?;
             println!("🔌 offered tunnel {tid} to '{peer}'. Waiting for them to `tunnel accept`…");
             let mut ws = bb
-                .tunnel_connect_ws(&tid)
+                .tunnel_connect_ws(&tid, false)
                 .await
                 .map_err(|e| AppError::Client(e.to_string()))?;
             // `handshake` returns only after the peer's ECDSA signature is
@@ -3387,10 +3867,17 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
             let (sess, _vouch) = tunnel_client::handshake(&mut ws, &my_name, &my_cert, &my_key)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel handshake: {e}")))?;
+            // Talk only to the client we offered to.
+            if sess.peer_name != peer {
+                return Err(AppError::Config(format!(
+                    "tunnel: the peer authenticated as '{}', not '{peer}'; closed the tunnel",
+                    tunnel_allow::printable(&sess.peer_name, 64)
+                )));
+            }
             let peer_fp = &sess.peer_fingerprint[..16.min(sess.peer_fingerprint.len())];
             println!(
-                "🔒 E2E secured — peer '{}' cryptographically verified (cert fp {peer_fp}…). \
-                      The server relays but cannot read this tunnel.",
+                "🔒 E2E secured — peer '{}' proved the certificate the server vouched for \
+                      (fp {peer_fp}…); the server relays only ciphertext.",
                 sess.peer_name
             );
             println!(
@@ -3403,13 +3890,26 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                 .map_err(|e| AppError::Config(format!("tunnel: {e}")))?;
             Ok(())
         }
-        TunnelCmd::Accept { from, wait_timeout } => {
-            // Poll for an offer addressed to us, then connect + serve dials.
+        TunnelCmd::Accept {
+            from,
+            allow,
+            wait_timeout,
+        } => {
+            // clap insists on at least one --allow; refuse an empty list here
+            // too, so no path can reach an unrestricted target.
+            let allow = tunnel_allow::AllowList::new(allow).map_err(AppError::Config)?;
+            let shown: Vec<String> = allow.entries().iter().map(|d| d.to_string()).collect();
+            for d in allow.entries() {
+                if let tunnel_allow::Host::Ip(ip) = d.host {
+                    if let Some(class) = tunnel_allow::classify(ip) {
+                        log::warn!("--allow {d}: a {class} address; '{from}' can reach it");
+                    }
+                }
+            }
+            // Poll for an offer from `from` addressed to us, then connect.
             println!(
-                "👂 waiting for a tunnel offer{}…",
-                from.as_deref()
-                    .map(|f| format!(" from '{f}'"))
-                    .unwrap_or_default()
+                "👂 waiting for a tunnel offer from '{from}'; will dial only {}…",
+                shown.join(", ")
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout);
             let tid = loop {
@@ -3419,9 +3919,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                         .find(|t| {
                             t.get("target").and_then(|x| x.as_str()) == Some(my_name.as_str())
                                 && t.get("state").and_then(|x| x.as_str()) != Some("connected")
-                                && from.as_deref().map_or(true, |f| {
-                                    t.get("offerer").and_then(|x| x.as_str()) == Some(f)
-                                })
+                                && t.get("offerer").and_then(|x| x.as_str()) == Some(from.as_str())
                         })
                         .and_then(|t| t.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
                 });
@@ -3430,30 +3928,149 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(AppError::Config(format!(
-                        "no tunnel offer within {wait_timeout}s"
+                        "no tunnel offer from '{from}' within {wait_timeout}s"
                     )));
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             };
             let mut ws = bb
-                .tunnel_connect_ws(&tid)
+                .tunnel_connect_ws(&tid, true)
                 .await
                 .map_err(|e| AppError::Client(e.to_string()))?;
             let (sess, _vouch) = tunnel_client::handshake(&mut ws, &my_name, &my_cert, &my_key)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel handshake: {e}")))?;
+            // The listing above is only the server's word. Serve dials only
+            // for the peer that proved, end to end, that it is `from`.
+            if sess.peer_name != from {
+                return Err(AppError::Config(format!(
+                    "tunnel: the peer authenticated as '{}', not '{from}'; closed the tunnel",
+                    tunnel_allow::printable(&sess.peer_name, 64)
+                )));
+            }
             let peer_fp = &sess.peer_fingerprint[..16.min(sess.peer_fingerprint.len())];
             println!(
-                "🔒 E2E secured — peer '{}' cryptographically verified (cert fp {peer_fp}…) \
-                      — serving their dial requests.",
-                sess.peer_name
+                "🔒 E2E secured — peer '{}' proved the certificate the server vouched for \
+                      (fp {peer_fp}…); serving their connections to {} only.",
+                sess.peer_name,
+                shown.join(", ")
             );
-            tunnel_client::run_target(ws, sess)
+            tunnel_client::run_target(ws, sess, allow)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel: {e}")))?;
             Ok(())
         }
     }
+}
+
+/// Where `file get NAME` writes when it's given no PATH: `./NAME`, and only
+/// if NAME is a plain file name. NAME is often the server's (the web
+/// console's Download button fills it in from the file list), so anything
+/// that could put the file other than as a new, ordinary file in the current
+/// directory is refused, with a request for an explicit PATH: a path
+/// separator (`/` or `\`), `:` (a drive or a Windows stream), a leading `.`
+/// (`.`, `..`, or a hidden file such as `.bashrc` that a shell or tool would
+/// load), a control character, a trailing `.` or space (which Windows drops),
+/// or a Windows device name (`CON`, `nul.txt`).
+fn default_download_path(name: &str) -> Result<PathBuf> {
+    let why = client::file_component_problem(name)
+        .or_else(|| (name.len() > 255).then_some("it is longer than 255 bytes"));
+    match why {
+        None => Ok(PathBuf::from(name)),
+        Some(why) => Err(AppError::Config(format!(
+            "not deriving where to save the file from its name {name:?}: {why}. Give the \
+             path to write it to: `bbk file get NAME PATH` (`-` for stdout)."
+        ))),
+    }
+}
+
+/// `~/.bbk/resident/<stash_id>`, for an id this CLI makes (32 hex digits and
+/// `.bbkr`). Ids come from the local index; checking them means the index
+/// can't name a file outside the stash directory.
+fn resident_stash_path(stash_id: &str) -> Result<PathBuf> {
+    let ok = stash_id
+        .strip_suffix(".bbkr")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !ok {
+        return Err(AppError::Config(format!(
+            "the resident index names a stash {stash_id:?} that bbk didn't make; not reading it"
+        )));
+    }
+    Ok(resident_dir()?.join(stash_id))
+}
+
+#[cfg(test)]
+mod download_path_tests {
+    use super::*;
+
+    #[test]
+    fn default_download_path_is_a_plain_name_in_the_current_directory() {
+        for ok in [
+            "blob",
+            "report.pdf",
+            "a b.txt",
+            "x..y",
+            "café.txt",
+            "console.log",
+        ] {
+            assert_eq!(
+                default_download_path(ok).unwrap(),
+                PathBuf::from(ok),
+                "{ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".bashrc",
+            ".env",
+            "../x",
+            "a/b",
+            "/etc/passwd",
+            "a\\b",
+            "C:\\Users\\Public\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\u.cmd",
+            "\\\\server\\share\\x",
+            "C:x",
+            "file.txt:stream",
+            "nl\nx",
+            "esc\u{1b}[2J",
+            "nul\0x",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "nul.txt",
+            "Com1.log",
+            &"x".repeat(256),
+        ] {
+            let err = default_download_path(bad).unwrap_err().to_string();
+            assert!(err.contains("bbk file get NAME PATH"), "{bad:?}: {err}");
+            assert!(!err.contains('\n') && !err.contains('\u{1b}'), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn resident_stash_ids_are_ours() {
+        let id = format!("{}.bbkr", "0123456789abcdef".repeat(2));
+        assert!(resident_stash_path(&id).unwrap().ends_with(&id));
+        for bad in [
+            "../../.ssh/id_ed25519",
+            "x.bbkr",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdeg.bbkr",
+            "../0123456789abcdef0123456789abcd.bbkr",
+        ] {
+            assert!(resident_stash_path(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+/// `tunnel accept --from`: a client name, not empty.
+fn parse_tunnel_peer(s: &str) -> std::result::Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("name the client whose tunnel offer to accept".into());
+    }
+    Ok(s.to_string())
 }
 
 async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> Result<()> {
@@ -3540,7 +4157,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                 let (stash, kc_b64, _) = resident_seal(&key, &body, &name)?;
                 // Persist the stash file under ~/.bbk/resident/<id>.bbkr.
                 let stash_id = format!("{}.bbkr", blackbook_core::Id::new(16).to_hex());
-                let stash_path = resident_dir()?.join(&stash_id);
+                let stash_path = resident_stash_path(&stash_id)?;
                 std::fs::create_dir_all(resident_dir()?)?;
                 std::fs::write(&stash_path, &stash)?;
                 // The body uploaded to the server is the client ciphertext only
@@ -3577,8 +4194,26 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                     Ok(resp) => {
                         // Record the stash location locally.
                         let mut idx = resident_index_load();
-                        idx.insert(resident_key(&dom, &name), stash_id);
+                        let replaced = idx.insert(resident_key(&dom, &name), stash_id);
                         resident_index_save(&idx)?;
+                        // The server now holds the new key half, so nothing
+                        // legitimate opens the ciphertext this replaced. Left
+                        // behind, it would still open for whoever has the old
+                        // half (servers before 0.5.0 logged it).
+                        if let Some(old) = replaced {
+                            match resident_stash_path(&old) {
+                                Ok(p) if p.exists() => {
+                                    if let Err(e) = credstore::secure_delete(&p) {
+                                        eprintln!(
+                                            "warning: couldn't delete the replaced copy {}: {e}",
+                                            p.display()
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => eprintln!("warning: {e}"),
+                            }
+                        }
                         // --shred: overwrite the original plaintext before
                         // unlinking, so the cleartext isn't trivially recoverable
                         // from freed blocks (best-effort; see secure_delete docs).
@@ -3666,6 +4301,22 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             wait_timeout,
             external_passphrase,
         } => {
+            // With no PATH, decide where the file goes before reading it, so a
+            // name that can't be saved as is doesn't use up a limited read.
+            let default_out = match path {
+                Some(_) => None,
+                None => {
+                    let out = default_download_path(&name)?;
+                    if std::fs::symlink_metadata(&out).is_ok() {
+                        return Err(AppError::Config(format!(
+                            "{} already exists; give a PATH to write the file to \
+                             (an explicit PATH is overwritten)",
+                            out.display()
+                        )));
+                    }
+                    Some(out)
+                }
+            };
             let kind = share_api::ItemKind::File;
             let (bb_ref, rid) = (&bb, request_id.as_deref());
             let read = |held: Option<String>| {
@@ -3717,7 +4368,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                              this machine doesn't hold the ciphertext"
                     ))
                 })?;
-                let stash = std::fs::read(resident_dir()?.join(stash_id))
+                let stash = std::fs::read(resident_stash_path(stash_id)?)
                     .map_err(|e| AppError::Config(format!("reading resident stash: {e}")))?;
                 let (header, ct) = resident_parse(&stash)?;
                 resident_open(&header, &ct, &kc, &session, external_passphrase)?
@@ -3743,18 +4394,32 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             } else {
                 dl.bytes
             };
-            match path.as_deref().and_then(|p| p.to_str()) {
-                Some("-") => {
+            match path.as_deref() {
+                Some(p) if p == std::path::Path::new("-") => {
                     use std::io::Write;
                     std::io::stdout().write_all(&bytes)?;
                 }
                 Some(p) => {
                     std::fs::write(p, &bytes)?;
-                    eprintln!("wrote {} bytes to {}", bytes.len(), p);
+                    eprintln!("wrote {} bytes to {}", bytes.len(), p.display());
                 }
                 None => {
-                    let out = PathBuf::from(&name);
-                    std::fs::write(&out, &bytes)?;
+                    // A new file only: never through a file or link that
+                    // appeared since the check above.
+                    use std::io::Write;
+                    let out = default_out
+                        .ok_or_else(|| AppError::Config("no path to write the file to".into()))?;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&out)
+                        .map_err(|e| {
+                            AppError::Config(format!(
+                                "{}: {e}; give a PATH to write the file to",
+                                out.display()
+                            ))
+                        })?;
+                    f.write_all(&bytes)?;
                     eprintln!("wrote {} bytes to {}", bytes.len(), out.display());
                 }
             }
@@ -3820,7 +4485,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             // Detect locally (the stash is what we'd rewrap) without a download.
             let idx = resident_index_load();
             if let Some(stash_id) = idx.get(&resident_key(&dom, &name)).cloned() {
-                let stash_path = resident_dir()?.join(&stash_id);
+                let stash_path = resident_stash_path(&stash_id)?;
                 let stash = std::fs::read(&stash_path)
                     .map_err(|e| AppError::Config(format!("reading resident stash: {e}")))?;
                 let (header, ct) = resident_parse(&stash)?;
@@ -3897,9 +4562,10 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
     Ok(())
 }
 
-async fn cmd_client(cmd: ClientCmd) -> Result<()> {
+async fn cmd_client(cmd: ClientCmd, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
-    let bb = build_client(&session, None, None)?;
+    // `--mfa` is for `mfa-reset`, by an admin who has an authenticator.
+    let bb = build_client(&session, None, mfa)?;
     match cmd {
         ClientCmd::Create {
             name,
@@ -3966,6 +4632,12 @@ async fn cmd_client(cmd: ClientCmd) -> Result<()> {
                 "expires_at": new.expires_at,
             });
             let pretty = serde_json::to_string_pretty(&bundle)?;
+            // The bundle carries this (the admin's) profile's server URL.
+            eprintln!(
+                "The bundle names the server {} (your profile's URL). On login, a profile that \
+                 reaches the same server, with the same CA, by another URL keeps its own.",
+                session.server
+            );
             if let Some(path) = out {
                 std::fs::write(&path, &pretty)?;
                 eprintln!(
@@ -4014,6 +4686,26 @@ async fn cmd_client(cmd: ClientCmd) -> Result<()> {
             let v = bb.revoke_client(&name).await?;
             println!("revoked '{name}'");
             share_cli::after_access_change(&bb, &session, v.get("sharing")).await;
+        }
+        ClientCmd::MfaReset { name, yes } => {
+            if !yes {
+                eprint!(
+                    "Reset the MFA of '{name}'? Its authenticator stops working, and until it \
+                     enrolls a new one, anything that requires MFA is closed to it. [y/N]: "
+                );
+                if read_stdin_line().to_lowercase() != "y" {
+                    println!("aborted");
+                    return Ok(());
+                }
+            }
+            let v = bb.mfa_reset_client(&name).await?;
+            if v.get("had_authenticator").and_then(|h| h.as_bool()) == Some(true) {
+                println!("reset the MFA of '{name}': it can now run `bbk mfa enroll` afresh");
+            } else {
+                println!(
+                    "'{name}' had no verified authenticator; any pending enrollment is cleared"
+                );
+            }
         }
     }
     Ok(())
@@ -4309,10 +5001,29 @@ async fn cmd_audit(
     prune: bool,
     verify_archive: Option<String>,
     list_archives: bool,
+    accept_anchor: bool,
 ) -> Result<()> {
     let session = client::Session::load()?;
     let bb = build_client(&session, None, None)?;
 
+    if accept_anchor {
+        let v = bb.audit_accept_anchor().await?;
+        if v.get("accepted").and_then(|x| x.as_bool()) == Some(true) {
+            println!(
+                "accepted the archive anchor through id {} ({}) without proof; recorded in the audit log",
+                v.get("archived_through_id").and_then(|x| x.as_i64()).unwrap_or(0),
+                v.get("archive_file").and_then(|x| x.as_str()).unwrap_or("?")
+            );
+        } else {
+            println!(
+                "{}",
+                v.get("message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("nothing to accept")
+            );
+        }
+        return Ok(());
+    }
     if let Some(file) = verify_archive {
         let v = bb.audit_archive_verify(&file).await?;
         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -4330,6 +5041,7 @@ async fn cmd_audit(
                     .and_then(|x| x.as_str())
                     .unwrap_or("unknown")
             );
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -4390,16 +5102,47 @@ async fn cmd_audit(
             .get("verified_through")
             .and_then(|x| x.as_i64())
             .unwrap_or(0);
-        if ok {
-            println!("audit chain OK — verified {through} row(s)");
-        } else {
-            let bad = v.get("first_bad_id").and_then(|x| x.as_i64()).unwrap_or(-1);
+        if !ok {
+            let at = v
+                .get("first_bad_id")
+                .and_then(|x| x.as_i64())
+                .map(|id| format!(": first bad id {id}"))
+                .unwrap_or_default();
             let reason = v
                 .get("reason")
                 .and_then(|x| x.as_str())
                 .unwrap_or("unknown");
-            println!(
-                "audit chain BROKEN after {through} verified row(s): first bad id {bad} — {reason}"
+            println!("audit chain BROKEN after {through} verified row(s){at} — {reason}");
+            std::process::exit(1);
+        }
+        let from = match v.get("anchor_through_id").and_then(|x| x.as_i64()) {
+            Some(id) if id > 0 => format!(" after the archive anchor at id {id}"),
+            _ => String::new(),
+        };
+        let head = match v.get("head_checkpoint").and_then(|c| c.get("last_id")) {
+            Some(id) => format!("; the checkpointed head (row id {id}) is intact"),
+            None => "; no head checkpoint yet".to_string(),
+        };
+        println!("audit chain OK — verified {through} row(s){from}{head}");
+        if let Some(e) = v.get("head_checkpoint_error").and_then(|x| x.as_str()) {
+            eprintln!("warning: the head checkpoint was not moved forward: {e}");
+        }
+        if let Some(g) = v.get("id_gaps") {
+            let ranges: Vec<String> = g
+                .get("ranges")
+                .and_then(|r| r.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| Some(format!("{}-{}", r.get(0)?, r.get(1)?)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            eprintln!(
+                "note: {} id(s) missing from the sequence ({}). A failed insert or a database \
+                 crash skips ids; a deletion leaves the same trace. Compare them with the \
+                 server log.",
+                g.get("missing").and_then(|x| x.as_i64()).unwrap_or(0),
+                ranges.join(", ")
             );
         }
         return Ok(());
@@ -4573,15 +5316,169 @@ fn harden_process() {
 fn no_core_dumps() {}
 
 // ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+/// Parse `-L`: a single level, so it can't name modules.
+fn parse_log_level(s: &str) -> std::result::Result<log::LevelFilter, String> {
+    s.parse().map_err(|_| {
+        format!("'{s}' is not a log level: use off, error, warn, info, debug or trace")
+    })
+}
+
+/// The most any other crate may log at, whatever `-L` or `$RUST_LOG` asks.
+/// Above it, reqwest logs request URLs (item and domain names), actix-web
+/// logs request paths and error details, and the TLS and HTTP/2 crates dump
+/// handshakes and frames. Blackbook's own modules log ids, never names,
+/// tokens or key material, so they get the level asked for.
+const OTHER_CRATES_MAX_LEVEL: log::LevelFilter = log::LevelFilter::Info;
+
+/// The highest level a record from `target` may be logged at.
+fn log_level_cap(target: &str) -> log::LevelFilter {
+    let ours = target
+        .strip_prefix(env!("CARGO_CRATE_NAME"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+    if ours {
+        log::LevelFilter::Trace
+    } else {
+        OTHER_CRATES_MAX_LEVEL
+    }
+}
+
+/// env_logger with [`log_level_cap`] checked on every record, so no
+/// `$RUST_LOG` directive (`reqwest=trace`, or one for a module inside it) can
+/// lift the cap.
+struct CappedLogger(env_logger::Logger);
+
+impl log::Log for CappedLogger {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() <= log_level_cap(m.target()) && self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if self.enabled(r.metadata()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// The filter: `-L` (`level`) when given, which overrides `$RUST_LOG`
+/// (`rust_log`) entirely; else `$RUST_LOG`; else `info`.
+fn log_builder(level: Option<log::LevelFilter>, rust_log: Option<&str>) -> env_logger::Builder {
+    let mut b = env_logger::Builder::new();
+    match (level, rust_log) {
+        (Some(l), _) => b.filter_level(l),
+        (None, Some(spec)) => b.parse_filters(spec),
+        (None, None) => b.filter_level(log::LevelFilter::Info),
+    };
+    b
+}
+
+fn init_logging(level: Option<log::LevelFilter>) {
+    let mut b = log_builder(level, std::env::var("RUST_LOG").ok().as_deref());
+    if let Ok(style) = std::env::var("RUST_LOG_STYLE") {
+        b.parse_write_style(&style);
+    }
+    let logger = CappedLogger(b.build());
+    let max = logger.0.filter();
+    if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        log::set_max_level(max);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use log::{Level, LevelFilter, Log, Metadata};
+
+    #[test]
+    fn only_our_modules_go_past_info() {
+        let own = env!("CARGO_CRATE_NAME");
+        assert_eq!(log_level_cap(own), LevelFilter::Trace);
+        assert_eq!(log_level_cap(&format!("{own}::server")), LevelFilter::Trace);
+        assert_eq!(log_level_cap(&format!("{own}x::server")), LevelFilter::Info);
+        for other in [
+            "reqwest::async_impl::client",
+            "hyper_util::client::legacy::pool",
+            "h2::codec::framed_write",
+            "rustls::client::hs",
+            "actix_web::middleware::logger",
+            "actix_http::h1::dispatcher",
+            "tungstenite::protocol",
+            "sqlx::query",
+            "",
+        ] {
+            assert_eq!(log_level_cap(other), LevelFilter::Info, "{other}");
+        }
+    }
+
+    fn on(l: &CappedLogger, level: Level, target: &str) -> bool {
+        l.enabled(&Metadata::builder().level(level).target(target).build())
+    }
+
+    #[test]
+    fn rust_log_cannot_lift_the_cap() {
+        let own = format!("{}::client", env!("CARGO_CRATE_NAME"));
+        let l = CappedLogger(
+            log_builder(None, Some("trace,reqwest::async_impl=trace,rustls=debug")).build(),
+        );
+        assert!(on(&l, Level::Trace, &own));
+        assert!(!on(&l, Level::Debug, "reqwest::async_impl::client"));
+        assert!(!on(&l, Level::Debug, "rustls::client::hs"));
+        assert!(!on(&l, Level::Debug, "actix_web::types::json"));
+        assert!(on(&l, Level::Info, "actix_web::middleware::logger"));
+        let l = CappedLogger(log_builder(Some(LevelFilter::Trace), None).build());
+        assert!(!on(&l, Level::Debug, "reqwest::async_impl::client"));
+        assert!(on(&l, Level::Debug, &own));
+    }
+
+    #[test]
+    fn dash_l_overrides_rust_log_only_when_given() {
+        let max = |level, rust_log| log_builder(level, rust_log).build().filter();
+        assert_eq!(max(None, None), LevelFilter::Info);
+        assert_eq!(max(None, Some("warn")), LevelFilter::Warn);
+        assert_eq!(max(None, Some("debug")), LevelFilter::Debug);
+        assert_eq!(
+            max(Some(LevelFilter::Error), Some("debug")),
+            LevelFilter::Error
+        );
+        assert_eq!(
+            max(Some(LevelFilter::Debug), Some("warn")),
+            LevelFilter::Debug
+        );
+        // `-L` replaces $RUST_LOG's module directives too, not just its default.
+        let l = CappedLogger(log_builder(Some(LevelFilter::Warn), Some("bbk=trace")).build());
+        assert!(!on(
+            &l,
+            Level::Info,
+            &format!("{}::server", env!("CARGO_CRATE_NAME"))
+        ));
+    }
+
+    #[test]
+    fn dash_l_takes_a_level_only() {
+        assert_eq!(parse_log_level("debug"), Ok(LevelFilter::Debug));
+        assert_eq!(parse_log_level("WARN"), Ok(LevelFilter::Warn));
+        assert_eq!(parse_log_level("off"), Ok(LevelFilter::Off));
+        assert!(parse_log_level("verbose").is_err());
+        assert!(parse_log_level("bbk=trace").is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    env_logger::Builder::from_default_env()
-        .filter_level(cli.log_level.parse().unwrap_or(log::LevelFilter::Info))
-        .init();
+    init_logging(cli.log_level);
+
+    // Drop expired (or otherwise unusable) cached unlock keys now, rather
+    // than leave them on disk until something next reads them.
+    credstore::agent_sweep();
 
     // Resolve which credential profile this invocation uses, in precedence
     // order: explicit --profile/-P (or $BLACKBOOK_PROFILE, via clap `env`) →
@@ -4696,8 +5593,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             );
         }
 
-        Commands::Web { bind } => {
-            webui::run_web(&bind)
+        Commands::Web { bind, dir } => {
+            webui::run_web(&bind, dir)
                 .await
                 .map_err(|e| AppError::Config(e.to_string()))?;
         }
@@ -4748,25 +5645,6 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 .unwrap_or_else(|_| "/opt/blackbook/data".to_string());
             let paths = persistence::DataPaths::under(&data_dir);
 
-            // CA + server cert (auto-generated on first boot).
-            let (ca, ca_new) = persistence::load_or_init_ca(&paths)
-                .map_err(|e| AppError::Config(format!("persistence/ca: {e}")))?;
-            log::info!(
-                "CA {} ({})",
-                if ca_new { "generated" } else { "loaded" },
-                paths.ca_cert.display()
-            );
-            let sans = server_sans(&bind);
-            let server_cert_new = persistence::load_or_init_server_cert(&paths, &ca, &sans)
-                .map_err(|e| AppError::Config(format!("persistence/server-cert: {e}")))?;
-            log::info!(
-                "Server cert {} ({}) SAN={:?}",
-                if server_cert_new { "issued" } else { "loaded" },
-                paths.server_cert.display(),
-                sans
-            );
-            let ca_shared: tls::SharedCa = Arc::new(ca);
-
             // DEK + master key. The outermost key is produced by a provider
             // (user passphrase, or a locally-wrapped keyfile) and never stored
             // raw on disk. Fail closed: no provider → refuse to start.
@@ -4784,6 +5662,34 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 if keys_new { "generated" } else { "loaded" },
                 paths.master_key.display()
             );
+
+            // CA + server cert (auto-generated on first boot). Their private
+            // keys rest sealed under a KEK derived from the master key, so
+            // they load only after it; plaintext keys from older versions
+            // are sealed here.
+            let tls_kek = keys
+                .tls_key_seal_kek()
+                .map_err(|e| AppError::Config(format!("derive TLS key-seal KEK: {e}")))?;
+            let (ca, ca_new) = persistence::load_or_init_ca(&paths, &tls_kek)
+                .map_err(|e| AppError::Config(format!("persistence/ca: {e}")))?;
+            log::info!(
+                "CA {} ({})",
+                if ca_new { "generated" } else { "loaded" },
+                paths.ca_cert.display()
+            );
+            let sans = server_sans(&bind);
+            let (server_cert_pem, server_key_pem, server_cert_new) =
+                persistence::load_or_init_server_cert(&paths, &ca, &sans, &tls_kek)
+                    .map_err(|e| AppError::Config(format!("persistence/server-cert: {e}")))?;
+            drop(tls_kek);
+            log::info!(
+                "Server cert {} ({}) SAN={:?}",
+                if server_cert_new { "issued" } else { "loaded" },
+                paths.server_cert.display(),
+                sans
+            );
+            let ca_cert_pem = ca.cert_pem.clone();
+            let ca_shared: tls::SharedCa = Arc::new(ca);
 
             // Bootstrap admin (token + cert). The metadata keys are needed
             // because the admin row's name lives encrypted (`name_enc`) and
@@ -4822,7 +5728,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                     // The token is deliberately NOT logged: container/journald
                     // logs persist on disk (and are often shipped off-host), so
                     // emitting the bearer token there would defeat its secrecy.
-                    // It lives only in the 0600 bundle on the data volume.
+                    // It lives only in the 0600 bundle on the data volume, until
+                    // the admin's first login deletes it.
                     let _ = &token; // consumed by write_admin_bundle above
                     log::warn!("================================================================");
                     log::warn!("BLACKBOOK FIRST-RUN ADMIN BUNDLE  --  RETRIEVE IT NOW");
@@ -4836,18 +5743,41 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                         "    docker cp blackbook-app:/opt/blackbook/data/admin-bundle.json ."
                     );
                     log::warn!(
-                        "    blackbook login admin-bundle.json      # saves to profile 'admin'"
+                        "    bbk login admin-bundle.json            # saves to profile 'admin'"
                     );
                     log::warn!("");
                     log::warn!("    (The bundle's server URL defaults to {public_url};");
                     log::warn!("     override at login with `-s https://your-host:8443`.)");
-                    log::warn!("    Treat the bundle as a secret: copy it over a secure channel,");
-                    log::warn!("    then delete it from the volume. The token is NOT written to");
-                    log::warn!("    logs — only to the bundle file.");
+                    log::warn!(
+                        "    The server DELETES the bundle (and admin-token, admin-key.pem,"
+                    );
+                    log::warn!("    admin-cert.pem) from the volume at the admin's first login,");
+                    log::warn!("    so copy it everywhere you need it before logging in. Treat");
+                    log::warn!("    your copy as a secret and delete it once you've logged in.");
+                    log::warn!("    The token is NOT written to logs — only to the bundle file.");
                     log::warn!("================================================================");
                 }
                 Ok(None) => log::info!("Admin client already provisioned; not bootstrapping."),
                 Err(e) => return Err(AppError::Config(e.to_string())),
+            }
+            // Delete first-run admin files the admin has already picked up
+            // (or that can't log in any more); otherwise arm their deletion
+            // at the admin's first authenticated request.
+            match persistence::reconcile_admin_bundle(&pool, &paths)
+                .await
+                .map_err(|e| AppError::Config(format!("persistence/admin-bundle: {e}")))?
+            {
+                persistence::BundleAction::Keep(_) => log::info!(
+                    "First-run admin bundle awaits pickup at {}; it is deleted at the admin's \
+                     first login.",
+                    paths.admin_bundle.display()
+                ),
+                persistence::BundleAction::Delete => log::warn!(
+                    "Deleted the first-run admin bundle from {}: the admin already logged in, \
+                     or its credentials no longer work.",
+                    paths.dir.display()
+                ),
+                persistence::BundleAction::Nothing => {}
             }
 
             // Derive the audit MAC and name-index HMAC keys once. These
@@ -4902,29 +5832,24 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 managed_key_kek,
                 tunnels: tunnel_relay::TunnelHub::new(),
             };
+            // Check the audit log's head checkpoint, then keep it moving.
+            server::start_audit_head_checkpoint(&app_state).await;
 
             server::run_server(
                 app_state,
                 &bind,
-                paths
-                    .server_cert
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 server_cert path".into()))?,
-                paths
-                    .server_key
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 server_key path".into()))?,
-                paths
-                    .ca_cert
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 ca_cert path".into()))?,
+                &server_cert_pem,
+                server_key_pem,
+                &ca_cert_pem,
             )
             .await?;
         }
 
-        Commands::Login { bundle, server } => {
-            cmd_login(bundle, server, cli.profile.clone()).await?
-        }
+        Commands::Login {
+            bundle,
+            server,
+            replace,
+        } => cmd_login(bundle, server, cli.profile.clone(), replace).await?,
         Commands::Logout => cmd_logout().await?,
         Commands::Unlock { ttl_minutes } => cmd_unlock(ttl_minutes).await?,
         Commands::Lock => cmd_lock().await?,
@@ -5023,10 +5948,10 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
         Commands::Tunnel(cmd) => cmd_tunnel(cmd).await?,
         Commands::Share(cmd) => share_cli::cmd_share(cmd).await?,
         Commands::Sync(args) => sync_cli::cmd_sync(args, cli.mfa.clone()).await?,
-        Commands::Client(cmd) => cmd_client(cmd).await?,
+        Commands::Client(cmd) => cmd_client(cmd, cli.mfa.clone()).await?,
         Commands::Acl(cmd) => cmd_acl(cmd, effective_domain.clone()).await?,
         Commands::Domain(cmd) => cmd_domain(cmd).await?,
-        Commands::Mfa(cmd) => cmd_mfa(cmd).await?,
+        Commands::Mfa(cmd) => cmd_mfa(cmd, cli.mfa.clone()).await?,
         Commands::Approve { request_id } => cmd_approve(request_id).await?,
         Commands::Requests { id, verbose } => cmd_requests(id, verbose).await?,
         Commands::Grants(cmd) => cmd_grants(cmd, effective_domain.clone()).await?,
@@ -5039,6 +5964,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             prune,
             verify_archive,
             list_archives,
+            accept_anchor,
         } => {
             cmd_audit(
                 limit,
@@ -5049,6 +5975,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 prune,
                 verify_archive,
                 list_archives,
+                accept_anchor,
             )
             .await?
         }

@@ -225,7 +225,7 @@ Expected variables:
 Key settings:
 
 - **Security**: SCRAM-SHA-256 password hashing, connection logging
-- **Logging**: All statements logged for audit trail
+- **Logging**: connections, schema changes, errors and statements slower than 250 ms, never their parameter values (see [Audit Logging](#audit-logging))
 - **Performance**: Tuned for 1GB shared buffers
 - **WAL**: Write-Ahead Logging enabled for recovery
 
@@ -257,6 +257,10 @@ mount it into `/docker-entrypoint-initdb.d/`. Verify the schema/ownership with:
 
 Blackbook is a self-contained PKI. On first boot it generates a fresh CA and signs its own server certificate using rcgen; both are written into the `blackbook_data` volume. **No external certificate is required for the Blackbook server itself.** Clients authenticate using certs issued by that same CA.
 
+The certificates (`ca.crt`, `server.crt`) are public and stored as plain PEM. The private keys are not: they're stored as `ca.key.sealed` and `server.key.sealed`, AES-256-GCM under a key derived from the master key, so the server loads them only after the master key provider has unlocked the master key, and it hands the server key to OpenSSL from memory. A volume from an older version, with plaintext `ca.key` and `server.key`, is converted at the first start: the server writes and checks the sealed copy before it overwrites the plaintext, so an interruption at any point leaves a volume that starts. `ca.key` and `server.key` then hold only a tombstone, a short note that isn't a key, so an older Blackbook started on the volume refuses to start instead of generating a new CA over the one your clients trust. Don't delete them.
+
+At every start the server also checks that `ca.crt` is a single certificate for the CA's key, and that `server.crt` is the server key's certificate, signed by that CA, and refuses to start if not. It generates a CA only on an empty volume: with `ca.crt` present and no key, it refuses rather than replace the CA every client trusts.
+
 To retrieve the CA certificate for use by the CLI:
 ```bash
 docker cp blackbook-app:/opt/blackbook/data/ca.crt .
@@ -282,6 +286,8 @@ Creates:
 Both scripts carry their own OpenSSL config, so they work with any OpenSSL build, including Windows builds (such as the one bundled with Strawberry Perl) whose default `openssl.cnf` is missing. To serve other names, edit `subjectAltName` in the script.
 
 `bbk` offers only the post-quantum `X25519MLKEM768` key exchange, so a proxy that terminates TLS must support it (nginx or HAProxy built on OpenSSL 3.5 or later).
+
+A proxy that terminates TLS sees every request URL, and the URLs carry item, key, client and domain names (`/api/v1/files/{name}`, `?domain=`). Blackbook's own request log leaves them out; make the proxy's access log leave them out too, or turn it off. Key material never travels in a URL.
 
 For production reverse-proxy certs obtain them from a trusted CA (DigiCert, Let's Encrypt, your organisation's CA). The Blackbook server itself will continue to use its own internal CA regardless of what the proxy presents to external clients.
 
@@ -387,7 +393,11 @@ This prevents:
 
 ### Audit Logging
 
-PostgreSQL logs all operations:
+Blackbook's audit trail is its hash-chained audit table (`bbk audit`, `bbk audit --verify`). The container logs are operational, and carry no secret metadata:
+
+- **Blackbook** logs each request as one line: the method, the route pattern it matched, the status and the duration, such as `PUT /api/v1/files/{name} 200 4.2ms`. A request that matches no route shows `<unmatched>`. It never logs the path, the query string, a header, the peer address or a body, so no item, key, client or domain name, token or key material reaches the log. Its other lines (startup, `delete_on_read` and `max_reads` events, errors) refer to items by opaque id.
+- **PostgreSQL** logs connections, schema changes, errors and statements slower than 250 ms, never their parameter values (`log_parameter_max_length = 0` in `config/postgres.conf`).
+
 ```bash
 # View PostgreSQL logs
 docker-compose logs postgres | grep LOG
@@ -396,10 +406,14 @@ docker-compose logs postgres | grep LOG
 docker-compose logs blackbook
 ```
 
+`RUST_LOG` sets Blackbook's level, `info` by default; `warn` drops the request lines. Raising it to `debug` or `trace` raises only Blackbook's own logs: the HTTP, TLS and web-framework libraries never log above `info`, because at debug level they print URLs, headers and frames.
+
+> **Logs from a server older than 0.5.0 are sensitive.** Such a server logged each request line in full, so its logs hold item, key, client and domain names and, for every resident file uploaded to it, the server's half of the file's split key. Restrict and expire those logs (including copies in aggregators and backups), and rotate the resident files uploaded before the upgrade: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers).
+
 Log storage:
 
-- PostgreSQL: `/var/log/postgresql/` in container (ephemeral)
-- Blackbook: stdout (Docker logs)
+- PostgreSQL: stderr (Docker logs; `logging_collector` is off)
+- Blackbook: stderr (Docker logs)
 
 For persistent logs:
 ```bash
@@ -408,6 +422,44 @@ docker-compose logs > blackbook.log
 
 # Or configure log driver in docker-compose.yml
 ```
+
+### Audit Log Integrity
+
+Blackbook's own audit log (`bbk audit`) lives in the `blackbook_audit` table. `bbk audit --verify` exits non-zero and names the first problem if the log was tampered with. It checks three things:
+
+1. **The hash chain.** Each entry's keyed hash covers the entry before it, so an edited, deleted or reordered entry breaks the chain.
+2. **The archive anchor.** After `bbk audit --archive --prune`, the live chain resumes from an anchor row in `blackbook_audit_anchors`. The anchor carries a MAC under a key derived from the master key, and the first live entry must come after it and continue its chain. A forged anchor, or one hiding a deleted prefix, fails.
+3. **The head checkpoint.** The server keeps the newest entry it has seen (id, hash, the number of live entries, the anchor, the time) in `audit-head.json` in its data directory (`/opt/blackbook/data`), MAC'd, mode `0600`, written atomically. It moves forward every minute while entries are being added, and after each verify, and never backwards. Verification fails if that entry is gone or changed, if fewer entries precede it than recorded, or if the anchor went backwards. That catches deleting the newest entries and emptying the table.
+
+**What isn't detected:**
+
+- Entries written after the last checkpoint can be deleted without trace by someone with write access to the database: up to about a minute's worth, or since the last verify.
+- Someone who can write both the database and the data volume can replace `audit-head.json` with an older copy. The running server notices a deleted or rolled-back checkpoint and reports it, but after a restart it starts from whatever file it finds.
+- Gaps in the id sequence are reported (`--verify` prints them), not treated as tampering: PostgreSQL skips ids when an insert fails or rolls back, and up to 32 after a database crash, so a gap alone proves nothing. Compare them with the server's log.
+
+**The append-only trigger, and why it isn't enough.** A trigger on `blackbook_audit` and `blackbook_audit_anchors` refuses `UPDATE`, `DELETE` and `TRUNCATE`. The prune's own transaction lets its `DELETE` through by setting `blackbook.audit_maintenance` with `SET LOCAL`. The server reinstalls the trigger at every start. This stops a stray or injected statement; it does not stop the role that owns the tables. `blackbook_app` creates and owns them, so anyone holding its credentials can set the same variable themselves, or drop or disable the trigger, or add a trigger of their own that deletes chosen rows the moment they're written; the chain then simply continues from the row before. The server looks for that kind of tampering in three ways:
+
+- At startup, every minute, and at each verify or archive, it inspects the catalog: any trigger on the audit tables other than its own (or its own disabled or altered), any rule, any row-level security policy, or row-level security switched on, is reported.
+- Every minute it checks that the rows it wrote since the last check are still there (rows a prune archived excepted). Every row it writes is confirmed stored (`INSERT … RETURNING`), so a trigger that drops inserts outright is caught as well.
+- The head checkpoint catches deleted rows older than the checkpoint, within the limits above.
+
+What it finds is logged as `AUDIT LOG TAMPERING DETECTED` and makes `--verify` fail and archiving refuse until the server restarts. The check on written rows covers only rows this server process wrote, so rows written just before a restart, or by another server, are covered by the checkpoint alone. All of this detects; none of it prevents. Separating the owner role (below) is what actually takes these powers away from the application.
+
+**When the server logs `AUDIT LOG TAMPERING DETECTED`**, or `--verify` fails: keep `audit-head.json` and the database as they are, and investigate. The checkpoint is never overwritten while the database is behind it, so the evidence stays until you act.
+
+**After a deliberate database restore** (from a backup older than the checkpoint), verification will report the missing entries, correctly. Once you've accounted for them: stop the server, move `audit-head.json` aside (keep it), and start the server. It logs a warning and writes a new checkpoint from the database as it stands. Do the same if the checkpoint itself fails authentication. Back `audit-head.json` up with the rest of the data volume.
+
+**Upgrading from a version whose anchors carried no MAC:** at a start with no `audit-head.json` (the first start of this version), the server authenticates each existing anchor from the archive file it names in `audit-archives/` and adds the MAC. An anchor whose archive file is missing or doesn't match stays unauthenticated. Then `--verify` fails, and no head checkpoint is written until it's resolved: the server logs `audit head checkpoint paused` every minute, and there's no `audit-head.json` to move aside. To resolve it, either:
+
+- put the archive file back in `audit-archives/` and restart the server, which proves the anchor and starts checkpointing; or
+- if the archive is lost, run `bbk audit --accept-anchor` as an admin. It MACs the latest anchor without proof, records that in the audit log, and checkpointing resumes at once. It refuses an anchor whose MAC is present but wrong, which is forgery rather than age, and one the live log doesn't continue from. Accepting means trusting that nothing before the anchor was deleted unrecorded.
+
+**Run one server per data volume.** Servers that share a database each keep their own checkpoint; servers that share a data volume coordinate through `audit-head.json.lock`.
+
+**Planned hardening, not implemented yet:**
+
+- **A separate owner role.** A `blackbook_owner` role would own the schema, run the migrations and own the trigger, and the runtime `blackbook_app` role would get only `SELECT` and `INSERT` on `blackbook_audit` and `blackbook_audit_anchors`, with the prune going through a `SECURITY DEFINER` function owned by `blackbook_owner`. The runtime role could then neither delete audit rows nor drop the trigger, so a compromised application or a leaked `blackbook_app` password could no longer truncate the log. It needs the server to connect with two roles (or migrations to run as a separate step), and a migration path for databases whose tables `blackbook_app` owns today.
+- **A copy of the head checkpoint off the host,** for example sent to a log collector or kept by the CLI as the last head it verified, so that writing the data volume isn't enough to roll it back.
 
 ---
 
@@ -459,6 +511,8 @@ docker-compose exec -T postgres psql -U blackbook_admin blackbook < backup_20260
 gunzip < backup_20260316_120000.sql.gz | docker-compose exec -T postgres psql -U blackbook_admin blackbook
 ```
 
+Restoring an older backup rolls the audit log back behind the server's head checkpoint, and `bbk audit --verify` will say so; see [Audit Log Integrity](#audit-log-integrity) for what to do.
+
 **Backup Data Volume**:
 ```bash
 # Create backup of volume
@@ -468,6 +522,25 @@ docker run --rm -v blackbook_db_data:/data -v $(pwd):/backup alpine tar czf /bac
 docker volume create blackbook_db_data_restored
 docker run --rm -v blackbook_db_data_restored:/data -v $(pwd):/backup alpine tar xzf /backup/db_backup.tar.gz -C /data --strip-components=1
 ```
+
+**Backup the Blackbook data volume** (`blackbook_data`, mounted at `/opt/blackbook/data`; Compose prefixes the project name, so check `docker volume ls`):
+```bash
+docker run --rm -v blackbook_data:/data -v $(pwd):/backup alpine tar czf /backup/blackbook_data.tar.gz -C /data .
+```
+
+It holds `dek.meta` (the data-encryption key, only wrapped or as a salt), `master.bbkey` (the master key, encrypted under that data key), `ca.crt` and `server.crt` (public), `ca.key.sealed` and `server.key.sealed` (their private keys, sealed under the master key), and `contents/` (encrypted file blobs). None of it opens without the master key provider, which is why the provider lives off the volume. Back the provider up too, but **separately**: a backup that holds both is as good as plaintext.
+
+The first-run `admin-bundle.json` (a live admin login) is on the volume only until the admin first logs in; the server then deletes it. A backup taken before that login holds it, so log in before the first backup runs.
+
+**What a restore needs**: all three, from the same deployment and the same point in time:
+
+1. the data volume,
+2. the database dump (secrets, clients, permissions, audit log),
+3. the master key provider in use when the backup was taken: the same keyfile (`secrets/master_keyfile`) or passphrase.
+
+Without the provider the server refuses to start. It can't unwrap the master key, so it can't open the CA's private key either, and there's no other copy: you'd have to start over with a new volume, a new CA, and new credentials for every client. `rekey-dek` doesn't change what a backup needs beyond that: it re-wraps the master key under a new data key, and the sealed private keys depend only on the master key.
+
+Restore the volume and the database together. The database records whose first-run bundle is on the volume and whether the admin has picked it up; a restored volume that still holds the bundle has it deleted at startup when the database says it was picked up, or that its credentials were revoked, rotated or have expired.
 
 ### Scaling
 
@@ -487,7 +560,37 @@ services:
       - blackbook
 ```
 
+### Upgrading to 0.5.0
+
+0.5.0 fixes [vulnerabilities in every earlier version](https://brian-summers.github.io/blackbook/security/policy/#fixed-in-050), so upgrade soon. It changes how keys are stored on the data volume, and some commands now ask for more.
+
+**On the server**
+
+1. **Back up the data volume and the database, together.** That backup still holds the CA's private key in plaintext, and perhaps the first-run admin bundle: keep it as safe as the master key provider.
+2. **Stop every older server** before starting a new one. Don't run mixed versions, not even during a rolling update: an older server ignores the fixes.
+3. **Start the new version** and check `docker compose logs blackbook`. The first start seals `ca.key` and `server.key` and updates the database.
+4. **Check the audit log** with `bbk audit --verify`. It now exits with status 1 if the log doesn't verify; older versions of `bbk` exit 0 even then, so update any monitoring that runs it.
+5. **Treat the old server's logs as sensitive**, and upload resident files again: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers). `docker compose restart postgres` applies the new `config/postgres.conf`, which stops Postgres logging query parameters.
+
+*Rolling back* means stopping the new server, restoring that backup (volume and database together), and starting the old version. An older version started on an upgraded volume refuses to start; it doesn't generate a new CA.
+
+**On every machine that runs `bbk`**
+
+Update `bbk` along with the server. An older one can still read and store secrets, but the server refuses its tunnel acceptors and its resident, client-side-encrypted and K-of-N file uploads. After that:
+
+| If you use | What changes |
+|---|---|
+| **Two-factor** | An authenticator you added but never confirmed doesn't count any more. Confirm it with `bbk mfa verify CODE`, using the app you already have. Each code works once. Replacing an authenticator takes a code from the current one, or `bbk client mfa-reset NAME` from another admin. |
+| **K-of-N approvals** | Requests opened before the upgrade release nothing: run the read again and have it approved again. You can't approve your own read, or pre-approve yourself. |
+| **External items** | You can now share their keys with people who have a read rule (`bbk sync`). An item stored by an older `bbk` can be shared once its owner stores it again, e.g. with `bbk rekey NAME`. If you already shared keys using a build from `main`, confirm each recipient once: run `bbk sync` by hand, or `bbk share trust NAME FINGERPRINT`. |
+| **Tunnels** | `bbk tunnel accept` needs `--from PEER` and `--allow HOST:PORT`. |
+| **The web console** | Open the exact address `bbk web` prints. Its commands read and write files in `~/bbk-web`. |
+| **Your saved login** | Typing your passphrase unlocks one command. Run `bbk unlock` to stay unlocked, for up to 24 hours. |
+| **`bbk file get NAME`** | Without a path, it won't overwrite an existing file. |
+
 ### Updating
+
+Coming from 0.4.1 or older? Read [Upgrading to 0.5.0](#upgrading-to-050) first: it's one-way.
 
 **Update Blackbook Version**:
 ```bash
@@ -573,6 +676,13 @@ docker-compose exec blackbook ls -la /opt/blackbook/data/
 docker-compose restart blackbook
 ```
 
+**`ca.key.sealed doesn't open under this master key`**:
+The volume's private keys were sealed under a different master key than the one this
+volume's `master.bbkey` now holds: files from two deployments, or from two backups, were
+mixed. Restore the data volume (and the database) from one backup, with the master key
+provider that was in use when it was taken. The server refuses to start rather than
+generate a new CA, which would break every client.
+
 **Permission denied errors**:
 ```bash
 # Check file permissions
@@ -621,12 +731,14 @@ docker-compose restart
 # Update .env
 RUST_LOG=debug
 
-# Restart
-docker-compose restart blackbook
+# Recreate the container so it picks up the new environment
+docker-compose up -d blackbook
 
 # View debug logs
 docker-compose logs -f blackbook | grep -i debug
 ```
+
+`debug` and `trace` raise only Blackbook's own logs, which still hold no names, tokens or key material. The HTTP, TLS and web-framework libraries stay at `info` whatever `RUST_LOG` says, because at debug level they print URLs, headers and frames. The same holds for the CLI's `bbk -L debug`.
 
 **Access container shell** (for investigation):
 ```bash

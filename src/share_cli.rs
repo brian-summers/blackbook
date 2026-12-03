@@ -6,7 +6,8 @@
 //!
 //! The local key store, `~/.bbk/share/<profile>.json`, holds:
 //! - this profile's share identity, private keys included;
-//! - the identity fingerprints pinned for other clients (trust on first use);
+//! - the identity fingerprints pinned for other clients, and those the user
+//!   trusted to receive keys (see [`send_trust`]);
 //! - the data keys this client has received from other clients' items.
 //!
 //! The whole file is sealed with AES-256-GCM under a purpose-bound subkey of
@@ -64,9 +65,16 @@ struct StoreData {
     /// fingerprint, server), so publishing is skipped until one changes.
     #[serde(default)]
     published: Option<String>,
-    /// Client name → pinned identity fingerprint.
+    /// Client name → pinned identity fingerprint: the first one seen, or
+    /// the one the user trusted. A different one is refused.
     #[serde(default)]
     pins: BTreeMap<String, String>,
+    /// Client name → the identity fingerprint the user trusted to receive
+    /// keys: with `bbk share trust`, or by confirming it in `bbk sync`. Keys
+    /// to items this client sealed go only to these. A pin made on receiving
+    /// a key isn't one: the server could have chosen it.
+    #[serde(default)]
+    trusted: BTreeMap<String, String>,
     /// [`item_slot`] → the key received for that item.
     #[serde(default)]
     keys: BTreeMap<String, ReceivedKey>,
@@ -121,9 +129,7 @@ impl KeyStore {
                     .into(),
             )
         })?);
-        let path = Session::bbk_dir()?
-            .join("share")
-            .join(format!("{profile}.json"));
+        let path = Session::profile_file("share", profile, ".json")?;
         let aad = [STORE_LABEL, profile.as_bytes()].concat();
         let key = crate::crypto_ops::cmk_subkey(cmk.as_slice(), "share-store");
         let data = match std::fs::read(&path) {
@@ -226,43 +232,161 @@ impl KeyStore {
     }
 
     /// Checks a peer's identity against the certificate the server vouches
-    /// for and against this store's pin for the name, pinning it on first
-    /// use. Refuses an identity that differs from the pinned one.
-    fn trust(&mut self, peer: &PublishedIdentity) -> Result<ShareIdentity> {
+    /// for, and returns its fingerprint. The server issues certificates, so
+    /// this alone doesn't show the identity is the peer's: the pins do.
+    fn verify_peer(peer: &PublishedIdentity) -> Result<String> {
         let name = &peer.client;
         let sig = B64.decode(&peer.cert_sig).map_err(|_| {
             AppError::Crypto(format!("{name}'s share identity has a malformed signature"))
         })?;
-        let fp = share_crypto::verify_identity(
+        share_crypto::verify_identity(
             name,
             &peer.cert_pem,
             &peer.cert_fingerprint,
             &peer.identity,
             &sig,
         )
-        .map_err(|e| AppError::Crypto(format!("{name}'s share identity: {e}")))?;
-        match self.data.pins.get(name) {
-            Some(pinned) if *pinned == fp => {}
-            Some(pinned) => {
-                return Err(AppError::Crypto(format!(
-                "{name}'s share identity has changed: you pinned {}, and the server now has {}. \
-                     If {name} set up their profile again, check the new fingerprint with them \
-                     (they run `bbk share whoami`), then run `bbk share trust {name} {fp}`.",
-                share_crypto::display_fingerprint(pinned),
-                share_crypto::display_fingerprint(&fp),
-            )))
-            }
-            None => {
-                eprintln!(
-                    "pinned {name}'s share identity {} (first use)",
-                    share_crypto::display_fingerprint(&fp)
-                );
-                self.data.pins.insert(name.clone(), fp);
-                self.save()?;
-            }
+        .map_err(|e| AppError::Crypto(format!("{name}'s share identity: {e}")))
+    }
+
+    /// Checks the identity of a client that sent this one a key, pinning it
+    /// on first use. Refuses an identity that differs from the pinned one.
+    /// Receiving stays trust-on-first-use; sending never is ([`send_trust`]).
+    fn trust_sender(&mut self, peer: &PublishedIdentity) -> Result<ShareIdentity> {
+        let name = &peer.client;
+        let fp = Self::verify_peer(peer)?;
+        let was = [self.data.pins.get(name), self.data.trusted.get(name)]
+            .into_iter()
+            .flatten()
+            .find(|p| **p != fp);
+        if let Some(was) = was {
+            return Err(changed_identity(name, was, &fp));
+        }
+        if !self.data.pins.contains_key(name) {
+            eprintln!(
+                "pinned {name}'s share identity {} (first use)",
+                share_crypto::display_fingerprint(&fp)
+            );
+            self.data.pins.insert(name.clone(), fp);
+            self.save()?;
         }
         Ok(peer.identity.clone())
     }
+
+    /// Trusts `fp` as `name`'s identity, to send keys to and to receive
+    /// them from: after the user checked it with them.
+    fn trust_identity(&mut self, name: &str, fp: &str) -> Result<Option<String>> {
+        let old = self.data.pins.insert(name.to_string(), fp.to_string());
+        let old_trusted = self.data.trusted.insert(name.to_string(), fp.to_string());
+        self.save()?;
+        Ok(old_trusted.or(old).filter(|o| o != fp))
+    }
+}
+
+/// The error for a peer whose identity isn't the one pinned or trusted.
+fn changed_identity(name: &str, was: &str, fp: &str) -> AppError {
+    let name = shown(name);
+    AppError::Crypto(format!(
+        "{name}'s share identity has changed: you pinned {}, and the server now has {}. \
+         If {name} set up their profile again, check the new fingerprint with them \
+         (they run `bbk share whoami`), then run `bbk share trust {name} {fp}`.",
+        share_crypto::display_fingerprint(was),
+        share_crypto::display_fingerprint(fp),
+    ))
+}
+
+/// Whether this client may send a key to a peer whose identity has the
+/// fingerprint `fp`.
+#[derive(Debug, PartialEq, Eq)]
+enum SendTrust {
+    /// The user trusted this identity for the name: send.
+    Trusted,
+    /// The user hasn't trusted an identity for the name yet, and is at a
+    /// terminal in `bbk sync` to be asked.
+    Ask,
+    /// Not trusted yet, with no one to ask: send nothing. The request stays
+    /// pending until the user trusts the identity.
+    Untrusted,
+    /// Another identity is pinned or trusted for the name: refuse.
+    Changed { was: String },
+}
+
+/// Decides [`SendTrust`] from the name's pin, the identity the user trusted
+/// for it, and whether the user can be asked (`attended`: by hand, in
+/// `bbk sync` without `--yes`).
+///
+/// An identity is trusted only by the user: with `bbk share trust`, or by
+/// answering yes in `bbk sync`. A pin made on first use when receiving a key
+/// doesn't count, since the server chose the identity it showed. Only a name
+/// of printable ASCII is asked about: one with control characters, spaces or
+/// look-alike letters could pass for another. Others can still be trusted
+/// with `bbk share trust`.
+fn send_trust(
+    name: &str,
+    fp: &str,
+    pinned: Option<&str>,
+    trusted: Option<&str>,
+    attended: bool,
+) -> SendTrust {
+    if let Some(was) = [trusted, pinned].into_iter().flatten().find(|p| *p != fp) {
+        return SendTrust::Changed {
+            was: was.to_string(),
+        };
+    }
+    if trusted == Some(fp) {
+        SendTrust::Trusted
+    } else if attended && !name.is_empty() && name.chars().all(|c| c.is_ascii_graphic()) {
+        SendTrust::Ask
+    } else {
+        SendTrust::Untrusted
+    }
+}
+
+/// A server-supplied name, safe to print: anything but printable ASCII is
+/// escaped, so it can't pass for another name.
+fn shown(name: &str) -> String {
+    if name.chars().all(|c| c.is_ascii_graphic()) {
+        name.to_string()
+    } else {
+        name.escape_default().to_string()
+    }
+}
+
+/// Asks the user at the terminal whether to trust `name`'s identity `fp` and
+/// send it keys. Anything but yes is no, and so is having no terminal.
+fn ask_trust(name: &str, fp: &str) -> bool {
+    use std::io::IsTerminal;
+    if crate::credstore::prompts_suppressed() || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprintln!(
+        "{name}'s share identity is new to you: you haven't trusted it to receive keys yet.\n    \
+         {}\n\
+         Check this fingerprint with {name} out of band, not through Blackbook (they run \
+         `bbk share whoami`): a compromised server could show its own identity as {name}'s.",
+        share_crypto::display_fingerprint(fp)
+    );
+    eprint!("Does it match? Trust it, and send {name} keys? [y/N] ");
+    let answer = crate::read_stdin_line();
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// The report line for keys not sent because the user hasn't trusted their
+/// recipient's identity yet. Says how to check it and trust it.
+fn untrusted_line(name: &str, fp: &str, items: &[String]) -> String {
+    let name = shown(name);
+    let fp = share_crypto::display_fingerprint(fp);
+    let (waits, sends) = if items.len() == 1 {
+        ("its request waits", "it")
+    } else {
+        ("their requests wait", "them")
+    };
+    format!(
+        "{} to {name}: you haven't trusted {name}'s share identity yet, so {waits}. \
+         Check its fingerprint with {name} out of band (they run `bbk share whoami`); \
+         if it matches, run `bbk share trust {name} \"{fp}\"`, and the next sync sends {sends}",
+        people(items)
+    )
 }
 
 /// This client's identity, published unless the server already has this
@@ -387,13 +511,15 @@ pub enum KeyOutcome {
 }
 
 /// Handles a `KeyNeeded` answer: collects the waiting share if there is one,
-/// otherwise asks the sealer for one.
+/// otherwise asks the sealer for one. `sealer` is the client the answer says
+/// sealed the item: a share from anyone else is refused.
 pub async fn on_key_needed(
     bb: &BlackbookClient,
     session: &Session,
     kind: ItemKind,
     name: &str,
     share_ready: bool,
+    sealer: &str,
 ) -> Result<KeyOutcome> {
     let mut store = KeyStore::open(session)?;
     let (me, my_name) = ensure_published(bb, session, &mut store, false).await?;
@@ -408,6 +534,16 @@ pub async fn on_key_needed(
                     p.kind.as_str(),
                     p.name,
                     p.domain
+                )));
+            }
+            // Only the item's sealer can deliver its key, so a share signed
+            // by anyone else isn't one to accept.
+            if p.sender.client != sealer {
+                return Err(AppError::Crypto(format!(
+                    "the server returned a key share for '{name}' from {}, but says {} sealed it; \
+                     not accepting it",
+                    shown(&p.sender.client),
+                    shown(sealer)
                 )));
             }
             receive(&mut store, &me, &my_name, &p)?;
@@ -438,7 +574,7 @@ fn receive(
     my_name: &str,
     p: &PickupResponse,
 ) -> Result<()> {
-    let sender = store.trust(&p.sender)?;
+    let sender = store.trust_sender(&p.sender)?;
     let ctx = ShareContext {
         domain: &p.domain,
         kind: p.kind.as_str(),
@@ -495,19 +631,35 @@ struct DeliverReport {
     skipped: Vec<String>,
 }
 
+/// What became of one request.
+enum Delivered {
+    Sent,
+    /// Not sent: the user hasn't trusted the recipient's identity, which has
+    /// this fingerprint. The request stays pending.
+    Untrusted(String),
+}
+
 /// Delivers the given requests: unwraps each item's key, encrypts it to the
-/// recipient's pinned identity, and hands it to the server.
+/// recipient's identity, and hands it to the server. Only to an identity the
+/// user trusted ([`send_trust`]): when `attended`, the user is asked about
+/// one they haven't, at the terminal; otherwise its requests are left
+/// pending, and the report says how to trust it.
 async fn deliver(
     bb: &BlackbookClient,
     session: &Session,
     store: &mut KeyStore,
     requests: &[RequestView],
+    attended: bool,
 ) -> Result<DeliverReport> {
     let (me, my_name) = ensure_published(bb, session, store, false).await?;
     let mut report = DeliverReport::default();
+    // (recipient, fingerprint) → the items not sent to it, in order.
+    let mut untrusted: Vec<((String, String), Vec<String>)> = Vec::new();
+    // Recipients the user said no to, so each is asked once.
+    let mut declined = std::collections::BTreeSet::new();
     for r in requests {
         let what = format!("'{}' to {}", r.name, r.recipient);
-        let result: Result<()> = async {
+        let result: Result<Delivered> = async {
             if let Some(why) = &r.blocked {
                 return Err(AppError::Client(why.clone()));
             }
@@ -517,7 +669,34 @@ async fn deliver(
                     r.recipient
                 ))
             })?;
-            let recipient = store.trust(peer)?;
+            // The identity in the request is the server's word; the one sent
+            // to must be named in the request too, or a pin could be checked
+            // for one name and the key sealed to another.
+            if peer.client != r.recipient {
+                return Err(AppError::Crypto(format!(
+                    "the server gave {}'s share identity for a request from {}",
+                    shown(&peer.client),
+                    shown(&r.recipient)
+                )));
+            }
+            let fp = KeyStore::verify_peer(peer)?;
+            let name = r.recipient.as_str();
+            let decision = send_trust(
+                name,
+                &fp,
+                store.data.pins.get(name).map(String::as_str),
+                store.data.trusted.get(name).map(String::as_str),
+                attended && !declined.contains(name),
+            );
+            match decision {
+                SendTrust::Trusted => {}
+                SendTrust::Changed { was } => return Err(changed_identity(name, &was, &fp)),
+                SendTrust::Ask if ask_trust(name, &fp) => {
+                    store.trust_identity(name, &fp)?;
+                }
+                SendTrust::Ask | SendTrust::Untrusted => return Ok(Delivered::Untrusted(fp)),
+            }
+            let recipient = peer.identity.clone();
             let header = B64
                 .decode(r.header.as_deref().unwrap_or_default())
                 .map_err(|_| AppError::Crypto("malformed envelope header".into()))?;
@@ -537,14 +716,30 @@ async fn deliver(
             };
             let blob = share_crypto::seal(&me, &recipient, &ctx, &dek).map_err(crypto_err)?;
             bb.share_deliver(&r.id, &r.key_id, &B64.encode(blob)).await?;
-            Ok(())
+            Ok(Delivered::Sent)
         }
         .await;
         match result {
-            Ok(()) => report.sent.push(what),
+            Ok(Delivered::Sent) => report.sent.push(what),
+            Ok(Delivered::Untrusted(fp)) => {
+                if attended {
+                    declined.insert(r.recipient.clone());
+                }
+                let who = (r.recipient.clone(), fp);
+                let item = format!("'{}'", r.name);
+                match untrusted.iter_mut().find(|(k, _)| *k == who) {
+                    Some((_, items)) => items.push(item),
+                    None => untrusted.push((who, vec![item])),
+                }
+            }
             Err(e) => report.skipped.push(format!("{what}: {e}")),
         }
     }
+    report.skipped.extend(
+        untrusted
+            .iter()
+            .map(|((name, fp), items)| untrusted_line(name, fp, items)),
+    );
     Ok(report)
 }
 
@@ -560,6 +755,10 @@ fn print_report(report: &DeliverReport) {
 /// After a store or a grant: delivers the requests the server says this
 /// client should fulfil now. Failures are reported, not returned: the store
 /// or grant itself succeeded, and `bbk sync` can finish the job.
+///
+/// The server chose these requests, and no one is asked: a key goes only to
+/// an identity the user already trusted. The others are reported and left
+/// pending.
 pub async fn deliver_now(bb: &BlackbookClient, session: &Session, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -572,7 +771,7 @@ pub async fn deliver_now(bb: &BlackbookClient, session: &Session, ids: &[String]
             .into_iter()
             .filter(|r| ids.contains(&r.id))
             .collect();
-        deliver(bb, session, &mut store, &pending).await
+        deliver(bb, session, &mut store, &pending, false).await
     }
     .await;
     match result {
@@ -758,13 +957,45 @@ struct RotateReport {
     requests: Vec<String>,
 }
 
+/// Why a rotation's read was refused, when the user has to act on it.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadGate {
+    /// The read takes an MFA code: none was given, it was wrong or already
+    /// used, or the client hasn't enrolled.
+    Mfa,
+    /// The read takes K-of-N approval: none was asked for, or it's pending.
+    Approval,
+}
+
+/// The [`ReadGate`] an error from a rotation's read names, if any.
+fn read_gate(message: &str) -> Option<ReadGate> {
+    let has = |codes: &[&str]| codes.iter().any(|c| message.contains(c));
+    if has(&["[mfa_required]", "[mfa_failed]", "[mfa_not_enrolled]"]) {
+        Some(ReadGate::Mfa)
+    } else if has(&["[approval_pending]", "[approval_required]"]) {
+        Some(ReadGate::Approval)
+    } else {
+        None
+    }
+}
+
 /// Rotates the keys of the given items, which this client sealed.
+///
+/// After the first read refused for MFA, it tries no more in this pass: a
+/// code works once, and each further read could use up K-of-N approvals
+/// before failing the same way. It says so once.
 async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -> RotateReport {
     let mut report = RotateReport::default();
+    let mut mfa_stop: Option<String> = None;
+    let mut after_stop = 0usize;
     for r in due {
         let what = format!("'{}'", r.name);
         if let Some(why) = &r.blocked {
             report.skipped.push(format!("{what}: {why}"));
+            continue;
+        }
+        if mfa_stop.is_some() {
+            after_stop += 1;
             continue;
         }
         match crate::rotate_item(session, mfa.clone(), r).await {
@@ -772,20 +1003,32 @@ async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -
                 report.rotated.push(what);
                 report.requests.extend(ids);
             }
-            Err(AppError::Client(m))
-                if m.contains("[mfa_required]") || m.contains("[mfa_failed]") =>
-            {
-                report.skipped.push(format!(
-                    "{what}: reading it takes an MFA code; run `bbk --mfa CODE sync`"
-                ));
+            Err(e) => {
+                let m = e.to_string();
+                match read_gate(&m) {
+                    Some(ReadGate::Mfa) => mfa_stop = Some(what),
+                    Some(ReadGate::Approval) => report.skipped.push(format!(
+                        "{what}: reading it takes K-of-N approval; once you have an advance grant for it, run `bbk sync`"
+                    )),
+                    None => report.skipped.push(format!("{what}: {m}")),
+                }
             }
-            Err(AppError::Client(m)) if m.contains("[approval_pending]") => {
-                report.skipped.push(format!(
-                    "{what}: reading it takes K-of-N approval; once you have an advance grant for it, run `bbk sync`"
-                ));
-            }
-            Err(e) => report.skipped.push(format!("{what}: {e}")),
         }
+    }
+    if let Some(what) = mfa_stop {
+        let more = match after_stop {
+            0 => String::new(),
+            n => format!(
+                ", and {} until then",
+                count(n, "one more waits", "more wait")
+            ),
+        };
+        report.skipped.push(format!(
+            "{what}: reading it takes an MFA code, and each code is good for one read, so \
+             this pass rotated no more{more}; run `bbk --mfa CODE sync` with a new code (no \
+             verified authenticator yet? `bbk mfa verify CODE` if you enrolled one, else \
+             `bbk mfa enroll`)"
+        ));
     }
     report
 }
@@ -894,11 +1137,16 @@ impl KeyWork {
 
     /// Rotates the keys that are due, then sends the keys asked for: those of
     /// the requests listed, and those of the clients that held a rotated key.
+    /// Keys go only to identities the user trusted. `attended` (by hand, at a
+    /// terminal, without `--yes`): the user is asked about the others.
+    /// Otherwise their requests are left pending, and the report says how to
+    /// trust them.
     pub async fn run(
         &self,
         bb: &BlackbookClient,
         session: &Session,
         mfa: Option<String>,
+        attended: bool,
     ) -> KeyReport {
         // Rotations first: no key goes out while one is due on it.
         let rotated = rotate(session, mfa, &self.due()).await;
@@ -937,7 +1185,7 @@ impl KeyWork {
                 return Ok(DeliverReport::default());
             }
             let mut store = KeyStore::open(session)?;
-            deliver(bb, session, &mut store, &pending).await
+            deliver(bb, session, &mut store, &pending, attended).await
         }
         .await;
         match sent {
@@ -971,8 +1219,10 @@ pub enum ShareCmd {
     Ls,
     /// Decline a key request (its id is in `bbk share ls`).
     Reject { id: String },
-    /// Accept a new share identity for CLIENT, after checking FINGERPRINT with
-    /// them out of band. Needed when a client set up its profile again.
+    /// Trust CLIENT's share identity, after checking FINGERPRINT with them out
+    /// of band (they run `bbk share whoami`). Keys to items you sealed are
+    /// sent only to identities you trusted, with this or by answering yes in
+    /// `bbk sync`. Also needed when a client set up its profile again.
     Trust { client: String, fingerprint: String },
 }
 
@@ -1070,19 +1320,18 @@ pub async fn cmd_share(cmd: ShareCmd) -> Result<()> {
                 AppError::Config("a fingerprint is 64 hex digits (spaces allowed)".into())
             })?;
             let mut store = KeyStore::open(&session)?;
-            let old = store.data.pins.insert(name.clone(), fp.clone());
-            store.save()?;
-            match old {
-                Some(o) if o != fp => println!(
+            match store.trust_identity(&name, &fp)? {
+                Some(o) => println!(
                     "{name}: now trusting {} (was {})",
                     share_crypto::display_fingerprint(&fp),
                     share_crypto::display_fingerprint(&o)
                 ),
-                _ => println!(
+                None => println!(
                     "{name}: trusting {}",
                     share_crypto::display_fingerprint(&fp)
                 ),
             }
+            eprintln!("any keys waiting for {name} go out at your next sync");
         }
     }
     Ok(())
@@ -1118,5 +1367,119 @@ mod tests {
         r.revoked.clear();
         r.granted = names(&["carol", "dave"]);
         assert_eq!(why(&r), "new readers: carol and dave");
+    }
+
+    #[test]
+    fn a_rotation_read_refused_for_mfa_or_approval_is_recognised() {
+        for code in ["mfa_required", "mfa_failed", "mfa_not_enrolled"] {
+            assert_eq!(
+                read_gate(&format!("api error (401): code needed [{code}]")),
+                Some(ReadGate::Mfa),
+                "{code}"
+            );
+        }
+        // The 412 without a request id says approval_required; with one
+        // that isn't approved yet, approval_pending.
+        for code in ["approval_required", "approval_pending"] {
+            assert_eq!(
+                read_gate(&format!("api error (412): needs approval [{code}]")),
+                Some(ReadGate::Approval),
+                "{code}"
+            );
+        }
+        assert_eq!(read_gate("api error (403): no [forbidden]"), None);
+        assert_eq!(read_gate("mfa_required without brackets"), None);
+    }
+
+    const FP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    #[test]
+    fn a_key_goes_only_to_an_identity_the_user_trusted() {
+        for attended in [false, true] {
+            // Trusted, by `share trust` or a yes in `bbk sync`.
+            assert_eq!(
+                send_trust("bob", FP, Some(FP), Some(FP), attended),
+                SendTrust::Trusted
+            );
+            // Trusted before this store kept pins (or a pin was lost): still
+            // the user's choice.
+            assert_eq!(
+                send_trust("bob", FP, None, Some(FP), attended),
+                SendTrust::Trusted
+            );
+            // Changed: a different identity was trusted, or pinned on
+            // receiving, and the server now shows another. Refused, asked
+            // or not.
+            for (pinned, trusted) in [
+                (Some(OTHER), Some(OTHER)),
+                (Some(OTHER), None),
+                (None, Some(OTHER)),
+                (Some(FP), Some(OTHER)),
+                (Some(OTHER), Some(FP)),
+            ] {
+                assert_eq!(
+                    send_trust("bob", FP, pinned, trusted, attended),
+                    SendTrust::Changed {
+                        was: OTHER.to_string()
+                    },
+                    "pinned {pinned:?}, trusted {trusted:?}, attended {attended}"
+                );
+            }
+        }
+        // First contact, or pinned only on receiving a key from them (the
+        // server chose that identity): asked by hand at a terminal, never
+        // sent to otherwise.
+        for pinned in [None, Some(FP)] {
+            assert_eq!(send_trust("bob", FP, pinned, None, true), SendTrust::Ask);
+            assert_eq!(
+                send_trust("bob", FP, pinned, None, false),
+                SendTrust::Untrusted
+            );
+        }
+        assert_eq!(
+            send_trust("fc-carol.ops_2", FP, None, None, true),
+            SendTrust::Ask
+        );
+        // A name that could print as another isn't asked about: control
+        // characters, spaces, look-alike letters (Cyrillic 'о' here).
+        for name in ["eve\r\x1b[2Kbob", "bob ", "b\u{43e}b", ""] {
+            assert_eq!(
+                send_trust(name, FP, None, None, true),
+                SendTrust::Untrusted,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_untrusted_recipient_is_reported_with_how_to_trust_it() {
+        let line = untrusted_line("bob", FP, &names(&["'db-password'"]));
+        let shown_fp = share_crypto::display_fingerprint(FP);
+        assert!(line.starts_with("'db-password' to bob: "), "{line}");
+        assert!(line.contains("its request waits"), "{line}");
+        assert!(line.contains("out of band"), "{line}");
+        assert!(
+            line.contains(&format!("`bbk share trust bob \"{shown_fp}\"`")),
+            "{line}"
+        );
+        assert_eq!(
+            share_crypto::parse_fingerprint(&shown_fp).as_deref(),
+            Some(FP),
+            "the command's fingerprint is one `share trust` reads"
+        );
+        let line = untrusted_line("bob", FP, &names(&["'a'", "'b'"]));
+        assert!(line.starts_with("'a' and 'b' to bob: "), "{line}");
+        assert!(line.contains("their requests wait"), "{line}");
+        let line = untrusted_line("eve\nbob", FP, &names(&["'a'"]));
+        assert!(
+            !line.contains('\n'),
+            "control characters are escaped: {line}"
+        );
+        let line = untrusted_line("b\u{43e}b", FP, &names(&["'a'"]));
+        assert!(
+            line.contains("b\\u{43e}b"),
+            "look-alikes are escaped: {line}"
+        );
     }
 }
