@@ -5456,7 +5456,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 paths.ca_cert.display()
             );
             let sans = server_sans(&bind);
-            let (server_key_pem, server_cert_new) =
+            let (server_cert_pem, server_key_pem, server_cert_new) =
                 persistence::load_or_init_server_cert(&paths, &ca, &sans, &tls_kek)
                     .map_err(|e| AppError::Config(format!("persistence/server-cert: {e}")))?;
             drop(tls_kek);
@@ -5466,6 +5466,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 paths.server_cert.display(),
                 sans
             );
+            let ca_cert_pem = ca.cert_pem.clone();
             let ca_shared: tls::SharedCa = Arc::new(ca);
 
             // Bootstrap admin (token + cert). The metadata keys are needed
@@ -5615,15 +5616,9 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             server::run_server(
                 app_state,
                 &bind,
-                paths
-                    .server_cert
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 server_cert path".into()))?,
+                &server_cert_pem,
                 server_key_pem,
-                paths
-                    .ca_cert
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 ca_cert path".into()))?,
+                &ca_cert_pem,
             )
             .await?;
         }

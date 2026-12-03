@@ -257,7 +257,9 @@ mount it into `/docker-entrypoint-initdb.d/`. Verify the schema/ownership with:
 
 Blackbook is a self-contained PKI. On first boot it generates a fresh CA and signs its own server certificate using rcgen; both are written into the `blackbook_data` volume. **No external certificate is required for the Blackbook server itself.** Clients authenticate using certs issued by that same CA.
 
-The certificates (`ca.crt`, `server.crt`) are public and stored as plain PEM. The private keys are not: they're stored as `ca.key.sealed` and `server.key.sealed`, AES-256-GCM under a key derived from the master key, so the server loads them only after the master key provider has unlocked the master key, and it hands the server key to OpenSSL from memory. A volume from an older version, with plaintext `ca.key` and `server.key`, is converted at the first start: the server writes and checks the sealed copy before it overwrites and removes the plaintext, so an interruption at any point leaves a volume that starts.
+The certificates (`ca.crt`, `server.crt`) are public and stored as plain PEM. The private keys are not: they're stored as `ca.key.sealed` and `server.key.sealed`, AES-256-GCM under a key derived from the master key, so the server loads them only after the master key provider has unlocked the master key, and it hands the server key to OpenSSL from memory. A volume from an older version, with plaintext `ca.key` and `server.key`, is converted at the first start: the server writes and checks the sealed copy before it overwrites the plaintext, so an interruption at any point leaves a volume that starts. `ca.key` and `server.key` then hold only a tombstone, a short note that isn't a key, so an older Blackbook started on the volume refuses to start instead of generating a new CA over the one your clients trust. Don't delete them.
+
+At every start the server also checks that `ca.crt` is a single certificate for the CA's key, and that `server.crt` is the server key's certificate, signed by that CA, and refuses to start if not. It generates a CA only on an empty volume: with `ca.crt` present and no key, it refuses rather than replace the CA every client trusts.
 
 To retrieve the CA certificate for use by the CLI:
 ```bash
@@ -549,6 +551,12 @@ services:
 ```
 
 ### Updating
+
+**Upgrading to 0.4.2 or later is one-way for the data volume.** At its first start the new server seals `ca.key` and `server.key`, and removes the plaintext; older versions can't read the result. So:
+
+1. Back up the data volume and the database first. That backup still holds the plaintext private keys, and the first-run admin bundle if the admin had never logged in: keep it as safe as the master key provider.
+2. Stop every server running an older version before you start a new one. Don't run mixed versions against one volume, not even briefly in a rolling update.
+3. To roll back, stop the new server and restore that backup, the volume and the database together, then start the old version. An older version started on an upgraded volume refuses to start (the key files hold a tombstone); it never generates a new CA.
 
 **Update Blackbook Version**:
 ```bash
