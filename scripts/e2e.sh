@@ -300,6 +300,47 @@ else bad "a watcher alice leaves running sends bob the key, and he reads it" "$(
 says "the watcher says what it did" "rotated the key of 'shared-watch'" dock logs "$PROJECT-sync"
 dock rm -f "$PROJECT-sync" >/dev/null
 
+echo "== K-of-N approval: the two-person rule"
+# request_of WHO ARGS...: the id of the approval request a refused get opens.
+# The get is meant to fail, and pipefail must not end the script over it.
+request_of() { { bbk "$@" 2>&1 || true; } | grep -oE 'request [0-9a-f]+' | head -n 1 | cut -d' ' -f2 || true; }
+CAROL=$(bbk admin client create carol 2>/dev/null) || true
+expect "admin creates client carol" test -n "$CAROL"
+expect "carol logs in" login carol "$CAROL"
+expect "admin stores app-quorum in e2e: 2 of {bob, carol} must approve" \
+    bbk admin put -D e2e app-quorum "$SECRET" --quorum 2 --signatories bob,carol
+refuse "a quorum of 2 from bob,bob is refused: that's one signatory" 'distinct signatories' \
+    bbk admin put -D e2e app-dup "$SECRET" --quorum 2 --signatories bob,bob
+refuse "alice, with read on app-*, still needs approval" 'approval_required' \
+    bbk alice get -D e2e app-quorum
+REQ=$(request_of alice get -D e2e app-quorum)
+expect "the refusal names alice's request" test -n "$REQ"
+# The decoy attack: a request alice opens on an item whose policy she wrote
+# herself, approved under that policy, must not release the real item.
+expect "alice stores a decoy app-quorum in her own domain, bob alone to approve" \
+    bbk alice put app-quorum decoy --quorum 1 --signatories bob
+DECOY=$(request_of alice get app-quorum)
+expect "bob approves the decoy's request" bbk bob approve "$DECOY"
+refuse "the decoy's approved request doesn't release the real app-quorum" 'approval_pending' \
+    bbk alice get -D e2e app-quorum --request-id "$DECOY"
+reads "it releases only the decoy it was opened for" "decoy" \
+    bbk alice get app-quorum --request-id "$DECOY"
+expect "alice stores self-check, with herself as its only signatory" \
+    bbk alice put self-check "$SECRET" --quorum 1 --signatories alice
+SELF=$(request_of alice get self-check)
+refuse "alice can't approve her own request" "can't approve your own request" \
+    bbk alice approve "$SELF"
+refuse "nor pre-approve her own reads" 'pre-approve their own reads' \
+    bbk alice grants add alice 'self-*' --ttl-hours 1
+expect "bob approves alice's request for the real app-quorum" bbk bob approve "$REQ"
+refuse "one approval of the two required isn't enough" 'approval_pending' \
+    bbk alice get -D e2e app-quorum --request-id "$REQ"
+expect "carol approves it too" bbk carol approve "$REQ"
+reads "with both, alice reads app-quorum" "$SECRET" \
+    bbk alice get -D e2e app-quorum --request-id "$REQ"
+refuse "and the request is used up" 'approval_pending' \
+    bbk alice get -D e2e app-quorum --request-id "$REQ"
+
 echo "== audit and persistence"
 expect "audit log hash chain verifies" bbk admin audit --verify
 compose restart blackbook >/dev/null 2>&1
