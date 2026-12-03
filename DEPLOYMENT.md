@@ -257,6 +257,8 @@ mount it into `/docker-entrypoint-initdb.d/`. Verify the schema/ownership with:
 
 Blackbook is a self-contained PKI. On first boot it generates a fresh CA and signs its own server certificate using rcgen; both are written into the `blackbook_data` volume. **No external certificate is required for the Blackbook server itself.** Clients authenticate using certs issued by that same CA.
 
+The certificates (`ca.crt`, `server.crt`) are public and stored as plain PEM. The private keys are not: they're stored as `ca.key.sealed` and `server.key.sealed`, AES-256-GCM under a key derived from the master key, so the server loads them only after the master key provider has unlocked the master key, and it hands the server key to OpenSSL from memory. A volume from an older version, with plaintext `ca.key` and `server.key`, is converted at the first start: the server writes and checks the sealed copy before it overwrites and removes the plaintext, so an interruption at any point leaves a volume that starts.
+
 To retrieve the CA certificate for use by the CLI:
 ```bash
 docker cp blackbook-app:/opt/blackbook/data/ca.crt .
@@ -469,6 +471,25 @@ docker volume create blackbook_db_data_restored
 docker run --rm -v blackbook_db_data_restored:/data -v $(pwd):/backup alpine tar xzf /backup/db_backup.tar.gz -C /data --strip-components=1
 ```
 
+**Backup the Blackbook data volume** (`blackbook_data`, mounted at `/opt/blackbook/data`; Compose prefixes the project name, so check `docker volume ls`):
+```bash
+docker run --rm -v blackbook_data:/data -v $(pwd):/backup alpine tar czf /backup/blackbook_data.tar.gz -C /data .
+```
+
+It holds `dek.meta` (the data-encryption key, only wrapped or as a salt), `master.bbkey` (the master key, encrypted under that data key), `ca.crt` and `server.crt` (public), `ca.key.sealed` and `server.key.sealed` (their private keys, sealed under the master key), and `contents/` (encrypted file blobs). None of it opens without the master key provider, which is why the provider lives off the volume. Back the provider up too, but **separately**: a backup that holds both is as good as plaintext.
+
+The first-run `admin-bundle.json` (a live admin login) is on the volume only until the admin first logs in; the server then deletes it. A backup taken before that login holds it, so log in before the first backup runs.
+
+**What a restore needs**: all three, from the same deployment and the same point in time:
+
+1. the data volume,
+2. the database dump (secrets, clients, permissions, audit log),
+3. the master key provider in use when the backup was taken: the same keyfile (`secrets/master_keyfile`) or passphrase.
+
+Without the provider the server refuses to start. It can't unwrap the master key, so it can't open the CA's private key either, and there's no other copy: you'd have to start over with a new volume, a new CA, and new credentials for every client. `rekey-dek` doesn't change what a backup needs beyond that: it re-wraps the master key under a new data key, and the sealed private keys depend only on the master key.
+
+Restore the volume and the database together. The database records whose first-run bundle is on the volume and whether the admin has picked it up; a restored volume that still holds the bundle has it deleted at startup when the database says it was picked up, or that its credentials were revoked, rotated or have expired.
+
 ### Scaling
 
 **Multiple Blackbook Instances** (with load balancer):
@@ -572,6 +593,13 @@ docker-compose exec blackbook ls -la /opt/blackbook/data/
 # If empty, the volume was lost — restart will re-initialize (new CA, new admin token).
 docker-compose restart blackbook
 ```
+
+**`ca.key.sealed doesn't open under this master key`**:
+The volume's private keys were sealed under a different master key than the one this
+volume's `master.bbkey` now holds: files from two deployments, or from two backups, were
+mixed. Restore the data volume (and the database) from one backup, with the master key
+provider that was in use when it was taken. The server refuses to start rather than
+generate a new CA, which would break every client.
 
 **Permission denied errors**:
 ```bash

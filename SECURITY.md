@@ -73,10 +73,19 @@ Blackbook's guarantees depend on the operator:
 
 - **Back up the master-key provider** (`secrets/master_keyfile` or the master
   passphrase) **separately from the data volume.** Losing it makes all data
-  unrecoverable; leaking it alongside a data-volume copy breaks at-rest secrecy.
+  unrecoverable, and the CA with it: the CA and server private keys rest on
+  the volume sealed under the master key. Leaking it alongside a data-volume
+  copy breaks at-rest secrecy, including the CA key, which can mint server
+  certificates every client trusts.
 - **Change every default password** in `.env` before first boot.
-- **Keep credential bundles secret** — `admin-bundle.json` and any
-  `client create -o …` output carry a live token and private key. They are
-  gitignored; keep them out of images and backups too.
+- **Log in as the admin soon after first boot.** Until that first login the
+  data volume holds the first-run `admin-bundle.json` (a live admin token and
+  private key), and so does any backup or copy of the volume taken in that
+  window. The server deletes it, overwriting it first, at the admin's first
+  authenticated request, and checks again at every start.
+- **Keep credential bundles secret** — your copy of `admin-bundle.json` and
+  any `client create -o …` output carry a live token and private key. They
+  are gitignored; keep them out of images and backups too, and delete them
+  once you've logged in.
 - **Bind to loopback** (the default) unless you intentionally front the service
   with a TLS-terminating proxy and firewall.

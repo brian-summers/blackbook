@@ -371,6 +371,21 @@ refuse "admin can't reset their own MFA" '\[self_reset\]' bbk admin client mfa-r
 expect "admin resets mfa-carol's MFA" bbk admin client mfa-reset mfa-carol --yes
 says "after which mfa-carol can enroll afresh" 'otpauth://' bbk mfa-carol mfa enroll
 says "the audit log has the reset" 'mfa\.reset' bbk admin audit
+echo "== first-run credentials and private keys on the data volume"
+# The admin logged in long ago (its first request deleted the bundle), and the
+# CA and server private keys rest sealed under the master key, not as PEM.
+expect "the admin's first login deleted the first-run bundle, token, key and cert" \
+    compose exec -T blackbook sh -c 'cd /opt/blackbook/data &&
+        for f in admin-bundle.json admin-token admin-key.pem admin-cert.pem; do
+            [ ! -e "$f" ] || { echo "$f is still there"; exit 1; }; done'
+expect "the CA and server private keys are sealed, with no plaintext copy" \
+    compose exec -T blackbook sh -c 'cd /opt/blackbook/data &&
+        [ ! -e ca.key ] && [ ! -e server.key ] &&
+        [ -s ca.key.sealed ] && [ -s server.key.sealed ] &&
+        [ "$(head -c 8 ca.key.sealed)" = BBKSEAL1 ] && [ "$(head -c 8 server.key.sealed)" = BBKSEAL1 ] &&
+        ! grep -q "PRIVATE KEY" ca.key.sealed server.key.sealed'
+expect "ca.crt stays public plaintext" \
+    compose exec -T blackbook grep -q "BEGIN CERTIFICATE" /opt/blackbook/data/ca.crt
 
 echo "== audit and persistence"
 expect "audit log hash chain verifies" bbk admin audit --verify

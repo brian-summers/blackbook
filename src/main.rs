@@ -853,6 +853,15 @@ impl Database {
               WHERE totp_enrolled AND totp_secret_enc IS NULL",
         )
         .await?;
+        // When the bootstrap admin first authenticated while its first-run
+        // bundle was on the data volume: the signal that deletes the bundle,
+        // checked again at every start (persistence::reconcile_admin_bundle).
+        self.migrate_once(
+            5,
+            "first-run admin bundle pickup: bundle_claimed_at",
+            "ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS bundle_claimed_at TIMESTAMP",
+        )
+        .await?;
 
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS blackbook_domain_members (
@@ -4825,25 +4834,6 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 .unwrap_or_else(|_| "/opt/blackbook/data".to_string());
             let paths = persistence::DataPaths::under(&data_dir);
 
-            // CA + server cert (auto-generated on first boot).
-            let (ca, ca_new) = persistence::load_or_init_ca(&paths)
-                .map_err(|e| AppError::Config(format!("persistence/ca: {e}")))?;
-            log::info!(
-                "CA {} ({})",
-                if ca_new { "generated" } else { "loaded" },
-                paths.ca_cert.display()
-            );
-            let sans = server_sans(&bind);
-            let server_cert_new = persistence::load_or_init_server_cert(&paths, &ca, &sans)
-                .map_err(|e| AppError::Config(format!("persistence/server-cert: {e}")))?;
-            log::info!(
-                "Server cert {} ({}) SAN={:?}",
-                if server_cert_new { "issued" } else { "loaded" },
-                paths.server_cert.display(),
-                sans
-            );
-            let ca_shared: tls::SharedCa = Arc::new(ca);
-
             // DEK + master key. The outermost key is produced by a provider
             // (user passphrase, or a locally-wrapped keyfile) and never stored
             // raw on disk. Fail closed: no provider → refuse to start.
@@ -4861,6 +4851,33 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 if keys_new { "generated" } else { "loaded" },
                 paths.master_key.display()
             );
+
+            // CA + server cert (auto-generated on first boot). Their private
+            // keys rest sealed under a KEK derived from the master key, so
+            // they load only after it; plaintext keys from older versions
+            // are sealed here.
+            let tls_kek = keys
+                .tls_key_seal_kek()
+                .map_err(|e| AppError::Config(format!("derive TLS key-seal KEK: {e}")))?;
+            let (ca, ca_new) = persistence::load_or_init_ca(&paths, &tls_kek)
+                .map_err(|e| AppError::Config(format!("persistence/ca: {e}")))?;
+            log::info!(
+                "CA {} ({})",
+                if ca_new { "generated" } else { "loaded" },
+                paths.ca_cert.display()
+            );
+            let sans = server_sans(&bind);
+            let (server_key_pem, server_cert_new) =
+                persistence::load_or_init_server_cert(&paths, &ca, &sans, &tls_kek)
+                    .map_err(|e| AppError::Config(format!("persistence/server-cert: {e}")))?;
+            drop(tls_kek);
+            log::info!(
+                "Server cert {} ({}) SAN={:?}",
+                if server_cert_new { "issued" } else { "loaded" },
+                paths.server_cert.display(),
+                sans
+            );
+            let ca_shared: tls::SharedCa = Arc::new(ca);
 
             // Bootstrap admin (token + cert). The metadata keys are needed
             // because the admin row's name lives encrypted (`name_enc`) and
@@ -4899,7 +4916,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                     // The token is deliberately NOT logged: container/journald
                     // logs persist on disk (and are often shipped off-host), so
                     // emitting the bearer token there would defeat its secrecy.
-                    // It lives only in the 0600 bundle on the data volume.
+                    // It lives only in the 0600 bundle on the data volume, until
+                    // the admin's first login deletes it.
                     let _ = &token; // consumed by write_admin_bundle above
                     log::warn!("================================================================");
                     log::warn!("BLACKBOOK FIRST-RUN ADMIN BUNDLE  --  RETRIEVE IT NOW");
@@ -4913,18 +4931,41 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                         "    docker cp blackbook-app:/opt/blackbook/data/admin-bundle.json ."
                     );
                     log::warn!(
-                        "    blackbook login admin-bundle.json      # saves to profile 'admin'"
+                        "    bbk login admin-bundle.json            # saves to profile 'admin'"
                     );
                     log::warn!("");
                     log::warn!("    (The bundle's server URL defaults to {public_url};");
                     log::warn!("     override at login with `-s https://your-host:8443`.)");
-                    log::warn!("    Treat the bundle as a secret: copy it over a secure channel,");
-                    log::warn!("    then delete it from the volume. The token is NOT written to");
-                    log::warn!("    logs — only to the bundle file.");
+                    log::warn!(
+                        "    The server DELETES the bundle (and admin-token, admin-key.pem,"
+                    );
+                    log::warn!("    admin-cert.pem) from the volume at the admin's first login,");
+                    log::warn!("    so copy it everywhere you need it before logging in. Treat");
+                    log::warn!("    your copy as a secret and delete it once you've logged in.");
+                    log::warn!("    The token is NOT written to logs — only to the bundle file.");
                     log::warn!("================================================================");
                 }
                 Ok(None) => log::info!("Admin client already provisioned; not bootstrapping."),
                 Err(e) => return Err(AppError::Config(e.to_string())),
+            }
+            // Delete first-run admin files the admin has already picked up
+            // (or that can't log in any more); otherwise arm their deletion
+            // at the admin's first authenticated request.
+            match persistence::reconcile_admin_bundle(&pool, &paths)
+                .await
+                .map_err(|e| AppError::Config(format!("persistence/admin-bundle: {e}")))?
+            {
+                persistence::BundleAction::Keep(_) => log::info!(
+                    "First-run admin bundle awaits pickup at {}; it is deleted at the admin's \
+                     first login.",
+                    paths.admin_bundle.display()
+                ),
+                persistence::BundleAction::Delete => log::warn!(
+                    "Deleted the first-run admin bundle from {}: the admin already logged in, \
+                     or its credentials no longer work.",
+                    paths.dir.display()
+                ),
+                persistence::BundleAction::Nothing => {}
             }
 
             // Derive the audit MAC and name-index HMAC keys once. These
@@ -4987,10 +5028,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                     .server_cert
                     .to_str()
                     .ok_or_else(|| AppError::Config("non-utf8 server_cert path".into()))?,
-                paths
-                    .server_key
-                    .to_str()
-                    .ok_or_else(|| AppError::Config("non-utf8 server_key path".into()))?,
+                server_key_pem,
                 paths
                     .ca_cert
                     .to_str()

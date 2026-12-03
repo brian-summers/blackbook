@@ -150,13 +150,15 @@ Copy-Item scripts\bbk.ps1, scripts\bbk.cmd "$HOME\bin"
 
 Then open a new terminal. Prefer a native binary? `cargo install blackbook --locked` builds one from crates.io instead, or `cargo install --path .` from a checkout (on Windows either needs `perl`, for the bundled OpenSSL), and every step below is the same.
 
-**4. Log in.** On first start the server writes an admin "bundle" (server address, token, certificate, key, and CA) to its volume. It's the only place the admin token ever appears; it's never logged. Copy it out, log in, and delete the copy:
+**4. Log in.** On first start the server writes an admin "bundle" (server address, token, certificate, key, and CA) to its volume. It's the only place the admin token ever appears; it's never logged. Copy it out, log in, and delete your copy:
 
 ```bash
 docker cp blackbook-app:/opt/blackbook/data/admin-bundle.json .
 bbk login admin-bundle.json
 rm admin-bundle.json
 ```
+
+You don't need to clean up the volume: the server deletes its own copy (overwrites it, then removes it) as soon as the admin first logs in, so the bundle doesn't stay on the volume or in its backups. After that, your copy is the only one, so log in wherever you need the admin before you delete it, or give other machines their own clients with `bbk client create`.
 
 You're ready:
 
@@ -240,7 +242,7 @@ claude mcp add blackbook -e BBK_NETWORK=none -- bbk mcp --offline   # crypto too
 - **Tunnels** listen inside the container, so listen on all interfaces there and publish the port: `BBK_PUBLISH=127.0.0.1:5432:5432 bbk tunnel forward bob --listen 0.0.0.0:5432 --to 10.0.0.5:5432`. On the accepting side, the container dials the `--to` address.
 - **On Linux**, the container runs as uid 1000, so commands that write files (`-o`, `file get`) need the current directory to be writable by that uid.
 - **In PowerShell**, piping a string to a program appends a CRLF line ending, so use `--text` or a file when the exact bytes matter. If PowerShell refuses to run `bbk.ps1`, allow local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
-- **To keep a bundle off the disk**, pipe it in. There's no terminal for a prompt then, so set `BLACKBOOK_PASSPHRASE` first: `docker exec blackbook-app cat /opt/blackbook/data/admin-bundle.json | bbk login -`
+- **To keep a bundle off the disk**, pipe it in. There's no terminal for a prompt then, so set `BLACKBOOK_PASSPHRASE` first: `docker exec blackbook-app cat /opt/blackbook/data/admin-bundle.json | bbk login -`. That login deletes the server's copy, leaving no copy anywhere.
 
 ### Without the wrapper
 
@@ -623,12 +625,12 @@ Everything below is *optional reading*. Blackbook is safe without you understand
 - **Credentials at rest (on your machine):** each profile is sealed with `Argon2id(passphrase, salt)` (64 MiB, t=3, p=1) → key → `AES-256-GCM` over the bundle. The passphrase is never stored; a stolen `~/.bbk` is inert without it. Each profile also carries a rotation-stable **Client Master Key**, so client-side-encrypted data survives credential rotation.
 - **Secrets at rest (on the server):** string secrets use a two-layer `AES-256-GCM` envelope (scrypt-derived, domain-separated keys); files use a random per-file key, AES-256-GCM, with the plaintext's SHA3-256 stored separately and verified on retrieval.
 - **Metadata at rest:** the database encrypts not just values but every user-supplied *identifier* — secret names, client names, domain names, permission patterns, file metadata, and audit messages — at the column level. Stable lookups go through domain-separated HMAC index columns. An attacker with full SQL access sees only opaque IDs, ciphertext, and timestamps.
-- **The master key:** derived at every boot from a provider you supply — a keyfile (kept off the data volume as a Docker secret) or a passphrase. The plaintext data-encryption key is **never written to disk**; only a salt or a wrapped blob is persisted. A copy of the data volume alone is not decryptable.
+- **The master key:** derived at every boot from a provider you supply — a keyfile (kept off the data volume as a Docker secret) or a passphrase. The plaintext data-encryption key is **never written to disk**; only a salt or a wrapped blob is persisted. The server's own TLS private keys (the CA's and the server certificate's) are sealed under a key derived from the master key, as `ca.key.sealed` and `server.key.sealed`; only the certificates are plaintext. The first-run admin bundle is deleted at the admin's first login. So a copy of the data volume alone is not decryptable: it holds no usable login and can't mint certificates your clients trust. The one exception is a copy taken between the first start and the admin's first login, which still holds the bundle.
 - **The audit log:** append-only, and every row carries a keyed SHA3-256 hash chained over the previous row, so altering, deleting, or reordering any past entry is detectable (`audit --verify`). The MAC key is derived from the master key and never stored in the database. Old entries can be exported to compressed, encrypted, independently verifiable archives (`audit --archive`).
 
 ### The key hierarchy
 
-One `PrimaryKey` (pure CSPRNG secret material) is the root. From it, six named `SecondaryKey`s are derived, each bound to a distinct, immutable domain string (`secret/layer1/v1`, `secret/layer2/v1`, `file/dek-kek/v1`, `index/v1`, `hmac/v1`, `mfa/secret-kek/v1`), so two call sites can never accidentally share a key. Wrapping uses 30 iterations of RFC 3394 AES-256 key wrap, each iteration re-deriving its KEK. The whole bundle is self-encrypted and carries an Ed25519 identity key. See [`src/blackbook_core.rs`](https://github.com/brian-summers/blackbook/blob/main/src/blackbook_core.rs).
+One `PrimaryKey` (pure CSPRNG secret material) is the root. From it, six named `SecondaryKey`s are derived, each bound to a distinct, immutable domain string (`secret/layer1/v1`, `secret/layer2/v1`, `file/dek-kek/v1`, `index/v1`, `hmac/v1`, `mfa/secret-kek/v1`), so two call sites can never accidentally share a key. One more, `tls/key-seal/v1`, is derived from the root on demand: it seals the CA and server private keys on the data volume (AES-256-GCM, with the file's name as associated data). It depends only on the master key, so `rekey-dek`, which re-wraps the master key under a new data-encryption key, leaves it unchanged. Wrapping uses 30 iterations of RFC 3394 AES-256 key wrap, each iteration re-deriving its KEK. The whole bundle is self-encrypted and carries an Ed25519 identity key. See [`src/blackbook_core.rs`](https://github.com/brian-summers/blackbook/blob/main/src/blackbook_core.rs).
 
 ### Client-side ("external") encryption (advanced)
 
@@ -748,7 +750,7 @@ For the full cryptographic details, the persistence design, and the exact envelo
 |---|---|---|
 | `DATABASE_URL` | yes (server) | PostgreSQL connection string. |
 | `PGPASSWORD` | no | Database password, used when `DATABASE_URL` carries none. The bundled `docker-compose.yml` passes it this way so a password containing `/`, `+`, `@`, etc. needs no URL-encoding. |
-| `BLACKBOOK_DATA_DIR` | no | Where the master key / CA / admin bundle live (default `/opt/blackbook/data`). |
+| `BLACKBOOK_DATA_DIR` | no | Where the master key, CA, server certificate (their private keys sealed under the master key) and, until the admin's first login, the admin bundle live (default `/opt/blackbook/data`). |
 | `BLACKBOOK_SERVER_SANS` | no | Extra hostnames for the auto-minted server certificate. |
 | `BLACKBOOK_PUBLIC_URL` | no | Server address written into the first-run admin bundle (default `https://127.0.0.1:8443`). Set it to how clients reach the server, e.g. `https://vault.example.com:8443`, so `bbk login` needs no `-s`. |
 | **`BLACKBOOK_MASTER_KEYFILE`** | one provider **required** | Path to a keyfile (kept off the data volume). A random data key is generated once and stored only *wrapped* under `SHA3-256(keyfile)`. |
@@ -756,7 +758,7 @@ For the full cryptographic details, the persistence design, and the exact envelo
 | `BLACKBOOK_NET_RATE_PER_SEC` / `BLACKBOOK_NET_BURST` | no | Per-client rate-limit tuning (`0` disables). Defaults: 100/s sustained, 200 burst. |
 | `RUST_LOG` | no | Log filter (use `info`/`warn`/`error` in production). |
 
-> **The master data key is never stored raw.** The server requires exactly one provider (keyfile *or* passphrase) and **refuses to start** without one. Losing the provider, or the data volume, makes the data unrecoverable — back the provider up **separately** from the volume.
+> **The master data key is never stored raw.** The server requires exactly one provider (keyfile *or* passphrase) and **refuses to start** without one. Losing the provider, or the data volume, makes the data unrecoverable, and the CA too, since its private key is sealed under the master key — back the provider up **separately** from the volume.
 
 Database hardening (mutual TLS to PostgreSQL, a least-privilege application role, loaded config) is set up by the scripts in `scripts/` and documented in the [deployment guide](https://brian-summers.github.io/blackbook/deployment/). Copy `.env.example` to `.env` and change every password before first boot.
 
@@ -804,7 +806,7 @@ src/
 ├── client.rs          ─ HTTP client, rustls config, session file
 ├── auth.rs            ─ request authentication, permission checks, audit, MFA
 ├── credstore.rs       ─ encrypted-at-rest credential profiles
-├── persistence.rs     ─ master-key provider, DEK, CA + server cert load/init/rekey
+├── persistence.rs     ─ master-key provider, DEK + rekey, sealed TLS keys, first-run bundle
 ├── tls.rs             ─ CA + certificate issuance
 ├── blackbook_core.rs  ─ key hierarchy, AES-GCM envelopes, KDFs
 ├── crypto_ops.rs      ─ crypto toolkit primitives + byte formats (shared)
