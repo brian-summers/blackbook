@@ -307,9 +307,11 @@ expect "the admin's first login deleted the first-run bundle, token, key and cer
     compose exec -T blackbook sh -c 'cd /opt/blackbook/data &&
         for f in admin-bundle.json admin-token admin-key.pem admin-cert.pem; do
             [ ! -e "$f" ] || { echo "$f is still there"; exit 1; }; done'
-expect "the CA and server private keys are sealed, with no plaintext copy" \
+expect "the CA and server private keys are sealed; the plaintext paths hold only a tombstone" \
     compose exec -T blackbook sh -c 'cd /opt/blackbook/data &&
-        [ ! -e ca.key ] && [ ! -e server.key ] &&
+        [ "$(head -c 30 ca.key)" = BLACKBOOK-SEALED-KEY-TOMBSTONE ] &&
+        [ "$(head -c 30 server.key)" = BLACKBOOK-SEALED-KEY-TOMBSTONE ] &&
+        ! grep -q "PRIVATE KEY" ca.key server.key &&
         [ -s ca.key.sealed ] && [ -s server.key.sealed ] &&
         [ "$(head -c 8 ca.key.sealed)" = BBKSEAL1 ] && [ "$(head -c 8 server.key.sealed)" = BBKSEAL1 ] &&
         ! grep -q "PRIVATE KEY" ca.key.sealed server.key.sealed'

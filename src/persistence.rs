@@ -13,6 +13,8 @@
 //!     master.bbkey    — encrypt_aes_gcm(serde_json::to_vec(BlackbookKey), DEK)
 //!     ca.crt          — root CA certificate (public; the clients' trust anchor)
 //!     ca.key.sealed   — the CA's private key, sealed under the master key
+//!     ca.key / server.key — a tombstone (not a key), so older versions refuse
+//!                       to start rather than generate a new CA
 //!     server.crt      — server's TLS certificate (signed by the CA)
 //!     server.key.sealed — server's TLS private key, sealed under the master key
 //!     admin-token     — first-run admin bearer token (plain; the server
@@ -532,54 +534,89 @@ pub fn load_or_init_master(paths: &DataPaths, dek: &[u8; DEK_LEN]) -> Result<(Bl
     }
 }
 
-/// Load the CA if present, otherwise generate a new one and write the cert
-/// + key to disk. The private key rests sealed under `kek`
-/// ([`BlackbookKey::tls_key_seal_kek`]); a plaintext `ca.key` from an older
-/// version is sealed on the way through (see [`load_sealed_key`]).
+/// Load the CA, or generate one on a truly empty volume. The private key
+/// rests sealed under `kek` ([`BlackbookKey::tls_key_seal_kek`]); a plaintext
+/// `ca.key` from an older version is sealed on the way through (see
+/// [`load_sealed_key`]). Fails closed rather than replace a CA the clients
+/// already trust: `ca.crt` without a usable key, a key without `ca.crt`, or a
+/// pair that doesn't match, are all errors.
 pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
-    if paths.ca_cert.exists() {
-        if let Some(key_pem) = load_sealed_key(&paths.ca_key, kek)? {
+    let staged = staged_cert_path(&paths.ca_cert);
+    let key = load_sealed_key(&paths.ca_key, kek)?;
+    // A generation interrupted after the key was stored: finish it (the pair
+    // is checked below). Interrupted before: start it again.
+    if !paths.ca_cert.exists() && staged.exists() {
+        if key.is_some() {
+            fs::rename(&staged, &paths.ca_cert)?;
+            sync_parent(&paths.ca_cert);
+        } else {
+            fs::remove_file(&staged)?;
+        }
+    }
+    match (paths.ca_cert.exists(), key) {
+        (true, Some(key_pem)) => {
             let cert_pem = fs::read_to_string(&paths.ca_cert)?;
+            check_ca_pair(&cert_pem, &key_pem)?;
             let key_pem = std::str::from_utf8(&key_pem).map_err(|_| PersistenceError::Corrupt {
                 what: "CA private key",
                 detail: "not UTF-8 PEM".into(),
             })?;
-            let ca = Ca::from_pem(&cert_pem, key_pem)?;
-            return Ok((ca, false));
+            Ok((Ca::from_pem(&cert_pem, key_pem)?, false))
         }
+        (false, None) => {
+            // Certificate staged first and renamed into place last, so no
+            // crash leaves a key without its certificate.
+            let ca = Ca::generate()?;
+            write_atomic(&staged, ca.cert_pem.as_bytes(), 0o644)?;
+            store_sealed_key(&paths.ca_key, kek, ca.key_pem.as_bytes())?;
+            fs::rename(&staged, &paths.ca_cert)?;
+            sync_parent(&paths.ca_cert);
+            Ok((ca, true))
+        }
+        (true, None) => Err(PersistenceError::Corrupt {
+            what: "CA private key",
+            detail: "ca.crt is here but the CA's private key isn't (no ca.key.sealed). Refusing                      to generate a new CA, which every client would reject. Restore the data                      volume from a backup, with the master key provider it was taken with."
+                .into(),
+        }),
+        (false, Some(_)) => Err(PersistenceError::Corrupt {
+            what: "CA certificate",
+            detail: "the CA's private key is here but ca.crt isn't. Put it back: it is the                      ca_pem field of any client profile or bundle."
+                .into(),
+        }),
     }
-    let ca = Ca::generate()?;
-    // Drop a stale certificate first, so a crash part-way never pairs the
-    // old certificate with the new key: no certificate means "generate".
-    remove_if_exists(&paths.ca_cert)?;
-    store_sealed_key(&paths.ca_key, kek, ca.key_pem.as_bytes())?;
-    // CA cert is public — it's the trust anchor distributed to clients.
-    write_atomic(&paths.ca_cert, ca.cert_pem.as_bytes(), 0o644)?;
-    Ok((ca, true))
 }
 
-/// Load the server certificate's private key if both are present, otherwise
-/// issue a new pair from the CA. Returns the key's PEM, held only in memory,
-/// for the TLS acceptor, and whether the pair was just issued. The key rests
-/// sealed under `kek`, like the CA's.
+/// Where a newly generated certificate waits until its key is stored.
+fn staged_cert_path(cert: &Path) -> PathBuf {
+    let mut p = cert.as_os_str().to_owned();
+    p.push(".new");
+    PathBuf::from(p)
+}
+
+/// Load the server certificate and its private key if both are present and
+/// match (the key's certificate, signed by `ca`), otherwise issue a new pair
+/// from the CA: clients pin the CA, not the server certificate. Returns the
+/// certificate's PEM, the key's PEM (held only in memory), and whether the
+/// pair was just issued. The key rests sealed under `kek`, like the CA's.
 pub fn load_or_init_server_cert(
     paths: &DataPaths,
     ca: &Ca,
     sans: &[String],
     kek: &[u8],
-) -> Result<(Zeroizing<Vec<u8>>, bool)> {
-    if paths.server_cert.exists() {
-        if let Some(key_pem) = load_sealed_key(&paths.server_key, kek)? {
-            return Ok((key_pem, false));
-        }
+) -> Result<(String, Zeroizing<Vec<u8>>, bool)> {
+    let key = load_sealed_key(&paths.server_key, kek)?;
+    if let (true, Some(key_pem)) = (paths.server_cert.exists(), key) {
+        let cert_pem = fs::read_to_string(&paths.server_cert)?;
+        check_server_pair(&cert_pem, &key_pem, &ca.cert_pem)?;
+        return Ok((cert_pem, key_pem, false));
     }
     let bundle = tls::issue_server_cert(ca, sans)?;
     let key_pem = Zeroizing::new(bundle.key_pem.into_bytes());
-    // As for the CA: certificate last, so a crash never leaves a mismatched pair.
+    // Certificate last, so a crash never leaves a mismatched pair.
     remove_if_exists(&paths.server_cert)?;
     store_sealed_key(&paths.server_key, kek, &key_pem)?;
     write_atomic(&paths.server_cert, bundle.cert_pem.as_bytes(), 0o644)?;
-    Ok((key_pem, true))
+    Ok((bundle.cert_pem, key_pem, true))
 }
 
 /// Write the admin credential set to the data dir. Emits both the individual
@@ -706,78 +743,124 @@ fn is_private_key_pem(pem: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// What stands at a key's old plaintext path (`ca.key`, `server.key`).
+enum PlainKey {
+    Absent,
+    /// The marker [`KEY_TOMBSTONE`]: the key was sealed, and lives in `.sealed`.
+    Tombstone,
+    /// A usable private key in PEM: an older version's plaintext.
+    Key(Zeroizing<Vec<u8>>),
+    /// Anything else: what an interrupted scrub of the plaintext leaves.
+    Junk,
+}
+
+/// Left at a key's plaintext path once the key is sealed. It is not PEM, so
+/// Blackbook 0.4.1 and older, which would otherwise find no key and generate
+/// a new CA over the one every client trusts, fail to parse it and refuse to
+/// start instead.
+pub const KEY_TOMBSTONE: &[u8] = b"BLACKBOOK-SEALED-KEY-TOMBSTONE v1\n\
+This private key is stored sealed under the master key, in the file of the\n\
+same name ending in .sealed. Blackbook 0.4.1 and older can't read it: don't\n\
+run them on this volume. Don't delete this file.\n";
+
+fn read_plain_key(plain: &Path) -> Result<PlainKey> {
+    let bytes = match fs::read(plain) {
+        Ok(b) => Zeroizing::new(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PlainKey::Absent),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(if bytes.as_slice() == KEY_TOMBSTONE {
+        PlainKey::Tombstone
+    } else if is_private_key_pem(&bytes) {
+        PlainKey::Key(bytes)
+    } else {
+        PlainKey::Junk
+    })
+}
+
 /// Load the private key whose plaintext path is `plain`, from its sealed form,
 /// sealing a legacy plaintext copy first if there is one. Returns the PEM in
-/// memory, or `None` when the key exists in neither form (the caller then
-/// generates one). Fails closed: a sealed file that won't open, with no usable
-/// plaintext beside it, is an error, never a reason to generate a new key.
+/// memory, or `None` when the key exists in no form (the caller decides
+/// whether it may generate one). Fails closed: a sealed file that won't open,
+/// with no usable plaintext beside it, is an error, never `None`.
 ///
 /// The migration writes the sealed file (temporary file, fsync, rename),
-/// reads it back and checks it, and only then securely deletes the plaintext,
-/// so every crash point leaves a state this resolves on the next boot:
+/// reads it back and checks it, then scrubs the plaintext in place and
+/// replaces it with [`KEY_TOMBSTONE`]. Every crash point leaves a state this
+/// resolves on the next boot:
 ///
-/// | on disk                                    | what happens                          |
-/// |--------------------------------------------|---------------------------------------|
-/// | a `.sealed.tmp`                            | an unfinished write: removed          |
-/// | plaintext only                             | sealed, verified, plaintext deleted   |
-/// | sealed only                                | unsealed                              |
-/// | both, the same key                         | plaintext deleted                     |
-/// | both, plaintext no longer a key            | (a torn secure delete) deleted        |
-/// | both, sealed won't open, plaintext a key   | resealed from the plaintext           |
-/// | both, two different keys                   | refused: the operator must choose     |
+/// | at `plain`        | `.sealed`        | what happens                          |
+/// |-------------------|------------------|---------------------------------------|
+/// | nothing           | nothing          | `None`                                |
+/// | nothing           | opens            | loaded; the tombstone is written      |
+/// | tombstone         | opens            | loaded                                |
+/// | tombstone         | missing          | refused: the sealed key was lost      |
+/// | plaintext key     | missing          | sealed, verified, plaintext retired   |
+/// | plaintext key     | same key         | plaintext retired                     |
+/// | plaintext key     | won't open       | resealed from the plaintext           |
+/// | plaintext key     | a different key  | refused: the operator must choose     |
+/// | junk (torn scrub) | opens            | the tombstone is written              |
+/// | anything          | won't open       | refused, unless a plaintext key is there |
+///
+/// Leftover temporary files are removed first: only a completed rename counts.
 pub fn load_sealed_key(plain: &Path, kek: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let name = key_file_name(plain)?;
     let sealed = sealed_key_path(plain);
-    // Holds ciphertext at most, and only a completed rename makes it count.
     remove_if_exists(&sealed_key_tmp_path(plain))?;
+    remove_if_exists(&tmp_path(plain))?;
 
     let opened = if sealed.exists() {
         Some(unseal_key_pem(&fs::read(&sealed)?, kek, name))
     } else {
         None
     };
-    if !plain.exists() {
-        return opened.transpose();
-    }
-
-    let pem = Zeroizing::new(fs::read(plain)?);
-    let pem_is_key = is_private_key_pem(&pem);
-    let seal_unopened = matches!(opened, Some(Err(_)));
-    match opened {
-        Some(Ok(key)) if key.as_slice() == pem.as_slice() || !pem_is_key => {
-            secure_delete_if_exists(plain)?;
+    match (read_plain_key(plain)?, opened) {
+        (PlainKey::Absent, None) => Ok(None),
+        (PlainKey::Absent | PlainKey::Junk, Some(Ok(key))) => {
+            retire_plaintext(plain)?;
+            Ok(Some(key))
+        }
+        (PlainKey::Tombstone, Some(Ok(key))) => Ok(Some(key)),
+        (PlainKey::Tombstone, None) => Err(PersistenceError::Corrupt {
+            what: "sealed private key",
+            detail: format!(
+                "{name} says the key was sealed, but {name}.sealed is missing. Restore the \
+                 data volume from a backup, with the master key provider it was taken with."
+            ),
+        }),
+        (PlainKey::Key(pem), Some(Ok(key))) if pem.as_slice() == key.as_slice() => {
+            retire_plaintext(plain)?;
             log::warn!("{name}: finished sealing it at rest; the plaintext copy is gone");
             Ok(Some(key))
         }
-        Some(Ok(_)) => Err(PersistenceError::Corrupt {
+        (PlainKey::Key(_), Some(Ok(_))) => Err(PersistenceError::Corrupt {
             what: "private key",
             detail: format!(
-                "both a plaintext {name} and {name}.sealed are on the data volume, and they \
-                 hold different keys. Keep the one that matches the certificate, remove the \
-                 other, and start again."
+                "a plaintext {name} and {name}.sealed hold different keys. {name}.sealed is \
+                 the original: the plaintext one appeared after it was sealed (an older \
+                 Blackbook may have generated it). Move the plaintext {name} aside and start \
+                 again. If ca.crt was replaced along with it, put back the original: it is \
+                 the ca_pem field of any client profile or bundle issued before."
             ),
         }),
-        Some(Err(e)) if !pem_is_key => Err(e),
-        None if !pem_is_key => Err(PersistenceError::Corrupt {
-            what: "private key",
-            detail: format!("{name} is not a PEM private key"),
-        }),
-        // A plaintext key, alone or beside a sealed copy that doesn't open
-        // (damaged, or from another deployment): the plaintext is the key
-        // this volume has been using, so seal it afresh.
-        Some(Err(_)) | None => {
-            if seal_unopened {
+        (PlainKey::Key(pem), opened) => {
+            if opened.is_some() {
                 log::warn!("{name}.sealed doesn't open; resealing it from the plaintext {name}");
             }
             store_sealed_key(plain, kek, &pem)?;
             log::warn!("{name}: sealed under the master key; the plaintext copy is gone");
             Ok(Some(pem))
         }
+        (_, Some(Err(e))) => Err(e),
+        (PlainKey::Junk, None) => Err(PersistenceError::Corrupt {
+            what: "private key",
+            detail: format!("{name} is not a PEM private key, and there's no {name}.sealed"),
+        }),
     }
 }
 
 /// Write `pem` as the sealed form of `plain`, read it back to prove it opens,
-/// and only then securely delete any plaintext copy.
+/// and only then retire any plaintext copy for the tombstone.
 fn store_sealed_key(plain: &Path, kek: &[u8], pem: &[u8]) -> Result<()> {
     let name = key_file_name(plain)?;
     let sealed = sealed_key_path(plain);
@@ -790,15 +873,99 @@ fn store_sealed_key(plain: &Path, kek: &[u8], pem: &[u8]) -> Result<()> {
             detail: format!("{name}.sealed didn't read back as written; kept any plaintext copy"),
         });
     }
-    secure_delete_if_exists(plain)?;
+    retire_plaintext(plain)
+}
+
+/// Overwrite whatever is at `plain` with random bytes (flushed to disk), then
+/// atomically replace it with [`KEY_TOMBSTONE`]. Interrupted, it leaves junk
+/// or the tombstone, never nothing, so an older version can't find the path
+/// empty and generate a new key.
+fn retire_plaintext(plain: &Path) -> Result<()> {
+    match read_plain_key(plain)? {
+        PlainKey::Tombstone => return Ok(()),
+        PlainKey::Absent => {}
+        PlainKey::Key(_) | PlainKey::Junk => scrub_in_place(plain)?,
+    }
+    write_atomic(plain, KEY_TOMBSTONE, 0o600)
+}
+
+/// Overwrite a file's bytes with random data and flush, keeping the file.
+fn scrub_in_place(path: &Path) -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let len = fs::metadata(path)?.len() as usize;
+    let mut noise = vec![0u8; len];
+    rand::thread_rng().fill_bytes(&mut noise);
+    let mut f = fs::OpenOptions::new().write(true).open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&noise)?;
+    f.sync_all()
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+/// Check that `cert_pem` is exactly one certificate, for `key_pem`'s public
+/// key, and self-signed by it: the CA the clients trust and the key we sign
+/// with must be the same pair.
+fn check_ca_pair(cert_pem: &str, key_pem: &[u8]) -> Result<()> {
+    let fail = |detail: String| PersistenceError::Corrupt {
+        what: "CA certificate",
+        detail,
+    };
+    let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())
+        .map_err(|e| fail(format!("ca.crt doesn't parse: {e}")))?;
+    let [cert] = certs.as_slice() else {
+        return Err(fail(format!(
+            "ca.crt must hold exactly one certificate, and holds {}",
+            certs.len()
+        )));
+    };
+    let key = openssl::pkey::PKey::private_key_from_pem(key_pem)
+        .map_err(|e| fail(format!("the CA key doesn't parse: {e}")))?;
+    let matches = cert.public_key().is_ok_and(|p| p.public_eq(&key));
+    if !matches || !cert.verify(&key).unwrap_or(false) {
+        return Err(fail(
+            "ca.crt is not the certificate of the sealed CA key: it was replaced. Put back \
+             the original, from the ca_pem field of any client profile or bundle."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check that `cert_pem` is a certificate for `key_pem` signed by the CA.
+fn check_server_pair(cert_pem: &str, key_pem: &[u8], ca_cert_pem: &str) -> Result<()> {
+    let fail = |detail: &str| PersistenceError::Corrupt {
+        what: "server certificate",
+        detail: format!(
+            "{detail}. Remove server.crt, server.key and server.key.sealed to have a new one \
+             issued from the CA."
+        ),
+    };
+    let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes())
+        .map_err(|_| fail("server.crt doesn't parse"))?;
+    let key = openssl::pkey::PKey::private_key_from_pem(key_pem)
+        .map_err(|_| fail("the server key doesn't parse"))?;
+    if !cert.public_key().is_ok_and(|p| p.public_eq(&key)) {
+        return Err(fail(
+            "server.crt is not the certificate of the sealed server key",
+        ));
+    }
+    let ca = openssl::x509::X509::from_pem(ca_cert_pem.as_bytes())
+        .and_then(|c| c.public_key())
+        .map_err(|_| fail("ca.crt doesn't parse"))?;
+    if !cert.verify(&ca).unwrap_or(false) {
+        return Err(fail("server.crt is not signed by this CA"));
+    }
     Ok(())
 }
 
 /// Replace `path` atomically and durably with `contents`, through `path.tmp`.
 fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    write_atomic_via(path, Path::new(&tmp), contents, mode)
+    write_atomic_via(path, &tmp_path(path), contents, mode)
 }
 
 /// Write `contents` to a fresh `tmp` (created with `mode` on Unix), fsync it,
@@ -822,13 +989,18 @@ fn write_atomic_via(path: &Path, tmp: &Path, contents: &[u8], mode: u32) -> Resu
         f.sync_all()?;
     }
     fs::rename(tmp, path)?;
+    sync_parent(path);
+    Ok(())
+}
+
+/// fsync `path`'s directory, so a rename into it survives a crash. Best
+/// effort: Windows can't open a directory as a file.
+fn sync_parent(path: &Path) {
     if let Some(dir) = path.parent() {
-        // Best effort: Windows can't open a directory as a file.
         if let Ok(d) = fs::File::open(dir) {
             let _ = d.sync_all();
         }
     }
-    Ok(())
 }
 
 fn remove_if_exists(path: &Path) -> io::Result<()> {
@@ -997,6 +1169,33 @@ pub async fn reconcile_admin_bundle(db: &sqlx::PgPool, paths: &DataPaths) -> Res
             }
         }
     };
+    // A volume upgraded from 0.4.1, where bundle_claimed_at didn't exist: a
+    // bootstrap admin used for months reads as unclaimed. Every audit row
+    // names the authenticated caller, and the bootstrap writes none (a
+    // re-bootstrapped admin also gets a new id), so any row by this client
+    // proves it has logged in before. No row (or archived rows) keeps the
+    // bundle until the admin's next request, as before.
+    let unclaimed = match &owner {
+        BundleOwner::Unclaimed(id) => Some(id.clone()),
+        _ => None,
+    };
+    let owner = match unclaimed {
+        Some(id) if admin_seen_in_audit(db, &id).await => {
+            let _ = sqlx::query(
+                "UPDATE blackbook_clients SET bundle_claimed_at = $2
+                 WHERE id = $1 AND bundle_claimed_at IS NULL",
+            )
+            .bind(&id)
+            .bind(chrono::Utc::now().naive_utc())
+            .execute(db)
+            .await;
+            log::warn!(
+                "the bootstrap admin has logged in before (it is in the audit log), but its                  first-run bundle is still on the volume: deleting it"
+            );
+            BundleOwner::Claimed
+        }
+        _ => owner,
+    };
     let action = admin_bundle_action(present, owner);
     match &action {
         BundleAction::Keep(id) => arm_pickup(Some(id.clone())),
@@ -1016,6 +1215,23 @@ pub async fn reconcile_admin_bundle(db: &sqlx::PgPool, paths: &DataPaths) -> Res
         }
     }
     Ok(action)
+}
+
+/// Whether `client_id` has any row in the audit log. A query error counts as
+/// no, which only keeps the bundle until the admin's next request.
+async fn admin_seen_in_audit(db: &sqlx::PgPool, client_id: &str) -> bool {
+    let seen: std::result::Result<(bool,), _> =
+        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM blackbook_audit WHERE client_id = $1)")
+            .bind(client_id)
+            .fetch_one(db)
+            .await;
+    match seen {
+        Ok((seen,)) => seen,
+        Err(e) => {
+            log::warn!("could not check the audit log for the bootstrap admin: {e}");
+            false
+        }
+    }
 }
 
 /// Called for every authenticated request. On the bootstrap admin's first
@@ -1295,7 +1511,11 @@ mod tests {
         fs::write(&plain, &pem).unwrap();
         let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
         assert_eq!(got.as_slice(), pem.as_slice());
-        assert!(!plain.exists(), "the plaintext key must be gone");
+        assert_eq!(
+            fs::read(&plain).unwrap(),
+            KEY_TOMBSTONE,
+            "only the tombstone is left"
+        );
         let on_disk = unseal_key_pem(&fs::read(&sealed).unwrap(), &kek, "ca.key").unwrap();
         assert_eq!(on_disk.as_slice(), pem.as_slice());
         // The next boot reads the sealed key and changes nothing.
@@ -1325,7 +1545,7 @@ mod tests {
         fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
         let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
         assert_eq!(got.as_slice(), pem.as_slice());
-        assert!(!plain.exists() && sealed.exists());
+        assert!(is_tombstone(&plain) && sealed.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1341,7 +1561,7 @@ mod tests {
         fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
         let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
         assert_eq!(got.as_slice(), pem.as_slice());
-        assert!(!plain.exists());
+        assert!(is_tombstone(&plain));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1368,7 +1588,7 @@ mod tests {
         fs::write(&sealed, b"BBKSEAL1 not really").unwrap();
         let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
         assert_eq!(got.as_slice(), pem.as_slice());
-        assert!(!plain.exists());
+        assert!(is_tombstone(&plain));
         let on_disk = unseal_key_pem(&fs::read(&sealed).unwrap(), &kek, "ca.key").unwrap();
         assert_eq!(on_disk.as_slice(), pem.as_slice());
         let _ = fs::remove_dir_all(&dir);
@@ -1405,7 +1625,7 @@ mod tests {
         fs::write(&tmp, &seal_key_pem(&pem, &kek, "ca.key").unwrap()[..20]).unwrap();
         let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
         assert_eq!(got.as_slice(), pem.as_slice());
-        assert!(!tmp.exists() && !plain.exists() && sealed.exists());
+        assert!(!tmp.exists() && is_tombstone(&plain) && sealed.exists());
         let _ = fs::remove_dir_all(&dir);
         // Beside a sealed key: a crash while resealing. The sealed key stands.
         let (dir, plain, sealed, tmp) = key_paths("mig-tmp-sealed");
@@ -1426,10 +1646,14 @@ mod tests {
 
         let (ca, new) = load_or_init_ca(&paths, &kek).unwrap();
         assert!(new);
-        let (key1, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        let (_, key1, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
         assert!(issued);
         for plain in [&paths.ca_key, &paths.server_key] {
-            assert!(!plain.exists(), "{} must not exist", plain.display());
+            assert!(
+                is_tombstone(plain),
+                "{} must be the tombstone",
+                plain.display()
+            );
             assert!(sealed_key_path(plain).exists());
         }
         // The key in memory is the one the certificate was issued for.
@@ -1443,7 +1667,7 @@ mod tests {
         assert!(!new2);
         assert_eq!(ca2.key_pem, ca.key_pem);
         assert_eq!(fs::read(&paths.ca_cert).unwrap(), ca_crt);
-        let (key2, issued2) = load_or_init_server_cert(&paths, &ca2, &sans, &kek).unwrap();
+        let (_, key2, issued2) = load_or_init_server_cert(&paths, &ca2, &sans, &kek).unwrap();
         assert!(!issued2);
         assert_eq!(key1.as_slice(), key2.as_slice());
 
@@ -1470,10 +1694,10 @@ mod tests {
         let (loaded, new) = load_or_init_ca(&paths, &kek).unwrap();
         assert!(!new, "the existing CA is kept, not regenerated");
         assert_eq!(loaded.key_pem, ca.key_pem);
-        let (key, issued) = load_or_init_server_cert(&paths, &loaded, &sans, &kek).unwrap();
+        let (_, key, issued) = load_or_init_server_cert(&paths, &loaded, &sans, &kek).unwrap();
         assert!(!issued);
         assert_eq!(key.as_slice(), server.key_pem.as_bytes());
-        assert!(!paths.ca_key.exists() && !paths.server_key.exists());
+        assert!(is_tombstone(&paths.ca_key) && is_tombstone(&paths.server_key));
         assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca.cert_pem);
         assert_eq!(
             fs::read_to_string(&paths.server_cert).unwrap(),
@@ -1501,6 +1725,124 @@ mod tests {
         let (ca2, new) = load_or_init_ca(&paths, &kek2).unwrap();
         assert!(!new);
         assert_eq!(ca2.key_pem, ca.key_pem);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn is_tombstone(p: &Path) -> bool {
+        fs::read(p).is_ok_and(|b| b == KEY_TOMBSTONE)
+    }
+
+    #[test]
+    fn the_tombstone_is_no_key_to_older_versions() {
+        // 0.4.1 loads ca.key with Ca::from_pem and server.key with OpenSSL,
+        // and fails on either error rather than generate a new key.
+        let ca = Ca::generate().unwrap();
+        let tomb = std::str::from_utf8(KEY_TOMBSTONE).unwrap();
+        assert!(Ca::from_pem(&ca.cert_pem, tomb).is_err());
+        assert!(openssl::pkey::PKey::private_key_from_pem(KEY_TOMBSTONE).is_err());
+        assert!(!is_private_key_pem(KEY_TOMBSTONE));
+    }
+
+    #[test]
+    fn tombstone_states() {
+        let kek = test_kek();
+        let pem = key_pem();
+        // Tombstone beside its sealed key: loaded, both kept as they are.
+        let (dir, plain, sealed, _) = key_paths("tomb-ok");
+        fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
+        fs::write(&plain, KEY_TOMBSTONE).unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(is_tombstone(&plain) && sealed.exists());
+        // Sealed key without a tombstone (a crash before it was written): repaired.
+        fs::remove_file(&plain).unwrap();
+        load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert!(is_tombstone(&plain));
+        // Tombstone without its sealed key: refused, never "no key".
+        fs::remove_file(&sealed).unwrap();
+        assert!(load_sealed_key(&plain, &kek).is_err());
+        assert!(is_tombstone(&plain) && !sealed.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ca_is_generated_only_on_an_empty_volume() {
+        let kek = test_kek();
+        // ca.crt without a key (the tombstone's sealed key lost): refused, and
+        // ca.crt is left alone.
+        let dir = unique_dir("ca-nokey");
+        let paths = DataPaths::under(&dir);
+        load_or_init_ca(&paths, &kek).unwrap();
+        let ca_crt = fs::read(&paths.ca_cert).unwrap();
+        fs::remove_file(sealed_key_path(&paths.ca_key)).unwrap();
+        fs::remove_file(&paths.ca_key).unwrap();
+        assert!(load_or_init_ca(&paths, &kek).is_err());
+        assert_eq!(fs::read(&paths.ca_cert).unwrap(), ca_crt);
+        let _ = fs::remove_dir_all(&dir);
+        // A key without ca.crt: refused too.
+        let dir = unique_dir("ca-nocrt");
+        let paths = DataPaths::under(&dir);
+        load_or_init_ca(&paths, &kek).unwrap();
+        fs::remove_file(&paths.ca_cert).unwrap();
+        assert!(load_or_init_ca(&paths, &kek).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_ca_generation_resolves() {
+        let kek = test_kek();
+        // Staged certificate, key stored: the rename is finished.
+        let dir = unique_dir("ca-staged");
+        let paths = DataPaths::under(&dir);
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        fs::rename(&paths.ca_cert, staged_cert_path(&paths.ca_cert)).unwrap();
+        let (again, new) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(!new);
+        assert_eq!(again.key_pem, ca.key_pem);
+        assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca.cert_pem);
+        let _ = fs::remove_dir_all(&dir);
+        // Staged certificate, no key yet: generation starts over.
+        let dir = unique_dir("ca-staged-nokey");
+        let paths = DataPaths::under(&dir);
+        fs::write(staged_cert_path(&paths.ca_cert), b"half").unwrap();
+        let (_, new) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(new && !staged_cert_path(&paths.ca_cert).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certificates_must_match_their_keys() {
+        let kek = test_kek();
+        let sans = vec!["localhost".to_string()];
+        let dir = unique_dir("cert-match");
+        let paths = DataPaths::under(&dir);
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        let (ca_crt, server_crt) = (
+            fs::read(&paths.ca_cert).unwrap(),
+            fs::read(&paths.server_cert).unwrap(),
+        );
+        let other = Ca::generate().unwrap();
+        // ca.crt swapped for another CA's certificate: refused.
+        fs::write(&paths.ca_cert, &other.cert_pem).unwrap();
+        assert!(load_or_init_ca(&paths, &kek).is_err());
+        // ca.crt with a second certificate appended: refused.
+        let mut two = ca_crt.clone();
+        two.extend_from_slice(other.cert_pem.as_bytes());
+        fs::write(&paths.ca_cert, &two).unwrap();
+        assert!(load_or_init_ca(&paths, &kek).is_err());
+        fs::write(&paths.ca_cert, &ca_crt).unwrap();
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        // server.crt for another key: refused, not silently reissued.
+        let stranger = tls::issue_server_cert(&ca, &sans).unwrap();
+        fs::write(&paths.server_cert, &stranger.cert_pem).unwrap();
+        assert!(load_or_init_server_cert(&paths, &ca, &sans, &kek).is_err());
+        fs::write(&paths.server_cert, &server_crt).unwrap();
+        // The right server certificate, checked against another CA: refused.
+        assert!(load_or_init_server_cert(&paths, &other, &sans, &kek).is_err());
+        let (cert, _, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert!(!issued);
+        assert_eq!(cert.as_bytes(), server_crt.as_slice());
         let _ = fs::remove_dir_all(&dir);
     }
 

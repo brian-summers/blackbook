@@ -6038,15 +6038,16 @@ pub async fn audit_archive_list(
 /// Build the OpenSSL acceptor for the API server.
 ///
 /// - Pins to TLS 1.3 (no SSLv3/TLS1.0/1.1/1.2 fallback).
-/// - Loads the auto-generated server cert, and its private key from memory:
-///   the key rests sealed under the master key, so there's no file to read.
+/// - Takes the server cert, its private key and the CA cert from memory, as
+///   persistence loaded and checked them (the key rests sealed under the
+///   master key), so no file can be swapped between that check and this use.
 /// - Trusts only our internal CA for client cert verification.
 /// - Accepts client certs (`SslVerifyMode::PEER`) but does NOT require them
 ///   at the TLS layer — the app layer decides between cert-or-token paths.
 fn build_ssl_acceptor(
-    cert_path: &str,
+    cert_pem: &str,
     key_pem: &[u8],
-    ca_path: &str,
+    ca_pem: &str,
 ) -> std::io::Result<openssl::ssl::SslAcceptorBuilder> {
     use openssl::ssl::{SslAcceptor, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 
@@ -6057,8 +6058,10 @@ fn build_ssl_acceptor(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor.set_options(SslOptions::NO_COMPRESSION | SslOptions::NO_RENEGOTIATION);
 
+    let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
-        .set_certificate_chain_file(cert_path)
+        .set_certificate(&cert)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let key = openssl::pkey::PKey::private_key_from_pem(key_pem)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -6069,8 +6072,11 @@ fn build_ssl_acceptor(
         .check_private_key()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+    let ca = openssl::x509::X509::from_pem(ca_pem.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
-        .set_ca_file(ca_path)
+        .cert_store_mut()
+        .add_cert(ca)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     // PEER alone = request and validate cert if presented; no failure if absent.
     // The app layer then decides whether to accept token-only requests.
@@ -6395,12 +6401,12 @@ fn net_client_key(req: &actix_web::dev::ServiceRequest) -> String {
 pub async fn run_server(
     state: AppState,
     bind_addr: &str,
-    cert_path: &str,
+    cert_pem: &str,
     key_pem: zeroize::Zeroizing<Vec<u8>>,
-    ca_path: &str,
+    ca_pem: &str,
 ) -> std::io::Result<()> {
     log::info!("Starting Blackbook HTTPS server on {bind_addr}");
-    let acceptor = build_ssl_acceptor(cert_path, &key_pem, ca_path)?;
+    let acceptor = build_ssl_acceptor(cert_pem, &key_pem, ca_pem)?;
     drop(key_pem); // OpenSSL holds its own copy now; wipe ours.
 
     // Tier 1: one shared, loose per-client network rate limiter across workers.
