@@ -300,6 +300,43 @@ else bad "a watcher alice leaves running sends bob the key, and he reads it" "$(
 says "the watcher says what it did" "rotated the key of 'shared-watch'" dock logs "$PROJECT-sync"
 dock rm -f "$PROJECT-sync" >/dev/null
 
+echo "== logs carry no names, tokens or key material"
+LOGTAG="logs-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+expect "admin creates domain $LOGTAG-dom" bbk admin domain create "$LOGTAG-dom"
+expect "admin adds alice to it" bbk admin domain add-member "$LOGTAG-dom" alice
+expect "admin stores a secret in it" bbk admin put -D "$LOGTAG-dom" "$LOGTAG-secret" "$SECRET"
+expect "resident, external-key and K-of-N uploads send their key material in headers" bbk_sh admin "
+    printf 'resident body' > /tmp/$LOGTAG-res && printf 'external body' > /tmp/$LOGTAG-ext &&
+    /opt/blackbook/bin/bbk file put -D $LOGTAG-dom /tmp/$LOGTAG-res --external-data >/dev/null &&
+    /opt/blackbook/bin/bbk file put -D $LOGTAG-dom /tmp/$LOGTAG-ext --external-key >/dev/null &&
+    /opt/blackbook/bin/bbk file put -D $LOGTAG-dom /tmp/$LOGTAG-ext --name $LOGTAG-kofn -q 1 -s alice >/dev/null &&
+    /opt/blackbook/bin/bbk file get -D $LOGTAG-dom $LOGTAG-res /tmp/back >/dev/null &&
+    [ \"\$(cat /tmp/back)\" = 'resident body' ]"
+lacks "bbk -L trace prints no item or domain name, and no token" "$LOGTAG|[Bb]earer|bbk_[A-Za-z0-9_-]{43}" \
+    bbk admin -L trace get -D "$LOGTAG-dom" "$LOGTAG-secret"
+# An older bbk put a resident file's key half in the query string. The server
+# must refuse it, not store it.
+compose exec -T blackbook cat /opt/blackbook/data/admin-cert.pem |
+    dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.crt'
+compose exec -T blackbook cat /opt/blackbook/data/admin-key.pem |
+    dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.key'
+LEGACY_KC=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE
+legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519:P-256 \
+    --cacert /ca/ca.crt --cert /ca/admin.crt --key /ca/admin.key -H "Authorization: Bearer $TOKEN" \
+    -X PUT --data-binary x \
+    "https://blackbook:8443/api/v1/files/$LOGTAG-legacy?resident=true&key_component=$LEGACY_KC%3D" 2>&1) || true
+if [[ $legacy =~ client_outdated ]] && [[ $legacy =~ "update bbk" ]]; then
+    ok "the server refuses a key half in the URL, and says to update bbk"
+else bad "the server refuses a key half in the URL, and says to update bbk" "$legacy"; fi
+refuse "and stores nothing" 'not.found' bbk admin file get "$LOGTAG-legacy" /tmp/legacy
+applog=$(compose logs --no-color blackbook 2>&1)
+leaks=$(grep -E "$LOGTAG|e2e-db-password|app-db-password|shared-token|shared-once|$LEGACY_KC|key_component|[?]domain=" <<<"$applog" | head -n 5 || true)
+if [ -z "$leaks" ]; then ok "the server log names no item, domain or file, and holds no key half"
+else bad "the server log names no item, domain or file, and holds no key half" "$leaks"; fi
+if [[ $applog == *"PUT /api/v1/files/{name} 200 "* ]] && [[ $applog == *"PUT /api/v1/files/{name} 400 "* ]]; then
+    ok "it logs requests by route pattern and status"
+else bad "it logs requests by route pattern and status" "$(tail -n 20 <<<"$applog")"; fi
+
 echo "== audit and persistence"
 expect "audit log hash chain verifies" bbk admin audit --verify
 compose restart blackbook >/dev/null 2>&1
