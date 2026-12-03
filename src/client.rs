@@ -929,6 +929,11 @@ impl Session {
     /// any (see [`case_twin`]).
     pub fn case_twin_of(profile: &str) -> Result<Option<String>> {
         let names = Self::list_profiles()?;
+        // On a case-sensitive filesystem `alice` and `Alice` can both exist
+        // already; each is then its own profile, and logs in as itself.
+        if names.iter().any(|n| n == profile) {
+            return Ok(None);
+        }
         Ok(case_twin(names.iter().map(String::as_str), profile).map(str::to_string))
     }
 

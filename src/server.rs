@@ -913,7 +913,7 @@ fn unrotatable_policy(sealer: &str, ids: &[String], k: i32) -> Option<HttpRespon
         Some(err(
             StatusCode::BAD_REQUEST,
             "validation_error",
-            "you are one of this client-side-encrypted item's signatories, and nobody approves              their own read, so you could never rotate its key for a new reader: name at least              the quorum in signatories besides yourself, or lower the quorum",
+            "you are one of this client-side-encrypted item's signatories, and nobody approves their own read, so you could never rotate its key for a new reader: name at least the quorum in signatories besides yourself, or lower the quorum",
         ))
     } else {
         None
@@ -7913,7 +7913,7 @@ pub async fn run_server(
             // Public
             .route("/health", web::get().to(health_check))
             // Authenticated user-level
-            .route("/api/v1/whoami", web::get().to(whoami))
+            .route(auth::WHOAMI_ROUTE, web::get().to(whoami))
             // Secrets
             .route("/api/v1/store", web::post().to(store_data))
             .route("/api/v1/retrieve", web::post().to(retrieve_data))

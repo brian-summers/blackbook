@@ -154,7 +154,15 @@ status "API refuses a valid token without its client certificate" '401|403' /api
     -H "Authorization: Bearer $TOKEN"
 
 echo "== admin"
+# A login that reaches the server but can't finish (here, no passphrase) must
+# not cost the only copy of the admin's credentials.
+no_passphrase() {
+    printf '%s' "$ADMIN_BUNDLE" | dock run --rm -i --network "$NET" -e HOME=/home/blackbook -e BLACKBOOK_NO_PROMPT=1 "$IMAGE" login --server https://blackbook:8443 -
+}
+refuse "a login with no passphrase fails" '[Pp]assphrase' no_passphrase
+expect "and leaves the first-run bundle on the server" compose exec -T blackbook test -s /opt/blackbook/data/admin-bundle.json
 expect "admin logs in with the first-run bundle" login admin "$ADMIN_BUNDLE"
+expect "which deletes it" compose exec -T blackbook test ! -e /opt/blackbook/data/admin-bundle.json
 expect "whoami" bbk admin whoami
 expect "store a secret" bbk admin put e2e-db-password "$SECRET"
 same "read it back" "$SECRET" bbk admin get e2e-db-password

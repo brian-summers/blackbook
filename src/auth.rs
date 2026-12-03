@@ -105,6 +105,9 @@ impl AuthenticatedClient {
     }
 }
 
+/// The route `bbk login` checks a bundle with.
+pub const WHOAMI_ROUTE: &str = "/api/v1/whoami";
+
 impl FromRequest for AuthenticatedClient {
     type Error = actix_web::Error;
     type Future = LocalBoxFuture<'static, Result<Self, actix_web::Error>>;
@@ -119,6 +122,10 @@ impl FromRequest for AuthenticatedClient {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
         let peer = req.conn_data::<PeerCertInfo>().cloned();
+        // `bbk login` calls whoami to check a bundle before it has saved it,
+        // and can still fail after that (no passphrase, say). So whoami isn't
+        // picking the bundle up: the next request, made once it's saved, is.
+        let picks_up_bundle = req.match_pattern().as_deref() != Some(WHOAMI_ROUTE);
 
         Box::pin(async move {
             let state =
@@ -152,7 +159,10 @@ impl FromRequest for AuthenticatedClient {
                     let mut x = c;
                     x.auth_method = AuthMethod::MutualTlsAndToken;
                     // The bootstrap admin's first login deletes the first-run bundle.
-                    crate::persistence::claim_admin_bundle(&state.db, &state.data_dir, &x.id).await;
+                    if picks_up_bundle {
+                        crate::persistence::claim_admin_bundle(&state.db, &state.data_dir, &x.id)
+                            .await;
+                    }
                     Ok(x)
                 }
                 (Some(_), Some(_)) => Err(actix_error::ErrorUnauthorized(

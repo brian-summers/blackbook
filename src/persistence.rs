@@ -578,12 +578,12 @@ pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
         }
         (true, None) => Err(PersistenceError::Corrupt {
             what: "CA private key",
-            detail: "ca.crt is here but the CA's private key isn't (no ca.key.sealed). Refusing                      to generate a new CA, which every client would reject. Restore the data                      volume from a backup, with the master key provider it was taken with."
+            detail: "ca.crt is here but the CA's private key isn't (no ca.key.sealed). Refusing to generate a new CA, which every client would reject. Restore the data volume from a backup, with the master key provider it was taken with."
                 .into(),
         }),
         (false, Some(_)) => Err(PersistenceError::Corrupt {
             what: "CA certificate",
-            detail: "the CA's private key is here but ca.crt isn't. Put it back: it is the                      ca_pem field of any client profile or bundle."
+            detail: "the CA's private key is here but ca.crt isn't. Put it back: it is the ca_pem field of any client profile or bundle."
                 .into(),
         }),
     }
@@ -1193,7 +1193,7 @@ pub async fn reconcile_admin_bundle(db: &sqlx::PgPool, paths: &DataPaths) -> Res
             .execute(db)
             .await;
             log::warn!(
-                "the bootstrap admin has logged in before (it is in the audit log), but its                  first-run bundle is still on the volume: deleting it"
+                "the bootstrap admin has logged in before (it is in the audit log), but its first-run bundle is still on the volume: deleting it"
             );
             BundleOwner::Claimed
         }
@@ -1237,8 +1237,9 @@ async fn admin_seen_in_audit(db: &sqlx::PgPool, client_id: &str) -> bool {
     }
 }
 
-/// Called for every authenticated request. On the bootstrap admin's first
-/// one while its bundle is still on the volume: record the pickup, then
+/// Called for every authenticated request but whoami, which `bbk login` makes
+/// before it has saved the bundle. On the bootstrap admin's first one while
+/// its bundle is still on the volume: record the pickup, then
 /// delete the files. Both happen before the request is served, so a crash in
 /// between still ends with the files gone at the next start. A failure is
 /// logged, never turned against the request, and the next request retries.

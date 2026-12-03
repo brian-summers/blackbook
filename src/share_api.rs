@@ -1985,10 +1985,6 @@ pub struct RotationView {
     pub blocked: Option<String>,
 }
 
-/// `GET /api/v1/share/rotations`: the rotations due on items the caller
-/// sealed. First catches access lost since it was last checked (see
-/// [`sweep`]). A record whose item is gone, or has been stored again since, is
-/// deleted rather than listed.
 /// Whether a K-of-N policy (`{"threshold_k": K, "signatories": [ids]}`) can
 /// never let `reader` read: approvals count only from signatories other than
 /// the requester, and only from active ones (`is_active`), and there are fewer
@@ -2053,6 +2049,10 @@ async fn quorum_blocks(state: &AppState, item: &Item, sealer: &str) -> sqlx::Res
     Ok(quorum_unmeetable(&policy, sealer, |id| active.contains(id)))
 }
 
+/// `GET /api/v1/share/rotations`: the rotations due on items the caller
+/// sealed. First catches access lost since it was last checked (see
+/// [`sweep`]). A record whose item is gone, or has been stored again since, is
+/// deleted rather than listed.
 pub async fn list_rotations(
     state: web::Data<AppState>,
     client: AuthenticatedClient,

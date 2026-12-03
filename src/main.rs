@@ -4194,8 +4194,26 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                     Ok(resp) => {
                         // Record the stash location locally.
                         let mut idx = resident_index_load();
-                        idx.insert(resident_key(&dom, &name), stash_id);
+                        let replaced = idx.insert(resident_key(&dom, &name), stash_id);
                         resident_index_save(&idx)?;
+                        // The server now holds the new key half, so nothing
+                        // legitimate opens the ciphertext this replaced. Left
+                        // behind, it would still open for whoever has the old
+                        // half (servers before 0.5.0 logged it).
+                        if let Some(old) = replaced {
+                            match resident_stash_path(&old) {
+                                Ok(p) if p.exists() => {
+                                    if let Err(e) = credstore::secure_delete(&p) {
+                                        eprintln!(
+                                            "warning: couldn't delete the replaced copy {}: {e}",
+                                            p.display()
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => eprintln!("warning: {e}"),
+                            }
+                        }
                         // --shred: overwrite the original plaintext before
                         // unlinking, so the cleartext isn't trivially recoverable
                         // from freed blocks (best-effort; see secure_delete docs).

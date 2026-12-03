@@ -94,7 +94,10 @@ fi
 # secrets/, .env, .git, .ssh or .bbk.
 if [ "$sub" = web ]; then
   webdir=${BBK_WEB_DIR:-$HOME/bbk-web}
-  mkdir -p "$webdir" && chmod 700 "$webdir"
+  mkdir -p "$webdir"
+  # The container runs as uid 1000. On Linux, a directory private to another
+  # uid would shut it out; Docker Desktop maps ownership itself.
+  if [ "$(uname -s)" != Linux ] || [ "$(id -u)" = 1000 ]; then chmod 700 "$webdir"; fi
   if [ -n "${MSYSTEM:-}" ]; then webdir=$(cd "$webdir" && pwd -W); fi
   opts+=(-v "$webdir:/work")
   [[ " $* " == *" --dir"* ]] || set -- "$@" --dir /work
