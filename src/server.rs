@@ -5655,6 +5655,9 @@ struct AuditCheck {
     checkpoint: Option<audit_integrity::HeadCheckpoint>,
     /// `None` if the log verifies; else the first bad row (if it's a row) and why.
     failure: Option<(Option<i64>, String)>,
+    /// Ranges of ids missing from the live sequence (reported, not failed on:
+    /// see `audit_integrity::id_gaps`).
+    gaps: Vec<(i64, i64)>,
 }
 
 impl AuditCheck {
@@ -5676,6 +5679,11 @@ impl AuditCheck {
         if let Some(s) = &self.start {
             v["anchor_through_id"] = s.through_id.into();
         }
+        if !self.gaps.is_empty() {
+            let missing: i64 = self.gaps.iter().map(|(a, b)| b - a + 1).sum();
+            let ranges: Vec<_> = self.gaps.iter().take(20).map(|(a, b)| [a, b]).collect();
+            v["id_gaps"] = serde_json::json!({"missing": missing, "ranges": ranges});
+        }
         if let Some(c) = &self.checkpoint {
             v["head_checkpoint"] = serde_json::json!({
                 "last_id": c.last_id, "row_hash": c.row_hash,
@@ -5695,6 +5703,11 @@ impl AuditCheck {
 /// 4. The database still holds the checkpointed head row, with its hash, and
 ///    no fewer rows before it than the checkpoint recorded.
 ///
+/// Before those, it fails on anything found while the server ran: a trigger,
+/// rule or row-level security on the audit tables besides the guard, or a row
+/// this server wrote that has since vanished (`audit_integrity::findings`).
+/// Gaps in the id sequence are reported, not failed on.
+///
 /// The caller holds the head lock, so the checkpoint can't move meanwhile.
 async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> Result<AuditCheck> {
     let key = state.audit_hmac_key.as_slice();
@@ -5703,7 +5716,14 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         start: None,
         checkpoint: None,
         failure: None,
+        gaps: Vec::new(),
     };
+    audit_integrity::confirm_written(&state.db, key).await;
+    audit_integrity::inspect_guard(&state.db).await;
+    let findings = audit_integrity::findings();
+    if !findings.is_empty() {
+        return Ok(out.fail(None, findings.join("; ")));
+    }
     let file = audit_integrity::read_checkpoint(key, &audit_head_path(state)).await;
     out.checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
         Ok(c) => c,
@@ -5797,6 +5817,8 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         seen.push((id, stored_row));
     }
 
+    let ids: Vec<i64> = seen.iter().map(|(id, _)| *id).collect();
+    out.gaps = audit_integrity::id_gaps(start.through_id, &ids);
     let head_ok = out.checkpoint.as_ref().map(|cp| {
         let view = audit_integrity::ChainView::from_rows(
             start,
@@ -5866,6 +5888,91 @@ pub async fn verify_audit(
     Ok(HttpResponse::Ok().json(body))
 }
 
+/// Accept the latest archive anchor without proof. For an anchor written
+/// before anchors carried a MAC whose archive file is lost: until it has a
+/// MAC, verification fails and the head checkpoint is paused. Admin only, and
+/// recorded in the audit log. Refuses an anchor whose MAC is present but wrong
+/// (that's forgery, not age) and one the live log doesn't continue from.
+pub async fn audit_anchor_accept(
+    state: web::Data<AppState>,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    let key = state.audit_hmac_key.as_slice();
+    let path = audit_head_path(&state);
+    let mut head = audit_integrity::lock_head(&path).await;
+    let conflict =
+        |why: &str| Ok(HttpResponse::Conflict().json(serde_json::json!({ "error": why })));
+    let latest: Option<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, archived_through_id, final_row_hash, archive_file, mac
+         FROM blackbook_audit_anchors ORDER BY archived_through_id DESC, id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+    let Some((row_id, through, final_row_hash, archive_file, mac)) = latest else {
+        return Ok(HttpResponse::NotFound()
+            .json(serde_json::json!({"error": "there is no archive anchor"})));
+    };
+    let anchor = audit_integrity::AnchorRow {
+        archived_through_id: through,
+        final_row_hash,
+        archive_file,
+        mac,
+    };
+    if anchor.mac.is_some() {
+        return match audit_integrity::authenticate_anchor(key, Some(&anchor)) {
+            Ok(_) => Ok(HttpResponse::Ok().json(serde_json::json!({
+                "accepted": false, "message": "the latest anchor is already authenticated"}))),
+            Err(e) => conflict(&format!("refusing: {e}")),
+        };
+    }
+    let Some(final_hash) = audit_integrity::hex32(anchor.final_row_hash.trim()) else {
+        return conflict("refusing: the anchor's final_row_hash is not hex");
+    };
+    let first: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, prev_hash FROM blackbook_audit ORDER BY id ASC LIMIT 1")
+            .fetch_optional(&state.db)
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
+    let continues = matches!(&first, Some((id, Some(prev)))
+        if *id > through && audit_integrity::hex32(prev.trim()) == Some(final_hash));
+    if !continues {
+        return conflict(
+            "refusing: the live audit log doesn't continue from this anchor, so accepting it \
+             wouldn't make the log verify",
+        );
+    }
+    let mac = audit_integrity::anchor_mac(key, through, &final_hash, &anchor.archive_file);
+    audit_integrity::set_anchor_mac(&state.db, row_id, &mac)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    log::warn!(
+        "audit: the archive anchor through id {through} was accepted without proof by {}",
+        caller.id
+    );
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        "audit.anchor.accept",
+        Some(&anchor.archive_file),
+        AuditStatus::Ok,
+        Some(&format!(
+            "accepted the archive anchor through id {through} without proof from its archive"
+        )),
+    )
+    .await;
+    // Pin the row that records this, and resume checkpointing.
+    let _ = audit_integrity::advance_head(&state.db, key, &path, &mut head).await;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "accepted": true, "archived_through_id": through, "archive_file": anchor.archive_file,
+    })))
+}
+
 /// At startup: write the first head checkpoint if there is none (MAC'ing any
 /// anchors from before anchors carried a MAC, if their archives prove them),
 /// check an existing one against the database, then move it forward every
@@ -5887,6 +5994,7 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
             );
             authenticate_legacy_anchors(state).await;
         }
+        audit_integrity::inspect_guard(&state.db).await;
         let _ = audit_integrity::advance_head(&state.db, &key, &path, &mut head).await;
     }
     let db = state.db.clone();
@@ -5897,6 +6005,10 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
         let mut last_seen: Option<Option<i64>> = None;
         loop {
             tick.tick().await;
+            // Every interval, whether or not rows were added: a trigger that
+            // deletes each new row leaves max(id) where it was.
+            audit_integrity::confirm_written(&db, &key).await;
+            audit_integrity::inspect_guard(&db).await;
             let newest: Option<i64> =
                 match sqlx::query_scalar("SELECT max(id) FROM blackbook_audit")
                     .fetch_one(&db)
@@ -6015,24 +6127,7 @@ async fn authenticate_legacy_anchors(state: &AppState) {
             return stop("its final_row_hash isn't hex".into());
         };
         let mac = audit_integrity::anchor_mac(key, through, &final_hash, &anchor.archive_file);
-        let update = async {
-            let mut tx = state.db.begin().await?;
-            // Lets the guard trigger through, for this transaction only.
-            sqlx::query("SELECT set_config($1, 'on', true)")
-                .bind(audit_integrity::MAINTENANCE_SETTING)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "UPDATE blackbook_audit_anchors SET mac = $1 WHERE id = $2 AND mac IS NULL",
-            )
-            .bind(&mac)
-            .bind(row_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await
-        }
-        .await;
-        if let Err(e) = update {
+        if let Err(e) = audit_integrity::set_anchor_mac(&state.db, row_id, &mac).await {
             return stop(format!("database: {e}"));
         }
         log::info!(
@@ -6136,6 +6231,12 @@ pub async fn audit_archive_create(
         HttpResponse::Conflict()
             .json(serde_json::json!({"error": format!("refusing to archive: {why}")}))
     };
+    audit_integrity::confirm_written(&state.db, key).await;
+    audit_integrity::inspect_guard(&state.db).await;
+    let findings = audit_integrity::findings();
+    if !findings.is_empty() {
+        return Ok(refuse(findings.join("; ")));
+    }
     let file = audit_integrity::read_checkpoint(key, &head_path).await;
     let checkpoint = match audit_integrity::reference_checkpoint(head.pinned(), &file) {
         Ok(c) => c,
@@ -6954,6 +7055,10 @@ pub async fn run_server(
             )
             .route("/api/v1/audit", web::get().to(list_audit))
             .route("/api/v1/audit/verify", web::get().to(verify_audit))
+            .route(
+                "/api/v1/audit/anchor/accept",
+                web::post().to(audit_anchor_accept),
+            )
             .route(
                 "/api/v1/audit/archive",
                 web::post().to(audit_archive_create),
