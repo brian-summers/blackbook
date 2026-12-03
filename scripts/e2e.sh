@@ -186,10 +186,17 @@ same "the value is unchanged" "$SECRET" bbk admin get -D e2e app-db-password
 
 echo "== tunnel: alice -> relay -> bob -> a web server only bob can reach"
 expect "bob logs in" login bob "$BOB"
+refuse "tunnel accept without --from is refused" 'not provided:[[:space:]]+--from' \
+    bbk bob tunnel accept --allow e2e-web:8080 --wait-timeout 1
+refuse "tunnel accept without --allow is refused" 'not provided:[[:space:]]+--allow' \
+    bbk bob tunnel accept --from alice --wait-timeout 1
+refuse "an --allow entry is one exact HOST:PORT, no wildcards" 'not a port' \
+    bbk bob tunnel accept --from alice --allow 'e2e-web:*' --wait-timeout 1
+# The web server answers on 8080 and 8081; bob allows only 8080.
 dock run -d --name "$PROJECT-web" --network "$NET" --network-alias e2e-web "$BUSYBOX" sh -c \
-    'mkdir /www && head -c 1048576 /dev/urandom > /www/blob && sha256sum /www/blob > /www/blob.sha256 && exec httpd -f -p 8080 -h /www' >/dev/null
+    'mkdir /www && head -c 1048576 /dev/urandom > /www/blob && sha256sum /www/blob > /www/blob.sha256 && httpd -p 8081 -h /www && exec httpd -f -p 8080 -h /www' >/dev/null
 mapfile -t A < <(cli_args bob)
-dock run -d --name "$PROJECT-bob" "${A[@]}" "$IMAGE" tunnel accept --from alice --wait-timeout 60 >/dev/null
+dock run -d --name "$PROJECT-bob" "${A[@]}" "$IMAGE" tunnel accept --from alice --allow e2e-web:8080 --wait-timeout 60 >/dev/null
 sleep 3
 mapfile -t A < <(cli_args alice)
 dock run -d --name "$PROJECT-alice" "${A[@]}" "$IMAGE" tunnel forward bob --listen 127.0.0.1:18500 --to e2e-web:8080 >/dev/null
@@ -200,6 +207,33 @@ for _ in $(seq 20); do
 done
 got=$(dock run --rm --network "container:$PROJECT-alice" "$BUSYBOX" sh -c 'wget -qO- http://127.0.0.1:18500/blob | sha256sum' 2>/dev/null | cut -d' ' -f1) || true
 if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "1 MiB through the tunnel, unchanged"; else bad "tunnel transfer (want ${want:-nothing}, got ${got:-nothing})"; fi
+# A second tunnel, to e2e-web:8081. The port serves the same files, so if
+# nothing comes back it is bob's allow-list that stopped it.
+dock rm -f "$PROJECT-bob" "$PROJECT-alice" >/dev/null
+mapfile -t A < <(cli_args bob)
+dock run -d --name "$PROJECT-bob" "${A[@]}" "$IMAGE" tunnel accept --from alice --allow e2e-web:8080 --wait-timeout 60 >/dev/null
+sleep 3
+mapfile -t A < <(cli_args alice)
+dock run -d --name "$PROJECT-alice" "${A[@]}" "$IMAGE" tunnel forward bob --listen 127.0.0.1:18500 --to e2e-web:8081 >/dev/null
+leaked=""; bob_log=""; alice_log=""
+for _ in $(seq 20); do
+    leaked=$(dock run --rm --network "container:$PROJECT-alice" "$BUSYBOX" wget -qO- http://127.0.0.1:18500/blob.sha256 2>/dev/null) || true
+    [ -n "$leaked" ] && break
+    bob_log=$(dock logs "$PROJECT-bob" 2>&1) || true
+    alice_log=$(dock logs "$PROJECT-alice" 2>&1) || true
+    [[ $bob_log =~ refused\ to\ dial ]] && [[ $alice_log =~ acceptor\ refused ]] && break
+    sleep 1
+done
+if [ -z "$leaked" ] && [[ $bob_log =~ refused\ to\ dial\ tcp\ \"e2e-web:8081\".*not\ on\ the\ --allow\ list ]]; then
+    ok "a forward to a destination bob didn't allow doesn't connect"
+else
+    bad "a forward to e2e-web:8081, which bob didn't allow (got ${leaked:-nothing})" "$bob_log"
+fi
+if [[ $alice_log =~ refused\ e2e-web:8081:\ it\ is\ not\ on\ their\ --allow\ list ]]; then
+    ok "alice is told why"
+else
+    bad "alice is told why" "$alice_log"
+fi
 
 echo "== sharing the key of an item encrypted client-side"
 SHARED="shared-value-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"

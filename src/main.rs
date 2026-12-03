@@ -26,6 +26,7 @@ mod share_cli;
 mod share_crypto;
 mod sync_cli;
 pub mod tls;
+mod tunnel_allow;
 mod tunnel_client;
 mod tunnel_crypto;
 mod tunnel_relay;
@@ -418,27 +419,53 @@ enum TunnelCmd {
     /// Listener side: offer a tunnel to PEER, bind a local port, and forward
     /// each connection to the peer, who relays it to TARGET. ssh -L style.
     /// e.g. `tunnel forward bob --listen 127.0.0.1:5432 --to 10.0.0.5:5432`
+    ///
+    /// The peer dials TARGET only if they accepted with `--allow` naming it
+    /// exactly; otherwise each connection is closed and the reason they sent
+    /// is printed here.
     Forward {
         /// Peer client name to tunnel to (must be online to `accept`).
         peer: String,
         /// Local address to bind (host:port).
         #[arg(short = 'l', long)]
         listen: String,
-        /// Address the peer should dial for each connection (host:port).
+        /// Address the peer should dial for each connection (host:port). It
+        /// must match one of the peer's `tunnel accept --allow` entries.
         #[arg(short = 't', long = "to")]
         target: String,
         /// Forward UDP instead of TCP.
         #[arg(short = 'u', long)]
         udp: bool,
     },
-    /// Target side: wait for a tunnel offer addressed to you and serve the
-    /// peer's dial requests (connecting to whatever host:port they ask for).
-    /// Run this on the machine that can reach the target service.
+    /// Target side: accept PEER's tunnel offer and dial, for each connection
+    /// they open, only the destinations you allow. Run this on the machine
+    /// that can reach the target service.
+    /// e.g. `tunnel accept --from alice --allow 10.0.0.5:5432`
+    ///
+    /// Each --allow names one HOST:PORT exactly: the same port, and the same
+    /// host name (any case) or IP address. No wildcards or ranges. Any other
+    /// destination is refused and logged, and the tunnel stays up.
+    ///
+    /// A host name is resolved once per connection and the connection goes to
+    /// the addresses checked. It is refused if any of them is loopback,
+    /// link-local, unspecified, multicast, broadcast or a cloud metadata
+    /// service; to reach one of those, allow its literal IP (e.g.
+    /// `--allow 127.0.0.1:8080`, not `localhost:8080`).
     Accept {
-        /// Only accept an offer from this client name (else accept any offerer
-        /// who targeted you).
-        #[arg(short = 'f', long)]
-        from: Option<String>,
+        /// The client whose offer to accept. Required: the tunnel is dropped
+        /// if the peer that authenticates end to end is anyone else.
+        #[arg(short = 'f', long, value_name = "PEER", value_parser = parse_tunnel_peer)]
+        from: String,
+        /// A destination PEER may ask you to dial, as HOST:PORT (IPv6 as
+        /// [ADDR]:PORT). Repeat for more. At least one is required.
+        #[arg(
+            short = 'a',
+            long = "allow",
+            value_name = "HOST:PORT",
+            required = true,
+            value_parser = tunnel_allow::parse_dest
+        )]
+        allow: Vec<tunnel_allow::Dest>,
         /// Seconds to wait for an offer before giving up (default 300).
         #[arg(long, default_value_t = 300)]
         wait_timeout: u64,
@@ -3387,10 +3414,17 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
             let (sess, _vouch) = tunnel_client::handshake(&mut ws, &my_name, &my_cert, &my_key)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel handshake: {e}")))?;
+            // Talk only to the client we offered to.
+            if sess.peer_name != peer {
+                return Err(AppError::Config(format!(
+                    "tunnel: the peer authenticated as '{}', not '{peer}'; closed the tunnel",
+                    tunnel_allow::printable(&sess.peer_name, 64)
+                )));
+            }
             let peer_fp = &sess.peer_fingerprint[..16.min(sess.peer_fingerprint.len())];
             println!(
-                "🔒 E2E secured — peer '{}' cryptographically verified (cert fp {peer_fp}…). \
-                      The server relays but cannot read this tunnel.",
+                "🔒 E2E secured — peer '{}' proved the certificate the server vouched for \
+                      (fp {peer_fp}…); the server relays only ciphertext.",
                 sess.peer_name
             );
             println!(
@@ -3403,13 +3437,26 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                 .map_err(|e| AppError::Config(format!("tunnel: {e}")))?;
             Ok(())
         }
-        TunnelCmd::Accept { from, wait_timeout } => {
-            // Poll for an offer addressed to us, then connect + serve dials.
+        TunnelCmd::Accept {
+            from,
+            allow,
+            wait_timeout,
+        } => {
+            // clap insists on at least one --allow; refuse an empty list here
+            // too, so no path can reach an unrestricted target.
+            let allow = tunnel_allow::AllowList::new(allow).map_err(AppError::Config)?;
+            let shown: Vec<String> = allow.entries().iter().map(|d| d.to_string()).collect();
+            for d in allow.entries() {
+                if let tunnel_allow::Host::Ip(ip) = d.host {
+                    if let Some(class) = tunnel_allow::classify(ip) {
+                        log::warn!("--allow {d}: a {class} address; '{from}' can reach it");
+                    }
+                }
+            }
+            // Poll for an offer from `from` addressed to us, then connect.
             println!(
-                "👂 waiting for a tunnel offer{}…",
-                from.as_deref()
-                    .map(|f| format!(" from '{f}'"))
-                    .unwrap_or_default()
+                "👂 waiting for a tunnel offer from '{from}'; will dial only {}…",
+                shown.join(", ")
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout);
             let tid = loop {
@@ -3419,9 +3466,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                         .find(|t| {
                             t.get("target").and_then(|x| x.as_str()) == Some(my_name.as_str())
                                 && t.get("state").and_then(|x| x.as_str()) != Some("connected")
-                                && from.as_deref().map_or(true, |f| {
-                                    t.get("offerer").and_then(|x| x.as_str()) == Some(f)
-                                })
+                                && t.get("offerer").and_then(|x| x.as_str()) == Some(from.as_str())
                         })
                         .and_then(|t| t.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
                 });
@@ -3430,7 +3475,7 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(AppError::Config(format!(
-                        "no tunnel offer within {wait_timeout}s"
+                        "no tunnel offer from '{from}' within {wait_timeout}s"
                     )));
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -3442,18 +3487,35 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
             let (sess, _vouch) = tunnel_client::handshake(&mut ws, &my_name, &my_cert, &my_key)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel handshake: {e}")))?;
+            // The listing above is only the server's word. Serve dials only
+            // for the peer that proved, end to end, that it is `from`.
+            if sess.peer_name != from {
+                return Err(AppError::Config(format!(
+                    "tunnel: the peer authenticated as '{}', not '{from}'; closed the tunnel",
+                    tunnel_allow::printable(&sess.peer_name, 64)
+                )));
+            }
             let peer_fp = &sess.peer_fingerprint[..16.min(sess.peer_fingerprint.len())];
             println!(
-                "🔒 E2E secured — peer '{}' cryptographically verified (cert fp {peer_fp}…) \
-                      — serving their dial requests.",
-                sess.peer_name
+                "🔒 E2E secured — peer '{}' proved the certificate the server vouched for \
+                      (fp {peer_fp}…); serving their connections to {} only.",
+                sess.peer_name,
+                shown.join(", ")
             );
-            tunnel_client::run_target(ws, sess)
+            tunnel_client::run_target(ws, sess, allow)
                 .await
                 .map_err(|e| AppError::Config(format!("tunnel: {e}")))?;
             Ok(())
         }
     }
+}
+
+/// `tunnel accept --from`: a client name, not empty.
+fn parse_tunnel_peer(s: &str) -> std::result::Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("name the client whose tunnel offer to accept".into());
+    }
+    Ok(s.to_string())
 }
 
 async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> Result<()> {
