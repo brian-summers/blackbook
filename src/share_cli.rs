@@ -772,11 +772,18 @@ async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -
                 report.rotated.push(what);
                 report.requests.extend(ids);
             }
+            Err(AppError::Client(m)) if m.contains("[mfa_not_enrolled]") => {
+                report.skipped.push(format!(
+                    "{what}: reading it takes MFA, and you have no verified authenticator; \
+                     run `bbk mfa enroll`, then `bbk mfa verify CODE`"
+                ));
+            }
             Err(AppError::Client(m))
                 if m.contains("[mfa_required]") || m.contains("[mfa_failed]") =>
             {
                 report.skipped.push(format!(
-                    "{what}: reading it takes an MFA code; run `bbk --mfa CODE sync`"
+                    "{what}: reading it takes an MFA code, and each code is good for one read; \
+                     run `bbk --mfa CODE sync` with a new code"
                 ));
             }
             Err(AppError::Client(m)) if m.contains("[approval_pending]") => {

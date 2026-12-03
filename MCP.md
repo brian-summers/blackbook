@@ -37,6 +37,12 @@ Additional guarantees:
   MFA and K-of-N where required. Give the agent a **least-privilege profile**
   (a dedicated client scoped to just the domains/patterns it needs) and its
   reach is bounded no matter what it's asked to do.
+- **MFA holds against the agent.** Holding the profile isn't enough to swap
+  in an authenticator of the agent's own: replacing a verified one takes a
+  current code from it. A client with no verified authenticator can enroll
+  one with its certificate and token alone, so enroll and verify yours
+  before you hand the profile to an agent. A code you give the agent is
+  accepted once, for one MFA check.
 - **No blocking prompts.** The server forbids passphrase prompts, as
   `BLACKBOOK_NO_PROMPT=1` does, so a locked
   profile makes online tools return a clear "run `bbk unlock`" error instead of
@@ -84,7 +90,8 @@ Additional guarantees:
 | `bbk_key_create` / `bbk_key_rotate` | `--allow-write` | Create / rotate a managed key. (Deleting keys is CLI-only.) |
 
 Every `bbk_key_*` tool takes `key` (the managed key name), and optionally
-`domain` and `mfa` (a TOTP code, for keys created with `--mfa-required`).
+`domain` and `mfa` (a TOTP code, for keys created with `--mfa-required`;
+each code is accepted once).
 Using a managed key needs `read` on its name, just like reading a secret.
 
 ## Running it

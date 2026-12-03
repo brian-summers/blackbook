@@ -80,7 +80,10 @@ struct Cli {
     domain: Option<String>,
 
     /// Provide a 6-digit TOTP code; sent as X-Blackbook-MFA on every request.
-    /// Required when accessing a resource flagged `mfa_required`.
+    /// Required when accessing a resource flagged `mfa_required`, to replace
+    /// a verified authenticator (`mfa enroll`), and for an admin who has one
+    /// to run `client mfa-reset`. Each code is accepted once: one code passes
+    /// one MFA check.
     #[arg(short = 'm', long, global = true)]
     mfa: Option<String>,
 
@@ -358,6 +361,7 @@ enum Commands {
     Domain(DomainCmd),
     /// Enroll / verify time-based one-time-password (TOTP) MFA for your
     /// own client. Required to read resources flagged `--mfa-required`.
+    /// Replacing a verified authenticator takes a code from it (`--mfa`).
     #[command(subcommand)]
     Mfa(MfaCmd),
     /// Approve another client's pending K-of-N access request.
@@ -598,6 +602,17 @@ enum ClientCmd {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Clear another client's MFA, e.g. after it lost its authenticator, so
+    /// it can run `mfa enroll` afresh. Until it enrolls and verifies again,
+    /// it can't read anything that requires MFA. Audited. You can't reset
+    /// your own: another admin must. If you have an authenticator yourself,
+    /// pass a current code from it with --mfa.
+    MfaReset {
+        name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -642,9 +657,15 @@ enum AclCmd {
 #[derive(Subcommand)]
 enum MfaCmd {
     /// Enroll: server generates a TOTP secret, prints the provisioning URI.
-    /// Add the URI to your authenticator app, then run `mfa verify CODE`.
+    /// Add the URI to your authenticator app, then run `mfa verify CODE`; the
+    /// new secret isn't used until then. To replace an authenticator you have
+    /// verified, pass a current code from it: `bbk --mfa CODE mfa enroll`.
+    /// The old one stays in force until you verify the new one, within 15
+    /// minutes. Lost it? An admin can run `bbk client mfa-reset NAME`.
     Enroll,
-    /// Verify a 6-digit code against the enrolled secret.
+    /// Verify a 6-digit code from the authenticator `mfa enroll` set up, which
+    /// makes it the one every MFA check uses. With nothing pending, checks a
+    /// code from your current one. Each code is accepted once.
     Verify { code: String },
 }
 
@@ -814,6 +835,24 @@ impl Database {
             .execute(&self.pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_blackbook_clients_cert_fp ON blackbook_clients(cert_fingerprint) WHERE revoked_at IS NULL")
             .execute(&self.pool).await?;
+        // MFA (auth.rs, "TOTP / MFA"): a secret staged by `mfa enroll` waits
+        // in `totp_pending_enc` until `mfa verify` makes it the active one,
+        // and `totp_last_step` is the latest time step accepted, which no
+        // code may reuse. Only a verified secret is ever active: an
+        // unverified one from before becomes pending, to be verified again.
+        self.migrate_once(
+            3,
+            "MFA: pending secrets and replay protection",
+            "ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_pending_enc BYTEA;
+             ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_pending_at TIMESTAMPTZ;
+             ALTER TABLE blackbook_clients ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0;
+             UPDATE blackbook_clients
+                SET totp_pending_enc = totp_secret_enc, totp_pending_at = NOW(), totp_secret_enc = NULL
+              WHERE totp_secret_enc IS NOT NULL AND NOT totp_enrolled AND totp_pending_enc IS NULL;
+             UPDATE blackbook_clients SET totp_enrolled = FALSE
+              WHERE totp_enrolled AND totp_secret_enc IS NULL",
+        )
+        .await?;
 
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS blackbook_domain_members (
@@ -2733,9 +2772,11 @@ async fn cmd_put(
     Ok(())
 }
 
-async fn cmd_mfa(cmd: MfaCmd) -> Result<()> {
+async fn cmd_mfa(cmd: MfaCmd, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
-    let bb = build_client(&session, None, None)?;
+    // `--mfa` carries a code from the current authenticator, which replacing
+    // a verified one takes.
+    let bb = build_client(&session, None, mfa)?;
     match cmd {
         MfaCmd::Enroll => {
             let resp = bb.mfa_enroll().await?;
@@ -2747,8 +2788,12 @@ async fn cmd_mfa(cmd: MfaCmd) -> Result<()> {
             println!("{}", resp.instructions);
         }
         MfaCmd::Verify { code } => {
-            bb.mfa_verify(&code).await?;
-            println!("MFA verified.");
+            let v = bb.mfa_verify(&code).await?;
+            if v.get("activated").and_then(|a| a.as_bool()) == Some(true) {
+                println!("MFA verified: this authenticator is now the one MFA checks use.");
+            } else {
+                println!("MFA verified: the code is right for your current authenticator.");
+            }
         }
     }
     Ok(())
@@ -3897,9 +3942,10 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
     Ok(())
 }
 
-async fn cmd_client(cmd: ClientCmd) -> Result<()> {
+async fn cmd_client(cmd: ClientCmd, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
-    let bb = build_client(&session, None, None)?;
+    // `--mfa` is for `mfa-reset`, by an admin who has an authenticator.
+    let bb = build_client(&session, None, mfa)?;
     match cmd {
         ClientCmd::Create {
             name,
@@ -4014,6 +4060,26 @@ async fn cmd_client(cmd: ClientCmd) -> Result<()> {
             let v = bb.revoke_client(&name).await?;
             println!("revoked '{name}'");
             share_cli::after_access_change(&bb, &session, v.get("sharing")).await;
+        }
+        ClientCmd::MfaReset { name, yes } => {
+            if !yes {
+                eprint!(
+                    "Reset the MFA of '{name}'? Its authenticator stops working, and until it \
+                     enrolls a new one, anything that requires MFA is closed to it. [y/N]: "
+                );
+                if read_stdin_line().to_lowercase() != "y" {
+                    println!("aborted");
+                    return Ok(());
+                }
+            }
+            let v = bb.mfa_reset_client(&name).await?;
+            if v.get("had_authenticator").and_then(|h| h.as_bool()) == Some(true) {
+                println!("reset the MFA of '{name}': it can now run `bbk mfa enroll` afresh");
+            } else {
+                println!(
+                    "'{name}' had no verified authenticator; any pending enrollment is cleared"
+                );
+            }
         }
     }
     Ok(())
@@ -5023,10 +5089,10 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
         Commands::Tunnel(cmd) => cmd_tunnel(cmd).await?,
         Commands::Share(cmd) => share_cli::cmd_share(cmd).await?,
         Commands::Sync(args) => sync_cli::cmd_sync(args, cli.mfa.clone()).await?,
-        Commands::Client(cmd) => cmd_client(cmd).await?,
+        Commands::Client(cmd) => cmd_client(cmd, cli.mfa.clone()).await?,
         Commands::Acl(cmd) => cmd_acl(cmd, effective_domain.clone()).await?,
         Commands::Domain(cmd) => cmd_domain(cmd).await?,
-        Commands::Mfa(cmd) => cmd_mfa(cmd).await?,
+        Commands::Mfa(cmd) => cmd_mfa(cmd, cli.mfa.clone()).await?,
         Commands::Approve { request_id } => cmd_approve(request_id).await?,
         Commands::Requests { id, verbose } => cmd_requests(id, verbose).await?,
         Commands::Grants(cmd) => cmd_grants(cmd, effective_domain.clone()).await?,

@@ -1019,84 +1019,586 @@ pub struct ResourceFlags {
 // ---------------------------------------------------------------------------
 // TOTP / MFA
 // ---------------------------------------------------------------------------
+//
+// A client has at most one *active* authenticator (`totp_secret_enc`, in force
+// only while `totp_enrolled`) and at most one *pending* one (`totp_pending_enc`,
+// staged by `mfa enroll` at `totp_pending_at`). Only the active secret passes
+// an MFA check; `mfa verify` makes the pending one active by proving
+// possession of it. Replacing an active secret takes a current code from it,
+// so a client's certificate and token alone can't swap in a secret of their
+// own. An admin can clear another client's secrets when a device is lost.
+//
+// Replay: `totp_last_step` is the latest time step accepted for the client,
+// from any of its secrets. A code is accepted only for a later step, and the
+// step is claimed with a conditional UPDATE, so a code passes one check, even
+// when two requests race with it.
 
-/// Generate a fresh TOTP secret for `client_id`, encrypt it under
-/// `kek_bytes` (the master's `mfa_secret_kek`), persist, and return the
-/// provisioning URI + the base32 string for manual entry.
+/// Seconds per TOTP time step: RFC 6238's default, and what authenticator
+/// apps use.
+pub const TOTP_STEP_SECS: u64 = 30;
+/// Steps accepted either side of the current one, for clock drift.
+pub const TOTP_SKEW_STEPS: u64 = 1;
+/// Digits in a code.
+const TOTP_DIGITS: usize = 6;
+/// How long a secret staged by `mfa enroll` may still replace an active one
+/// and, for a client with no active one, how long it holds off another
+/// enrollment.
+pub const TOTP_PENDING_TTL_SECS: i64 = 15 * 60;
+
+/// The time step `now_secs` (Unix seconds) falls in.
+pub fn totp_step(now_secs: u64) -> u64 {
+    now_secs / TOTP_STEP_SECS
+}
+
+/// The time steps a code presented at `now_secs` may belong to, oldest first.
+pub fn totp_window(now_secs: u64) -> std::ops::RangeInclusive<u64> {
+    let step = totp_step(now_secs);
+    step.saturating_sub(TOTP_SKEW_STEPS)..=step.saturating_add(TOTP_SKEW_STEPS)
+}
+
+/// The replay rule: `step` may be accepted only if it is later than
+/// `last_accepted`, the latest step already accepted for the client.
+pub fn totp_step_is_fresh(step: u64, last_accepted: i64) -> bool {
+    i128::from(step) > i128::from(last_accepted)
+}
+
+/// Whether `code` has the shape of a TOTP code: exactly six ASCII digits.
+pub fn totp_code_well_formed(code: &str) -> bool {
+    code.len() == TOTP_DIGITS && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The time step `code` belongs to, if it is right for `secret` at one of the
+/// steps of the window at `now_secs` that is fresh against `last_accepted`.
+/// Every step of the window is checked, each in constant time.
+pub fn totp_accepted_step(
+    secret: &[u8],
+    code: &str,
+    now_secs: u64,
+    last_accepted: i64,
+) -> Option<u64> {
+    if !totp_code_well_formed(code) {
+        return None;
+    }
+    // With no skew of its own, `check` compares against exactly the step of
+    // the time it's given.
+    let totp = totp_rs::TOTP::new_unchecked(
+        totp_rs::Algorithm::SHA1,
+        TOTP_DIGITS,
+        0,
+        TOTP_STEP_SECS,
+        secret.to_vec(),
+        None,
+        String::new(),
+    );
+    let mut accepted = None;
+    for step in totp_window(now_secs) {
+        let Some(at) = step.checked_mul(TOTP_STEP_SECS) else {
+            continue;
+        };
+        if totp.check(code, at) && totp_step_is_fresh(step, last_accepted) {
+            accepted = Some(step);
+        }
+    }
+    accepted
+}
+
+/// Why a request didn't pass an MFA check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfaDenial {
+    /// No code was sent.
+    Missing,
+    /// The client has no verified authenticator. A pending one doesn't count.
+    NotEnrolled,
+    /// The code is wrong, outside the window, or for a step already used.
+    Rejected,
+}
+
+impl MfaDenial {
+    /// The error code of the response.
+    pub fn code(self) -> &'static str {
+        match self {
+            MfaDenial::Missing => "mfa_required",
+            MfaDenial::NotEnrolled => "mfa_not_enrolled",
+            MfaDenial::Rejected => "mfa_failed",
+        }
+    }
+
+    /// The message of the audit row.
+    pub fn audit_message(self) -> &'static str {
+        match self {
+            MfaDenial::Missing => "missing MFA",
+            MfaDenial::NotEnrolled => "MFA not enrolled",
+            MfaDenial::Rejected => "MFA verification failed",
+        }
+    }
+
+    /// What to tell the caller. `what` names what needs the code, e.g. "this
+    /// resource".
+    pub fn explain(self, what: &str) -> String {
+        match self {
+            MfaDenial::Missing => {
+                format!("{what} requires X-Blackbook-MFA <code> (`bbk --mfa CODE ...`)")
+            }
+            MfaDenial::NotEnrolled => format!(
+                "{what} requires MFA, and this client has no verified authenticator: \
+                 run `bbk mfa enroll`, then `bbk mfa verify CODE`"
+            ),
+            MfaDenial::Rejected => "invalid or already-used TOTP code: each code is accepted \
+                                    once, so wait for the next one"
+                .to_string(),
+        }
+    }
+}
+
+fn totp_now() -> Result<u64, AuthOpError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| AuthOpError::Totp(e.to_string()))
+}
+
+fn step_param(step: u64) -> Result<i64, AuthOpError> {
+    i64::try_from(step).map_err(|_| AuthOpError::Totp("time step out of range".into()))
+}
+
+/// A client's stored TOTP state.
+struct TotpState {
+    /// The active secret's ciphertext, when one is enrolled and verified.
+    active: Option<Vec<u8>>,
+    /// A staged secret's ciphertext, and whether it was staged less than
+    /// [`TOTP_PENDING_TTL_SECS`] ago.
+    pending: Option<(Vec<u8>, bool)>,
+    /// The latest time step accepted for the client.
+    last_step: i64,
+}
+
+async fn totp_state(db: &PgPool, client_id: &str) -> Result<Option<TotpState>, AuthOpError> {
+    type Row = (Option<Vec<u8>>, bool, Option<Vec<u8>>, bool, i64);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT totp_secret_enc, totp_enrolled, totp_pending_enc,
+                COALESCE(totp_pending_at > NOW() - make_interval(secs => $2), FALSE),
+                totp_last_step
+         FROM blackbook_clients WHERE id = $1",
+    )
+    .bind(client_id)
+    .bind(TOTP_PENDING_TTL_SECS as f64)
+    .fetch_optional(db)
+    .await?;
+    Ok(
+        row.map(|(active, enrolled, pending, fresh, last_step)| TotpState {
+            active: active.filter(|_| enrolled),
+            pending: pending.map(|p| (p, fresh)),
+            last_step,
+        }),
+    )
+}
+
+/// The step `code` is accepted for against the secret sealed in `enc`.
+fn accepted_step(
+    enc: &[u8],
+    kek_bytes: &[u8],
+    code: &str,
+    last_step: i64,
+) -> Result<Option<u64>, AuthOpError> {
+    let secret = zeroize::Zeroizing::new(crate::blackbook_core::decrypt_aes_gcm(enc, kek_bytes)?);
+    Ok(totp_accepted_step(&secret, code, totp_now()?, last_step))
+}
+
+/// Whether the client has an enrolled, verified authenticator.
+pub async fn totp_is_enrolled(db: &PgPool, client_id: &str) -> Result<bool, AuthOpError> {
+    Ok(totp_state(db, client_id)
+        .await?
+        .is_some_and(|s| s.active.is_some()))
+}
+
+/// The check behind every MFA gate: `code` must be a valid code from the
+/// client's active, verified authenticator, for a time step later than any
+/// accepted before. Passing claims that step, so the code can't pass again.
+pub async fn check_mfa(
+    db: &PgPool,
+    kek_bytes: &[u8],
+    client_id: &str,
+    code: Option<&str>,
+) -> Result<Result<(), MfaDenial>, AuthOpError> {
+    let Some(code) = code else {
+        return Ok(Err(MfaDenial::Missing));
+    };
+    let Some(TotpState {
+        active: Some(active),
+        last_step,
+        ..
+    }) = totp_state(db, client_id).await?
+    else {
+        return Ok(Err(MfaDenial::NotEnrolled));
+    };
+    let Some(step) = accepted_step(&active, kek_bytes, code, last_step)? else {
+        return Ok(Err(MfaDenial::Rejected));
+    };
+    // The claim holds only if the secret is still the active one and no
+    // request has claimed this step, or a later one, in the meantime.
+    let claimed = sqlx::query(
+        "UPDATE blackbook_clients SET totp_last_step = $3
+         WHERE id = $1 AND totp_enrolled AND totp_secret_enc = $2 AND totp_last_step < $3",
+    )
+    .bind(client_id)
+    .bind(&active)
+    .bind(step_param(step)?)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(if claimed == 1 {
+        Ok(())
+    } else {
+        Err(MfaDenial::Rejected)
+    })
+}
+
+/// The result of `mfa enroll`.
+pub enum EnrollOutcome {
+    /// A new secret is staged as pending, for `mfa verify` to make active.
+    Staged {
+        provisioning_uri: String,
+        secret_base32: String,
+        /// The client has an active secret, which stays in force until then.
+        replaces_active: bool,
+    },
+    /// The client has a verified authenticator, and the request didn't carry
+    /// a valid code from it.
+    Denied(MfaDenial),
+    /// The client has no active secret, and one staged less than
+    /// [`TOTP_PENDING_TTL_SECS`] ago is waiting for `mfa verify`.
+    PendingWaiting,
+}
+
+/// Stage a fresh TOTP secret for `client_id` as pending, encrypted under
+/// `kek_bytes` (the master's `mfa_secret_kek`), and return its provisioning
+/// URI and base32 form. It's used only once `verify_totp` makes it active.
+/// A client with a verified authenticator must present a current code from it
+/// as `code`, which this consumes.
 pub async fn enroll_totp(
     db: &PgPool,
     kek_bytes: &[u8],
     client_id: &str,
     client_name: &str,
-) -> Result<(String, String), AuthOpError> {
-    use rand::RngCore;
-    let mut secret = vec![0u8; 20];
+    code: Option<&str>,
+) -> Result<EnrollOutcome, AuthOpError> {
+    let state = totp_state(db, client_id)
+        .await?
+        .ok_or_else(|| AuthOpError::Invalid("no such client".into()))?;
+    let mut secret = zeroize::Zeroizing::new(vec![0u8; 20]);
     rand::thread_rng().fill_bytes(&mut secret);
-    let enc = crate::blackbook_core::encrypt_aes_gcm(&secret, kek_bytes)?;
-    sqlx::query(
-        "UPDATE blackbook_clients
-         SET totp_secret_enc = $1, totp_enrolled = FALSE
-         WHERE id = $2",
-    )
-    .bind(&enc)
-    .bind(client_id)
-    .execute(db)
-    .await?;
-
     let totp = totp_rs::TOTP::new(
         totp_rs::Algorithm::SHA1,
-        6,
+        TOTP_DIGITS,
         1,
-        30,
-        secret.clone(),
+        TOTP_STEP_SECS,
+        secret.to_vec(),
         Some("Blackbook".to_string()),
         client_name.to_string(),
     )
     .map_err(|e| AuthOpError::Totp(format!("{e:?}")))?;
-    let uri = totp.get_url();
-    let b32 = base32::encode(base32::Alphabet::RFC4648 { padding: false }, &secret);
-    Ok((uri, b32))
+    let provisioning_uri = totp.get_url();
+    let secret_base32 = base32::encode(base32::Alphabet::RFC4648 { padding: false }, &secret);
+    let enc = crate::blackbook_core::encrypt_aes_gcm(&secret, kek_bytes)?;
+
+    let staged = match &state.active {
+        Some(active) => {
+            match check_mfa(db, kek_bytes, client_id, code).await? {
+                Ok(()) => {}
+                // Reset since we looked: this code proves nothing now.
+                Err(MfaDenial::NotEnrolled) => {
+                    return Ok(EnrollOutcome::Denied(MfaDenial::Rejected));
+                }
+                Err(denial) => return Ok(EnrollOutcome::Denied(denial)),
+            }
+            // Only while the secret that code came from is still the active one.
+            sqlx::query(
+                "UPDATE blackbook_clients SET totp_pending_enc = $2, totp_pending_at = NOW()
+                 WHERE id = $1 AND totp_enrolled AND totp_secret_enc = $3",
+            )
+            .bind(client_id)
+            .bind(&enc)
+            .bind(active)
+            .execute(db)
+            .await?
+            .rows_affected()
+        }
+        None => {
+            if matches!(state.pending, Some((_, true))) {
+                return Ok(EnrollOutcome::PendingWaiting);
+            }
+            // Only while there's still no active secret, nor a fresh pending one.
+            sqlx::query(
+                "UPDATE blackbook_clients SET totp_pending_enc = $2, totp_pending_at = NOW()
+                 WHERE id = $1 AND NOT totp_enrolled
+                   AND NOT COALESCE(totp_pending_enc IS NOT NULL
+                       AND totp_pending_at > NOW() - make_interval(secs => $3), FALSE)",
+            )
+            .bind(client_id)
+            .bind(&enc)
+            .bind(TOTP_PENDING_TTL_SECS as f64)
+            .execute(db)
+            .await?
+            .rows_affected()
+        }
+    };
+    if staged != 1 {
+        // The state changed since we looked: refuse, saying what holds now.
+        return Ok(if state.active.is_some() {
+            EnrollOutcome::Denied(MfaDenial::Rejected)
+        } else if totp_is_enrolled(db, client_id).await? {
+            EnrollOutcome::Denied(MfaDenial::Missing)
+        } else {
+            EnrollOutcome::PendingWaiting
+        });
+    }
+    Ok(EnrollOutcome::Staged {
+        provisioning_uri,
+        secret_base32,
+        replaces_active: state.active.is_some(),
+    })
 }
 
-/// Verify a 6-digit TOTP code against the client's stored secret. After the
-/// first successful verify, flips `totp_enrolled = true`.
+/// The result of `mfa verify`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    /// The pending secret is now the active one.
+    Activated,
+    /// Nothing was pending, and the code is right for the active secret.
+    Confirmed,
+    /// The pending secret would replace an active one, and wasn't confirmed
+    /// within [`TOTP_PENDING_TTL_SECS`].
+    PendingExpired,
+    Denied(MfaDenial),
+}
+
+/// `mfa verify`: with a secret pending, a valid code from it makes it the
+/// active one. With none pending, the code is checked against the active
+/// secret. Either way the code's time step is claimed, as at a gate.
 pub async fn verify_totp(
     db: &PgPool,
     kek_bytes: &[u8],
     client_id: &str,
     code: &str,
-) -> Result<bool, AuthOpError> {
-    let row: Option<(Vec<u8>,)> = sqlx::query_as(
-        "SELECT totp_secret_enc FROM blackbook_clients
-         WHERE id = $1 AND totp_secret_enc IS NOT NULL",
+) -> Result<VerifyOutcome, AuthOpError> {
+    let Some(state) = totp_state(db, client_id).await? else {
+        return Ok(VerifyOutcome::Denied(MfaDenial::NotEnrolled));
+    };
+    let Some((pending, fresh)) = state.pending else {
+        if state.active.is_none() {
+            return Ok(VerifyOutcome::Denied(MfaDenial::NotEnrolled));
+        }
+        return Ok(
+            match check_mfa(db, kek_bytes, client_id, Some(code)).await? {
+                Ok(()) => VerifyOutcome::Confirmed,
+                Err(denial) => VerifyOutcome::Denied(denial),
+            },
+        );
+    };
+    if state.active.is_some() && !fresh {
+        return Ok(VerifyOutcome::PendingExpired);
+    }
+    let Some(step) = accepted_step(&pending, kek_bytes, code, state.last_step)? else {
+        return Ok(VerifyOutcome::Denied(MfaDenial::Rejected));
+    };
+    // Promote it only if it's still the one pending, still in time to replace
+    // an active secret, and no request has claimed this step or a later one.
+    let promoted = sqlx::query(
+        "UPDATE blackbook_clients
+         SET totp_secret_enc = totp_pending_enc, totp_enrolled = TRUE,
+             totp_pending_enc = NULL, totp_pending_at = NULL, totp_last_step = $3
+         WHERE id = $1 AND totp_pending_enc = $2 AND totp_last_step < $3
+           AND (NOT totp_enrolled
+                OR COALESCE(totp_pending_at > NOW() - make_interval(secs => $4), FALSE))",
+    )
+    .bind(client_id)
+    .bind(&pending)
+    .bind(step_param(step)?)
+    .bind(TOTP_PENDING_TTL_SECS as f64)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(if promoted == 1 {
+        VerifyOutcome::Activated
+    } else {
+        VerifyOutcome::Denied(MfaDenial::Rejected)
+    })
+}
+
+/// Clear an active client's authenticators, active and pending, so it can
+/// enroll afresh: the recovery for a lost device, for admins only (the caller
+/// checks). The last accepted step is kept. Returns whether the client had a
+/// verified authenticator, or `None` if there's no such active client.
+pub async fn reset_totp(db: &PgPool, client_id: &str) -> Result<Option<bool>, AuthOpError> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "UPDATE blackbook_clients c
+         SET totp_secret_enc = NULL, totp_enrolled = FALSE,
+             totp_pending_enc = NULL, totp_pending_at = NULL
+         FROM (SELECT id, totp_enrolled AND totp_secret_enc IS NOT NULL AS had
+               FROM blackbook_clients WHERE id = $1 AND revoked_at IS NULL) old
+         WHERE c.id = old.id
+         RETURNING old.had",
     )
     .bind(client_id)
     .fetch_optional(db)
     .await?;
-    let Some((enc,)) = row else {
-        return Ok(false);
-    };
-    let secret = crate::blackbook_core::decrypt_aes_gcm(&enc, kek_bytes)?;
-    let totp = totp_rs::TOTP::new(
-        totp_rs::Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret,
-        Some("Blackbook".to_string()),
-        client_id.to_string(),
-    )
-    .map_err(|e| AuthOpError::Totp(format!("{e:?}")))?;
-    let ok = totp
-        .check_current(code)
-        .map_err(|e| AuthOpError::Totp(format!("{e:?}")))?;
-    if ok {
-        let _ = sqlx::query("UPDATE blackbook_clients SET totp_enrolled = TRUE WHERE id = $1")
-            .bind(client_id)
-            .execute(db)
-            .await;
+    Ok(row.map(|(had,)| had))
+}
+
+#[cfg(test)]
+mod totp_tests {
+    use super::*;
+
+    // RFC 6238, appendix B: the SHA-1 seed, and the 8-digit codes at given
+    // times, of which a 6-digit code is the last six digits.
+    const RFC_SEED: &[u8] = b"12345678901234567890";
+
+    fn code_at(secret: &[u8], step: u64) -> String {
+        totp_rs::TOTP::new_unchecked(
+            totp_rs::Algorithm::SHA1,
+            6,
+            0,
+            TOTP_STEP_SECS,
+            secret.to_vec(),
+            None,
+            String::new(),
+        )
+        .generate(step * TOTP_STEP_SECS)
     }
-    Ok(ok)
+
+    #[test]
+    fn steps_are_thirty_seconds() {
+        assert_eq!(totp_step(0), 0);
+        assert_eq!(totp_step(29), 0);
+        assert_eq!(totp_step(30), 1);
+        assert_eq!(totp_step(59), 1);
+        assert_eq!(totp_step(60), 2);
+        assert_eq!(totp_step(1_111_111_109), 37_037_036);
+    }
+
+    #[test]
+    fn window_is_one_step_either_side() {
+        assert_eq!(totp_window(90), 2..=4);
+        assert_eq!(totp_window(119), 2..=4);
+        assert_eq!(totp_window(120), 3..=5);
+        // No underflow at the epoch.
+        assert_eq!(totp_window(0), 0..=1);
+        assert_eq!(totp_window(29), 0..=1);
+        assert_eq!(totp_window(30), 0..=2);
+    }
+
+    #[test]
+    fn replay_rule_wants_a_later_step() {
+        assert!(totp_step_is_fresh(10, 9));
+        assert!(!totp_step_is_fresh(10, 10));
+        assert!(!totp_step_is_fresh(10, 11));
+        assert!(totp_step_is_fresh(0, -1));
+        assert!(!totp_step_is_fresh(0, 0));
+        assert!(totp_step_is_fresh(u64::MAX, i64::MAX));
+    }
+
+    #[test]
+    fn code_shape() {
+        assert!(totp_code_well_formed("000000"));
+        assert!(totp_code_well_formed("123456"));
+        assert!(!totp_code_well_formed("12345"));
+        assert!(!totp_code_well_formed("1234567"));
+        assert!(!totp_code_well_formed("12345a"));
+        assert!(!totp_code_well_formed(" 123456"));
+        assert!(!totp_code_well_formed("123 456"));
+        assert!(!totp_code_well_formed("１２３４５６"));
+        assert!(!totp_code_well_formed(""));
+    }
+
+    #[test]
+    fn matches_rfc_6238_vectors() {
+        // 94287082 at 59 s, 07081804 at 1111111109 s, 14050471 at 1111111111 s.
+        assert_eq!(totp_accepted_step(RFC_SEED, "287082", 59, 0), Some(1));
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, "081804", 1_111_111_109, 0),
+            Some(37_037_036)
+        );
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, "050471", 1_111_111_111, 0),
+            Some(37_037_037)
+        );
+    }
+
+    #[test]
+    fn a_code_is_good_from_one_step_before_to_one_step_after() {
+        let s = 1_000u64;
+        let code = code_at(RFC_SEED, s);
+        let first = (s - 1) * TOTP_STEP_SECS;
+        let last = (s + 2) * TOTP_STEP_SECS - 1;
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, first - 1, 0), None);
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, first, 0), Some(s));
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, &code, s * TOTP_STEP_SECS, 0),
+            Some(s)
+        );
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, last, 0), Some(s));
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, last + 1, 0), None);
+    }
+
+    #[test]
+    fn a_used_step_is_never_accepted_again() {
+        let s = 2_000u64;
+        let now = s * TOTP_STEP_SECS + 5;
+        let code = code_at(RFC_SEED, s);
+        let last = i64::try_from(s).unwrap();
+        // Fresh once...
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, now, last - 1), Some(s));
+        // ...then refused for the rest of its window.
+        for t in [now, now + 30, (s + 2) * TOTP_STEP_SECS - 1] {
+            assert_eq!(totp_accepted_step(RFC_SEED, &code, t, last), None);
+        }
+        // A code from a clock running ahead uses up the steps before it too.
+        let ahead = code_at(RFC_SEED, s + 1);
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, &ahead, now, last - 1),
+            Some(s + 1)
+        );
+        assert_eq!(totp_accepted_step(RFC_SEED, &code, now, last + 1), None);
+        // The next step's code is still good.
+        assert_eq!(totp_accepted_step(RFC_SEED, &ahead, now, last), Some(s + 1));
+    }
+
+    #[test]
+    fn wrong_or_malformed_codes_are_refused() {
+        let s = 3_000u64;
+        let now = s * TOTP_STEP_SECS;
+        let code = code_at(RFC_SEED, s);
+        let other = code_at(b"another secret, 20 b", s);
+        if other != code {
+            assert_eq!(totp_accepted_step(RFC_SEED, &other, now, 0), None);
+        }
+        assert_eq!(totp_accepted_step(RFC_SEED, &code[..5], now, 0), None);
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, &format!("{code}0"), now, 0),
+            None
+        );
+        assert_eq!(
+            totp_accepted_step(RFC_SEED, &format!(" {code}"), now, 0),
+            None
+        );
+        assert_eq!(totp_accepted_step(RFC_SEED, "", now, 0), None);
+    }
+
+    #[test]
+    fn denials_keep_their_wire_codes() {
+        // share_cli and scripts match on these.
+        assert_eq!(MfaDenial::Missing.code(), "mfa_required");
+        assert_eq!(MfaDenial::NotEnrolled.code(), "mfa_not_enrolled");
+        assert_eq!(MfaDenial::Rejected.code(), "mfa_failed");
+        assert_eq!(MfaDenial::Missing.audit_message(), "missing MFA");
+        assert_eq!(
+            MfaDenial::Rejected.audit_message(),
+            "MFA verification failed"
+        );
+        assert!(MfaDenial::NotEnrolled
+            .explain("this resource")
+            .starts_with("this resource requires MFA"));
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

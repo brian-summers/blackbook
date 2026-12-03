@@ -1406,12 +1406,7 @@ pub async fn retrieve_data(
     }
 
     if flags.mfa_required {
-        let code = http_req
-            .headers()
-            .get("X-Blackbook-MFA")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let Some(code) = code else {
+        if let Err(denial) = mfa_check(&state, &client.id, &http_req).await? {
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -1420,42 +1415,10 @@ pub async fn retrieve_data(
                 "read",
                 Some(&res_name),
                 AuditStatus::Denied,
-                Some("missing MFA"),
+                Some(denial.audit_message()),
             )
             .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_required",
-                "this resource requires X-Blackbook-MFA <code>",
-            ));
-        };
-        let kek_bytes = state
-            .keys
-            .read()
-            .await
-            .mfa_secret_kek
-            .handle()
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let ok = auth::verify_totp(&state.db, &kek_bytes, &client.id, &code)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        if !ok {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&client.id),
-                "read",
-                Some(&res_name),
-                AuditStatus::Denied,
-                Some("MFA verification failed"),
-            )
-            .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_failed",
-                "invalid TOTP code",
-            ));
+            return Ok(mfa_denied(denial, "this resource"));
         }
     }
 
@@ -2711,12 +2674,7 @@ pub async fn download_file(
     }
     // mfa_required.
     if flags.mfa_required {
-        let code = http_req
-            .headers()
-            .get("X-Blackbook-MFA")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let Some(code) = code else {
+        if let Err(denial) = mfa_check(&state, &client.id, &http_req).await? {
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2725,42 +2683,10 @@ pub async fn download_file(
                 "file.read",
                 Some(&name),
                 AuditStatus::Denied,
-                Some("missing MFA"),
+                Some(denial.audit_message()),
             )
             .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_required",
-                "this resource requires X-Blackbook-MFA <code>",
-            ));
-        };
-        let kek_bytes = state
-            .keys
-            .read()
-            .await
-            .mfa_secret_kek
-            .handle()
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let ok = auth::verify_totp(&state.db, &kek_bytes, &client.id, &code)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        if !ok {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&client.id),
-                "file.read",
-                Some(&name),
-                AuditStatus::Denied,
-                Some("MFA verification failed"),
-            )
-            .await;
-            return Ok(err(
-                StatusCode::UNAUTHORIZED,
-                "mfa_failed",
-                "invalid TOTP code",
-            ));
+            return Ok(mfa_denied(denial, "this resource"));
         }
     }
 
@@ -4399,6 +4325,9 @@ pub struct MfaEnrollResponse {
     pub secret_base32: String,
     /// Reminder string — show to the user.
     pub instructions: String,
+    /// The new secret will replace a verified one, which stays in force
+    /// until the new one is confirmed.
+    pub replaces_existing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4406,41 +4335,233 @@ pub struct MfaVerifyRequest {
     pub code: String,
 }
 
-/// Enroll the caller in TOTP. Generates a fresh secret, encrypts and stores
-/// it. The provisioning URI is returned exactly once — the caller imports it
-/// into an authenticator app, then proves possession by calling /mfa/verify.
-pub async fn mfa_enroll(
-    state: web::Data<AppState>,
-    caller: AuthenticatedClient,
-) -> Result<HttpResponse> {
-    let kek_bytes = state
+/// The key that seals clients' TOTP secrets.
+async fn mfa_kek(state: &AppState) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let kek = state
         .keys
         .read()
         .await
         .mfa_secret_kek
         .handle()
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    match auth::enroll_totp(&state.db, &kek_bytes, &caller.id, &caller.name).await {
-        Ok((uri, b32)) => {
-            audit(
-                &state.db,
-                &state.audit_hmac_key,
-                &state.metadata_enc_key,
-                Some(&caller.id),
-                "mfa.enroll",
-                None,
-                AuditStatus::Ok,
-                None,
-            )
-            .await;
-            Ok(HttpResponse::Ok().json(MfaEnrollResponse {
-                provisioning_uri: uri,
-                secret_base32: b32,
-                instructions: "Import the URI (or paste the base32 secret) into an authenticator app, then call /api/v1/mfa/verify with the displayed code to confirm enrollment.".to_string(),
-            }))
+    Ok(zeroize::Zeroizing::new(kek))
+}
+
+/// The code a request carries in `X-Blackbook-MFA`, if any.
+fn mfa_code(http_req: &actix_web::HttpRequest) -> Option<&str> {
+    http_req
+        .headers()
+        .get("X-Blackbook-MFA")
+        .and_then(|v| v.to_str().ok())
+}
+
+/// The MFA gate of every protected read or use (secrets, files, managed keys,
+/// an admin's MFA reset): the request's `X-Blackbook-MFA` must be a valid code
+/// from the client's verified authenticator, for a time step not used before.
+/// Passing uses the code up.
+pub(crate) async fn mfa_check(
+    state: &AppState,
+    client_id: &str,
+    http_req: &actix_web::HttpRequest,
+) -> Result<std::result::Result<(), auth::MfaDenial>> {
+    let Some(code) = mfa_code(http_req) else {
+        return Ok(Err(auth::MfaDenial::Missing));
+    };
+    let kek = mfa_kek(state).await?;
+    auth::check_mfa(&state.db, &kek, client_id, Some(code))
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))
+}
+
+/// The response refusing a request that failed its MFA check. `what` names
+/// what needs the code.
+pub(crate) fn mfa_denied(denial: auth::MfaDenial, what: &str) -> HttpResponse {
+    err(
+        StatusCode::UNAUTHORIZED,
+        denial.code(),
+        denial.explain(what),
+    )
+}
+
+/// Stage a new TOTP secret for the caller. The provisioning URI is returned
+/// exactly once: the caller imports it into an authenticator app, then proves
+/// possession with /mfa/verify, which makes it the active secret. A caller
+/// that already has a verified authenticator must send a current code from it
+/// in `X-Blackbook-MFA`, so its certificate and token alone can't replace it,
+/// and the old one stays in force until /mfa/verify.
+pub async fn mfa_enroll(
+    state: web::Data<AppState>,
+    http_req: actix_web::HttpRequest,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    let kek = mfa_kek(&state).await?;
+    let outcome = auth::enroll_totp(
+        &state.db,
+        &kek,
+        &caller.id,
+        &caller.name,
+        mfa_code(&http_req),
+    )
+    .await
+    .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let ttl_min = auth::TOTP_PENDING_TTL_SECS / 60;
+    let (status, message) = match &outcome {
+        auth::EnrollOutcome::Staged {
+            replaces_active: true,
+            ..
+        } => (AuditStatus::Ok, "staged a replacement authenticator"),
+        auth::EnrollOutcome::Staged { .. } => (AuditStatus::Ok, "staged an authenticator"),
+        auth::EnrollOutcome::Denied(denial) => (AuditStatus::Denied, denial.audit_message()),
+        auth::EnrollOutcome::PendingWaiting => (AuditStatus::Denied, "enrollment pending"),
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        "mfa.enroll",
+        None,
+        status,
+        Some(message),
+    )
+    .await;
+    Ok(match outcome {
+        auth::EnrollOutcome::Staged {
+            provisioning_uri,
+            secret_base32,
+            replaces_active,
+        } => {
+            let until = if replaces_active {
+                format!(
+                    " within {ttl_min} minutes. Until then your current authenticator stays in force."
+                )
+            } else {
+                ". It isn't used until then.".to_string()
+            };
+            HttpResponse::Ok().json(MfaEnrollResponse {
+                provisioning_uri,
+                secret_base32,
+                instructions: format!(
+                    "Import the URI (or paste the base32 secret) into an authenticator app, then \
+                     confirm it with a code from it: `bbk mfa verify CODE` (POST /api/v1/mfa/verify){until}"
+                ),
+                replaces_existing: replaces_active,
+            })
         }
-        Err(e) => Err(actix_web::error::ErrorInternalServerError(e.to_string())),
+        auth::EnrollOutcome::Denied(auth::MfaDenial::Missing) => err(
+            StatusCode::UNAUTHORIZED,
+            auth::MfaDenial::Missing.code(),
+            format!(
+                "this client already has a verified authenticator. To replace it, pass a \
+                 current code from it: `bbk --mfa CODE mfa enroll`. If it's lost, an admin can \
+                 clear it with `bbk client mfa-reset {}`",
+                caller.name
+            ),
+        ),
+        auth::EnrollOutcome::Denied(denial) => mfa_denied(denial, "replacing your authenticator"),
+        auth::EnrollOutcome::PendingWaiting => err(
+            StatusCode::CONFLICT,
+            "mfa_pending",
+            format!(
+                "an authenticator you enrolled is waiting to be confirmed: run `bbk mfa verify \
+                 CODE` with a code from it. To start over instead, wait until {ttl_min} minutes \
+                 after that enrollment, or ask an admin to run `bbk client mfa-reset {}`",
+                caller.name
+            ),
+        ),
+    })
+}
+
+/// Recovery for a lost authenticator: an admin clears another client's TOTP
+/// secrets, active and pending, so it can enroll afresh. Admins can't reset
+/// their own, which would let one admin's certificate and token alone replace
+/// its authenticator; another admin must. An admin who has an authenticator
+/// must also send a current code from it. Audited, refusals included.
+pub async fn mfa_reset_endpoint(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    http_req: actix_web::HttpRequest,
+    caller: AuthenticatedClient,
+) -> Result<HttpResponse> {
+    let name = path.into_inner();
+    let refused = |why: &'static str| {
+        audit(
+            &state.db,
+            &state.audit_hmac_key,
+            &state.metadata_enc_key,
+            Some(&caller.id),
+            "mfa.reset",
+            Some(&name),
+            AuditStatus::Denied,
+            Some(why),
+        )
+    };
+    if let Err(resp) = require_admin(&caller) {
+        refused("admin role required").await;
+        return Ok(resp);
     }
+    let not_found = || {
+        err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("no active client named '{name}'"),
+        )
+    };
+    let target: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(client_name_id_hex(&state.name_index_key, &name))
+    .fetch_optional(&state.db)
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+    let Some((target_id,)) = target else {
+        return Ok(not_found());
+    };
+    if target_id == caller.id {
+        refused("own MFA").await;
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "self_reset",
+            "an admin can't reset their own MFA, or their certificate and token alone could \
+             replace their authenticator: another admin must do it",
+        ));
+    }
+    // Clearing a second factor is a step up: an admin who has one uses it.
+    let caller_enrolled = auth::totp_is_enrolled(&state.db, &caller.id)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    if caller_enrolled {
+        if let Err(denial) = mfa_check(&state, &caller.id, &http_req).await? {
+            refused(denial.audit_message()).await;
+            return Ok(mfa_denied(
+                denial,
+                "you have an authenticator, so resetting another client's MFA",
+            ));
+        }
+    }
+    let Some(had) = auth::reset_totp(&state.db, &target_id)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
+    else {
+        return Ok(not_found());
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        "mfa.reset",
+        Some(&name),
+        AuditStatus::Ok,
+        Some(if had {
+            "cleared a verified authenticator"
+        } else {
+            "no verified authenticator to clear"
+        }),
+    )
+    .await;
+    Ok(HttpResponse::Ok()
+        .json(serde_json::json!({"reset": true, "name": name, "had_authenticator": had})))
 }
 
 // ---------------------------------------------------------------------------
@@ -5462,21 +5583,25 @@ pub async fn revoke_access_grant(
     Ok(HttpResponse::Ok().json(serde_json::json!({"revoked": true, "id": id})))
 }
 
+/// Confirm an authenticator with a code from it. With a secret staged by
+/// /mfa/enroll, a valid code from that one makes it the active secret; with
+/// none, the code is checked against the active one. Either way the code is
+/// used up, as at a gate.
 pub async fn mfa_verify(
     state: web::Data<AppState>,
     req: web::Json<MfaVerifyRequest>,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
-    let kek_bytes = state
-        .keys
-        .read()
-        .await
-        .mfa_secret_kek
-        .handle()
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    let ok = auth::verify_totp(&state.db, &kek_bytes, &caller.id, &req.code)
+    let kek = mfa_kek(&state).await?;
+    let outcome = auth::verify_totp(&state.db, &kek, &caller.id, &req.code)
         .await
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let (status, message) = match &outcome {
+        auth::VerifyOutcome::Activated => (AuditStatus::Ok, Some("activated")),
+        auth::VerifyOutcome::Confirmed => (AuditStatus::Ok, None),
+        auth::VerifyOutcome::PendingExpired => (AuditStatus::Denied, Some("enrollment expired")),
+        auth::VerifyOutcome::Denied(denial) => (AuditStatus::Denied, Some(denial.audit_message())),
+    };
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -5484,23 +5609,34 @@ pub async fn mfa_verify(
         Some(&caller.id),
         "mfa.verify",
         None,
-        if ok {
-            AuditStatus::Ok
-        } else {
-            AuditStatus::Denied
-        },
-        None,
+        status,
+        message,
     )
     .await;
-    if ok {
-        Ok(HttpResponse::Ok().json(serde_json::json!({"verified": true})))
-    } else {
-        Ok(err(
-            StatusCode::UNAUTHORIZED,
-            "mfa_failed",
-            "invalid TOTP code",
-        ))
-    }
+    Ok(match outcome {
+        auth::VerifyOutcome::Activated => {
+            HttpResponse::Ok().json(serde_json::json!({"verified": true, "activated": true}))
+        }
+        auth::VerifyOutcome::Confirmed => {
+            HttpResponse::Ok().json(serde_json::json!({"verified": true, "activated": false}))
+        }
+        auth::VerifyOutcome::PendingExpired => err(
+            StatusCode::CONFLICT,
+            "mfa_pending_expired",
+            format!(
+                "the authenticator `mfa enroll` staged wasn't confirmed within {} minutes, so \
+                 it won't replace your current one, which stays in force. Start again with \
+                 `bbk --mfa CODE mfa enroll`",
+                auth::TOTP_PENDING_TTL_SECS / 60
+            ),
+        ),
+        auth::VerifyOutcome::Denied(auth::MfaDenial::NotEnrolled) => err(
+            StatusCode::CONFLICT,
+            auth::MfaDenial::NotEnrolled.code(),
+            "nothing to verify: run `bbk mfa enroll` first",
+        ),
+        auth::VerifyOutcome::Denied(denial) => mfa_denied(denial, "verifying"),
+    })
 }
 
 pub async fn list_domain_members(
@@ -6506,6 +6642,10 @@ pub async fn run_server(
             // MFA
             .route("/api/v1/mfa/enroll", web::post().to(mfa_enroll))
             .route("/api/v1/mfa/verify", web::post().to(mfa_verify))
+            .route(
+                "/api/v1/clients/{name}/mfa-reset",
+                web::post().to(mfa_reset_endpoint),
+            )
             // Threshold approvals
             .route(
                 "/api/v1/access-requests",
