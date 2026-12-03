@@ -18,6 +18,7 @@ mod crypto_cli;
 mod crypto_ops;
 mod keys_api;
 mod mcp;
+mod mfa_policy;
 mod net_ratelimit;
 pub mod persistence;
 mod presentation;
@@ -150,6 +151,15 @@ enum Commands {
     /// key provider env as the server. Safe to run while the server is up; to
     /// adopt a *new* keyfile, generate it, run this, then restart.
     RekeyDek,
+
+    /// Clear a client's MFA from the server itself, when its authenticator is
+    /// lost and there's no other admin to run `client mfa-reset`. Server-side
+    /// maintenance: run it where the server runs, with the server's own
+    /// environment (`docker compose exec blackbook bbk mfa-recover admin`).
+    MfaRecover {
+        /// The client, e.g. `admin`.
+        name: String,
+    },
 
     /// Log in from a credential bundle and save it as a profile.
     ///
@@ -747,6 +757,16 @@ enum MfaCmd {
     /// makes it the one every MFA check uses. With nothing pending, checks a
     /// code from your current one. Each code is accepted once.
     Verify { code: String },
+    /// Admin: require MFA of a client, or of everyone in a group (`@domain`).
+    /// Until they set it up they can do nothing else.
+    Require { subject: String },
+    /// Admin: let one client do without MFA, whatever the server's setting or
+    /// a group's rule says (a service account, say). Never a global admin.
+    Exempt { client: String },
+    /// Admin: remove the rule for a client or group.
+    Clear { subject: String },
+    /// Admin: show who must have MFA.
+    Rules,
 }
 
 #[derive(Subcommand)]
@@ -952,6 +972,10 @@ impl Database {
                 PRIMARY KEY (domain_id, client_id)
             )"#,
         ).execute(&self.pool).await?;
+
+        // Who must have MFA, besides what BLACKBOOK_REQUIRE_MFA says.
+        self.migrate_once(6, "MFA rules", mfa_policy::MIGRATION)
+            .await?;
 
         // Secrets: server-side two-layer AES-GCM ciphertext for normal values,
         // OR a client-supplied opaque `external_envelope` when `is_external`
@@ -2599,11 +2623,15 @@ async fn cmd_login(
     }
     // The saved profile is now the active one, for this process too.
     client::set_active_profile(profile.clone());
+    // An administrator sets up MFA first: the server refuses the rest until then.
+    let ready = !me.mfa_setup_required || set_up_mfa(&bb).await?;
     // Publish this profile's share identity now, so that the owners of
     // external items can share their keys with it before it first asks.
     // Then sync, if auto sync is on for the profile.
-    share_cli::publish_after_login(&bb, &session, &profile).await;
-    sync_cli::after_login(&bb, &session).await;
+    if ready {
+        share_cli::publish_after_login(&bb, &session, &profile).await;
+        sync_cli::after_login(&bb, &session).await;
+    }
     // Default this profile to the identity's private user domain, so commands
     // land in the user's own namespace without needing -D. Only set it if the
     // user hasn't already chosen a default via `domain use` (explicit wins).
@@ -3207,6 +3235,110 @@ async fn cmd_put(
     Ok(())
 }
 
+/// Walk someone who has just logged in through setting up MFA, which the
+/// server wants before anything else. Returns whether it's done. Where there's
+/// no terminal to ask on, says what to run instead.
+async fn set_up_mfa(bb: &client::BlackbookClient) -> Result<bool> {
+    use std::io::IsTerminal as _;
+    println!(
+        "\nThis account has to set up two-factor authentication before it can do anything else."
+    );
+    if credstore::prompts_suppressed() || !std::io::stderr().is_terminal() {
+        println!("Run `bbk mfa enroll`, add the secret to your authenticator app, then run `bbk mfa verify CODE`.");
+        return Ok(false);
+    }
+    match bb.mfa_enroll().await {
+        Ok(r) => println!(
+            "Add this to your authenticator app (Google Authenticator, Authy, 1Password…):\n\n  {}\n\nor type in the secret: {}\n",
+            r.provisioning_uri, r.secret_base32
+        ),
+        // Enrolled a moment ago (an interrupted login): the app has it already.
+        Err(client::ClientError::Api { status: 409, message }) => println!("{message}\n"),
+        Err(e) => return Err(e.into()),
+    }
+    for _ in 0..5 {
+        let code = match rpassword::prompt_password("The 6-digit code it shows (Enter to stop): ") {
+            Ok(c) => c.trim().to_string(),
+            Err(_) => break,
+        };
+        if code.is_empty() {
+            break;
+        }
+        match bb.mfa_verify(&code).await {
+            Ok(_) => {
+                println!("Two-factor authentication is set up.");
+                return Ok(true);
+            }
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+    println!("Not set up yet. Finish with `bbk mfa verify CODE`.");
+    Ok(false)
+}
+
+/// `bbk mfa-recover`: clear a client's MFA straight in the database, on the
+/// server. It takes the master key provider and the database credentials, so
+/// whoever can run it already controls the server.
+async fn cmd_mfa_recover(db_url: &str, name: &str) -> Result<()> {
+    let config = |what: &str, e: &dyn std::fmt::Display| AppError::Config(format!("{what}: {e}"));
+    let data_dir =
+        std::env::var("BLACKBOOK_DATA_DIR").unwrap_or_else(|_| "/opt/blackbook/data".to_string());
+    let paths = persistence::DataPaths::under(&data_dir);
+    // Loading would create a master key on an empty volume: never here.
+    if !paths.master_key.exists() {
+        return Err(AppError::Config(format!(
+            "no master key in {data_dir}: run this where the server runs"
+        )));
+    }
+    let provider = persistence::DekProvider::from_env().map_err(|e| config("master key", &e))?;
+    let dek = persistence::resolve_dek(&paths, &provider).map_err(|e| config("DEK", &e))?;
+    let (keys, _) =
+        persistence::load_or_init_master(&paths, &dek).map_err(|e| config("master", &e))?;
+    let index = keys.index.handle().map_err(|e| config("index key", &e))?;
+    let metadata = keys
+        .index
+        .handle_with_info(b"metadata-enc/v1")
+        .map_err(|e| config("metadata key", &e))?;
+    let audit_key = keys.hmac.handle().map_err(|e| config("audit key", &e))?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(db_url)
+        .await?;
+    let id: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(server::client_name_id_hex(&index, name))
+    .fetch_optional(&pool)
+    .await?;
+    let Some((id,)) = id else {
+        return Err(AppError::Config(format!("no active client named '{name}'")));
+    };
+    let had = auth::reset_totp(&pool, &id)
+        .await
+        .map_err(|e| config("reset", &e))?;
+    auth::audit(
+        &pool,
+        &audit_key,
+        &metadata,
+        None,
+        "mfa.recover",
+        Some(name),
+        auth::AuditStatus::Ok,
+        Some("cleared on the server by its operator"),
+    )
+    .await;
+    println!(
+        "{} '{name}' can set up a new authenticator now: `bbk mfa enroll`.",
+        if had == Some(true) {
+            "Cleared the authenticator."
+        } else {
+            "There was no verified authenticator to clear."
+        }
+    );
+    Ok(())
+}
+
 async fn cmd_mfa(cmd: MfaCmd, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
     // `--mfa` carries a code from the current authenticator, which replacing
@@ -3228,6 +3360,47 @@ async fn cmd_mfa(cmd: MfaCmd, mfa: Option<String>) -> Result<()> {
                 println!("MFA verified: this authenticator is now the one MFA checks use.");
             } else {
                 println!("MFA verified: the code is right for your current authenticator.");
+            }
+        }
+        MfaCmd::Require { subject } => {
+            let rule = mfa_policy::Rule::Require;
+            bb.mfa_set_rule(&mfa_policy::SetRule {
+                subject: subject.clone(),
+                rule,
+            })
+            .await?;
+            println!("{subject} must have MFA.");
+        }
+        MfaCmd::Exempt { client } => {
+            let rule = mfa_policy::Rule::Exempt;
+            bb.mfa_set_rule(&mfa_policy::SetRule {
+                subject: client.clone(),
+                rule,
+            })
+            .await?;
+            println!("{client} may do without MFA.");
+        }
+        MfaCmd::Clear { subject } => {
+            let rule = mfa_policy::Rule::Clear;
+            bb.mfa_set_rule(&mfa_policy::SetRule {
+                subject: subject.clone(),
+                rule,
+            })
+            .await?;
+            println!("No MFA rule for {subject} now; the server's setting applies.");
+        }
+        MfaCmd::Rules => {
+            let v = bb.mfa_rules().await?;
+            println!(
+                "Required by the server of: {}",
+                v["baseline"].as_str().unwrap_or("?")
+            );
+            for r in v["rules"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<8} {}",
+                    r["rule"].as_str().unwrap_or("?"),
+                    r["subject"].as_str().unwrap_or("?")
+                );
             }
         }
     }
@@ -5529,6 +5702,7 @@ fn sync_after(command: &Commands) -> SyncAfter {
         | Commands::Mcp { .. }
         | Commands::Health
         | Commands::RekeyDek
+        | Commands::MfaRecover { .. }
         | Commands::Completions { .. }
         | Commands::Complete { .. }
         | Commands::Tunnel(_)
@@ -5625,6 +5799,12 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 .map_err(|e| AppError::Config(e.to_string()))?;
         }
 
+        Commands::MfaRecover { name } => {
+            let db_url = cli
+                .database_url
+                .ok_or_else(|| AppError::Config("DATABASE_URL not provided".into()))?;
+            cmd_mfa_recover(&db_url, &name).await?;
+        }
         Commands::Server { bind } => {
             // Lock the process down before any key material is loaded into RAM.
             harden_process();
@@ -5632,6 +5812,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 .database_url
                 .ok_or_else(|| AppError::Config("DATABASE_URL not provided".into()))?;
             log::info!("Initializing Blackbook server...");
+            let require_mfa = mfa_policy::RequireMfa::from_env().map_err(AppError::Config)?;
+            log::info!("MFA required of: {}", require_mfa.name());
             let db = Database::new(&db_url).await?;
             db.initialize().await?;
 
@@ -5831,6 +6013,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 metadata_enc_key,
                 managed_key_kek,
                 tunnels: tunnel_relay::TunnelHub::new(),
+                require_mfa,
             };
             // Check the audit log's head checkpoint, then keep it moving.
             server::start_audit_head_checkpoint(&app_state).await;

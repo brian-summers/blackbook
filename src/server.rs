@@ -169,6 +169,9 @@ pub struct WhoamiResponse {
     /// default a fresh profile to the user's own domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_domain: Option<String>,
+    /// The caller must set up MFA before it can do anything else.
+    #[serde(default)]
+    pub mfa_setup_required: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -363,6 +366,8 @@ pub struct AppState {
     /// mTLS-authenticated clients and forwards opaque E2E frames). Ephemeral —
     /// no DB row; see [`crate::tunnel_relay`].
     pub tunnels: crate::tunnel_relay::TunnelHub,
+    /// Who must have MFA ([`crate::mfa_policy`]), from `BLACKBOOK_REQUIRE_MFA`.
+    pub require_mfa: crate::mfa_policy::RequireMfa,
 }
 
 // ---------------------------------------------------------------------------
@@ -938,7 +943,7 @@ fn policy_threshold(policy: Option<&SqlxJson<serde_json::Value>>) -> (Option<i64
     }
 }
 
-fn require_admin(client: &AuthenticatedClient) -> std::result::Result<(), HttpResponse> {
+pub(crate) fn require_admin(client: &AuthenticatedClient) -> std::result::Result<(), HttpResponse> {
     if client.is_admin() {
         Ok(())
     } else {
@@ -1018,7 +1023,11 @@ pub async fn whoami(
     .fetch_optional(&state.db)
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
+    let mfa_setup_required = crate::mfa_policy::setup_pending(&state, &client)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
     Ok(HttpResponse::Ok().json(WhoamiResponse {
+        mfa_setup_required,
         id: client.id,
         name: client.name,
         role: client.role,
@@ -4733,7 +4742,7 @@ pub(crate) fn mfa_denied(denial: auth::MfaDenial, what: &str) -> HttpResponse {
 /// valid code from it, which this uses up. An admin without one passes as
 /// before; requiring one is a deployment decision. Returns the refusal,
 /// audited under `action`, if any.
-async fn admin_step_up(
+pub(crate) async fn admin_step_up(
     state: &AppState,
     caller: &AuthenticatedClient,
     http_req: &actix_web::HttpRequest,
@@ -7983,8 +7992,16 @@ pub async fn run_server(
             .route("/api/v1/acl", web::get().to(list_acl))
             .route("/api/v1/acl/{id}", web::delete().to(revoke_acl))
             // MFA
-            .route("/api/v1/mfa/enroll", web::post().to(mfa_enroll))
-            .route("/api/v1/mfa/verify", web::post().to(mfa_verify))
+            .route(crate::mfa_policy::ENROLL_ROUTE, web::post().to(mfa_enroll))
+            .route(crate::mfa_policy::VERIFY_ROUTE, web::post().to(mfa_verify))
+            .route(
+                "/api/v1/mfa/rules",
+                web::post().to(crate::mfa_policy::set_rule),
+            )
+            .route(
+                "/api/v1/mfa/rules",
+                web::get().to(crate::mfa_policy::list_rules),
+            )
             .route(
                 "/api/v1/clients/{name}/mfa-reset",
                 web::post().to(mfa_reset_endpoint),

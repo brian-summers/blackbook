@@ -476,7 +476,7 @@ fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
         C::Tunnel(_) => Some(
             "`tunnel` opens listeners and connections that outlive the request; run it in a terminal.",
         ),
-        C::Health | C::RekeyDek => Some("server maintenance isn't run from the console."),
+        C::Health | C::RekeyDek | C::MfaRecover { .. } => Some("server maintenance isn't run from the console."),
         C::Login { .. } | C::Logout | C::Passphrase { .. } => Some(
             "the console doesn't change the credentials it runs on; run this in a terminal.",
         ),
@@ -2198,6 +2198,10 @@ mod tests {
         ("domain rm-member", "domain"),
         ("domain rm-member", "client"),
         ("mfa verify", "code"),
+        ("mfa require", "subject"),
+        ("mfa exempt", "client"),
+        ("mfa clear", "subject"),
+        ("mfa-recover", "name"),
         ("approve", "request_id"),
         ("requests", "id"),
         ("grants add", "grantee"),

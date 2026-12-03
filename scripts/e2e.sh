@@ -118,6 +118,8 @@ if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 1000 ]; then
     chmod 644 "$WORK/secrets/master_keyfile" "$WORK/secrets/postgres/client.key"
 fi
 printf 'DB_ADMIN_PASSWORD=%s\nDB_PASSWORD=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > "$WORK/.env"
+# Off until the section that tests it: every admin step above it would need a code.
+echo 'BLACKBOOK_REQUIRE_MFA=none' >> "$WORK/.env"
 cat > "$WORK/e2e.override.yml" <<EOF
 # Test-only differences from docker-compose.yml: the image under test, and
 # names, a port and a subnet that can't collide with a real stack.
@@ -639,6 +641,59 @@ says "a profile name can't climb out of ~/.bbk/profiles" 'refused by the web con
     webrun '-P ../../x ls'
 says "--help is answered without running anything" 'Usage' webrun '--help'
 dock rm -f "$PROJECT-webui" >/dev/null
+
+echo "== MFA required of administrators"
+# totp SECRET STEP: the 6-digit code of a base32 secret for a 30-second time step.
+totp() {
+    local a=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567 bits="" hex="" msg="" i b n c h o
+    for ((i = 0; i < ${#1}; i++)); do
+        c=${a%%"${1:i:1}"*}; n=${#c}
+        for ((b = 16; b; b /= 2)); do bits+=$(((n & b) != 0)); done
+    done
+    for ((i = 0; i + 8 <= ${#bits}; i += 8)); do hex+=$(printf '%02x' "$((2#${bits:i:8}))"); done
+    for ((i = 56; i >= 0; i -= 8)); do msg+=$(printf '\\x%02x' $((($2 >> i) & 255))); done
+    # shellcheck disable=SC2059 # msg is the escapes to print
+    h=$(printf "$msg" | openssl dgst -sha1 -mac HMAC -macopt "hexkey:$hex" | grep -oE '[0-9a-f]{40}$')
+    o=$((16#${h:39:1} * 2))
+    printf '%06d' $(((16#${h:o:8} & 0x7fffffff) % 1000000))
+}
+# The RFC 6238 test vector, so a wrong generator can't pass for a server bug.
+same "the test's own TOTP codes are right" 287082 totp GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ 1
+# fresh: sets CODE to one not used yet. Each code works once, so this may wait.
+LASTSTEP=0
+fresh() {
+    while [ $(($(date +%s) / 30 + 1)) -le "$LASTSTEP" ]; do sleep 1; done
+    LASTSTEP=$(($(date +%s) / 30 + 1)); CODE=$(totp "$SEED" "$LASTSTEP")
+}
+require_mfa() {
+    sed -i "s/^BLACKBOOK_REQUIRE_MFA=.*/BLACKBOOK_REQUIRE_MFA=$1/" "$WORK/.env"
+    compose up -d --wait --wait-timeout 120 --no-build
+}
+enroll_admin() { SEED=$(bbk admin mfa enroll 2>&1 | grep -oE 'secret=[A-Z2-7]+' | head -n 1 | cut -d= -f2); }
+expect "the server restarts with its default, which requires it of administrators" require_mfa privileged
+refuse "an admin without MFA can't list secrets" 'mfa_setup_required' bbk admin ls
+refuse "nor read one" 'mfa_setup_required' bbk admin get e2e-db-password
+refuse "nor create a client" 'mfa_setup_required' bbk admin client create req-x
+says "but can ask who it is" 'admin' bbk admin whoami
+expect "a client that administers only its own domain is unaffected" bbk alice ls
+enroll_admin
+refuse "adding an authenticator isn't enough until it's verified" 'mfa_setup_required' bbk admin ls
+fresh; expect "admin verifies it" bbk admin mfa verify "$CODE"
+same "and can work again" "$SECRET" bbk admin get e2e-db-password
+refuse "creating a client still takes a code" 'mfa_required' bbk admin client create req-x
+expect "making alice an admin of e2e" bbk admin domain add-member e2e alice -r admin
+refuse "puts her under the requirement too" 'mfa_setup_required' bbk alice ls
+fresh; expect "admin exempts her" bbk admin --mfa "$CODE" mfa exempt alice
+expect "and she can work again" bbk alice ls
+says "the rule is listed" 'exempt +alice' bbk admin mfa rules
+fresh; refuse "no rule exempts a global admin" 'not_exemptible' bbk admin --mfa "$CODE" mfa exempt admin
+refuse "alice can't change the rules" '\[forbidden\]' bbk alice mfa exempt bob
+says "the server's operator can clear a lost authenticator" 'Cleared the authenticator' \
+    compose exec -T blackbook /opt/blackbook/bin/bbk mfa-recover admin
+refuse "which puts the admin back to setting one up" 'mfa_setup_required' bbk admin ls
+enroll_admin
+fresh; expect "and it can" bbk admin mfa verify "$CODE"
+expect "BLACKBOOK_REQUIRE_MFA=none turns the requirement off" require_mfa none
 
 echo "== audit and persistence"
 says "audit log hash chain verifies" 'audit chain OK' bbk admin audit --verify
