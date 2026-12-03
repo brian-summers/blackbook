@@ -496,9 +496,12 @@ lacks "bbk -L trace prints no item or domain name, and no token" "$LOGTAG|[Bb]ea
     bbk admin -L trace get -D "$LOGTAG-dom" "$LOGTAG-secret"
 # An older bbk put a resident file's key half in the query string. The server
 # must refuse it, not store it.
-compose exec -T blackbook cat /opt/blackbook/data/admin-cert.pem |
+# The admin's certificate and key come from the first-run bundle read at the
+# start: the server deleted its own copies at the admin's first login.
+bundle_field() { printf '%s\n' "$ADMIN_BUNDLE" | sed -n "s/^ *\"$1\": *\"\(.*\)\",\{0,1\}\$/\1/p"; }
+printf '%b' "$(bundle_field cert_pem)" |
     dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.crt'
-compose exec -T blackbook cat /opt/blackbook/data/admin-key.pem |
+printf '%b' "$(bundle_field key_pem)" |
     dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.key'
 LEGACY_KC=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE
 legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519:P-256 \
