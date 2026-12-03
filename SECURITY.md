@@ -80,3 +80,44 @@ Blackbook's guarantees depend on the operator:
   gitignored; keep them out of images and backups too.
 - **Bind to loopback** (the default) unless you intentionally front the service
   with a TLS-terminating proxy and firewall.
+- **Treat logs from servers older than 0.4.2 as sensitive**, and rotate the
+  resident files uploaded to them. See below.
+
+## Logs from older servers
+
+A Blackbook server older than 0.4.2 logged every request line in full,
+query string included. Its logs (`docker compose logs blackbook`, journald, or
+wherever your log driver ships them) therefore hold:
+
+- the **names** of secrets, files, managed keys, clients and domains, which
+  the database itself stores only encrypted;
+- for every **resident file** (`--external-data` or `--external`) uploaded to
+  it, the server's half of the file's split key, in plaintext. Whoever has
+  that log line and the client's half can decrypt the file without passing any
+  of the server's checks: ACLs, MFA, K-of-N, revocation.
+
+After upgrading:
+
+1. **Treat the old logs as sensitive.** Restrict who can read them, including
+   copies in log aggregators, support bundles and backups, and delete them
+   once you no longer need them.
+2. **Rotate every resident file uploaded before the upgrade**, with the
+   upgraded `bbk`, on the machine that holds it:
+    1. Note the file's stash: the entry `<domain>/<name>` in
+       `~/.bbk/resident/index.json` names it.
+    2. Download it and upload it again under the same name:
+       `bbk file get NAME ./copy` and then
+       `bbk file put ./copy --name NAME --external-data --overwrite`. The
+       download counts as a read, and a `--no-overwrite` file has to be
+       removed (`bbk file rm`) and uploaded again instead.
+    3. Securely delete the old stash file noted in step 1, e.g.
+       `shred -u ~/.bbk/resident/<id>.bbkr`, and the plaintext copy.
+
+    The upload mints a new split key, so the half in the old logs opens only
+    the old stash, which step 3 destroys. A `bbk` older than 0.4.2 can't
+    upload to the upgraded server: it gets an "update bbk" error instead of
+    sending a key half in a URL again.
+
+The upgraded server logs each request as its method, route pattern, status
+and duration, nothing more. Its other log lines name items by opaque id, and
+no log line carries a token, key material or a request body.
