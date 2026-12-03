@@ -121,9 +121,7 @@ impl KeyStore {
                     .into(),
             )
         })?);
-        let path = Session::bbk_dir()?
-            .join("share")
-            .join(format!("{profile}.json"));
+        let path = Session::profile_file("share", profile, ".json")?;
         let aad = [STORE_LABEL, profile.as_bytes()].concat();
         let key = crate::crypto_ops::cmk_subkey(cmk.as_slice(), "share-store");
         let data = match std::fs::read(&path) {

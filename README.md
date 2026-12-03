@@ -41,7 +41,7 @@ Most tools make you *opt in* to safety: turn on encryption, enable two-factor, c
 | **Even the *names* are hidden** | The database doesn't just hide your secret *values* — it also encrypts the *names* of your secrets, files, users, and groups. An attacker with full database access can't even tell what you're storing. |
 | **Read-only by default** | Saving a secret a second time is refused, so you can't silently clobber something important. Overwriting is a deliberate, separate action. |
 | **Every action is logged, tamper-evidently** | Each entry is cryptographically chained to the one before it, so nobody can quietly delete or edit history. |
-| **Your saved login is itself encrypted** | The credentials stored on *your* machine are sealed under a passphrase. A stolen laptop folder is inert without it. |
+| **Your saved login is itself encrypted** | The credentials stored on *your* machine are sealed under a passphrase. A stolen laptop folder is inert without it, unless it's taken while a profile is unlocked. |
 | **Abuse-resistant** | A single client flooding the server gets throttled, so one bad actor can't take the service down for everyone. |
 
 You *can* turn the dial up even further when a particular secret deserves it — require a fresh two-factor code on every read, demand approval from your teammates, make it self-destruct after one read, or encrypt it so that **even the server operator can't read it**. Those are covered later. But you never have to reach for them just to be safe. Safe is the floor.
@@ -166,7 +166,7 @@ bbk get api-key                         # read it back
 bbk ls                                  # list what you have
 ```
 
-> **A note on the `login` passphrase.** Blackbook encrypts your saved credentials on *your* disk, so `login` asks you to choose a passphrase to seal them. So you're not prompted on every command, `bbk unlock` caches the derived key for a while (default 15 minutes); `bbk lock` clears it. For scripts, set `$BLACKBOOK_PASSPHRASE`.
+> **A note on the `login` passphrase.** Blackbook encrypts your saved credentials on *your* disk, so `login` asks you to choose a passphrase to seal them, and leaves the profile unlocked for 15 minutes. After that, each command asks for the passphrase again: a command that asks doesn't remember it for the next one. So you're not prompted on every command, run `bbk unlock`, which caches the derived key for a while (default 15 minutes, at most 24 hours); `bbk lock` clears it. For scripts, set `$BLACKBOOK_PASSPHRASE`.
 
 <!-- --8<-- [end:quick-start] -->
 
@@ -206,7 +206,7 @@ With no local server, the first run pulls `briansummers/blackbook:latest` from D
 
 | | |
 |---|---|
-| **Your logins** | Profiles live in the `bbk-home` Docker volume (`~/.bbk` inside the container), encrypted under your passphrase as always. `bbk unlock` carries over from one command to the next. |
+| **Your logins** | Profiles live in the `bbk-home` Docker volume (`~/.bbk` inside the container), encrypted under your passphrase as always. `bbk unlock` carries over from one command to the next: its cached key is kept in the same volume (`~/.bbk/agent`) until it expires or `bbk lock` clears it. |
 | **Your files** | The current directory is mounted at `/work`, so relative paths work. Files outside it aren't visible to the container. |
 | **A server on this machine** | While the `blackbook-app` container runs, the CLI uses the same image (so CLI and server versions match), joins its network, and reaches it at the address bundles name by default, `https://127.0.0.1:8443`. |
 | **Remote servers** | Reached directly, the same as from a native install. |
@@ -288,6 +288,10 @@ An admin provisions a new client and hands them a bundle to log in with:
 bbk client create alice --out alice.json   # admin does this
 bbk login alice.json                        # alice does this
 ```
+
+The profile is named after the identity, so a client's name is also a file name on your machine: 1 to 64 characters from `A-Z a-z 0-9 . _ -`, starting with a letter or digit. The server refuses other names for new clients. For an older client whose name doesn't fit, choose the profile name yourself: `bbk -P alice login alice.json`.
+
+Logging in again to an existing profile (after `client rotate`, say) asks for its passphrase and keeps its client master key, so data you sealed client-side still opens. It's refused if the bundle is for a different server URL or CA than the profile's, since that would hand the profile's key to another server. If that's what you mean, log in under another name (`-P`), or pass `--replace` to start the profile over: the old file is renamed to `<name>.json.replaced-<time>`, and the new profile gets a new passphrase and client master key, so items sealed under the old key don't open from it.
 
 ### 3. Domains (your private space + shared spaces)
 
@@ -553,9 +557,9 @@ Three flags are **global** — valid on any subcommand, before or after it:
 
 | Command | What it does |
 |---|---|
-| `login BUNDLE [-s SERVER]` | Log in from a bundle file (`-` reads it from stdin) and save an **encrypted** profile named after your identity. `-s` overrides the server URL. |
+| `login BUNDLE [-s SERVER] [--replace]` | Log in from a bundle file (`-` reads it from stdin) and save an **encrypted** profile named after your identity (`-P` names it yourself), active and unlocked for 15 minutes. `-s` overrides the server URL. A re-login to an existing profile needs its passphrase and the same server and CA; `--replace` starts it over instead, with a new client master key. |
 | `logout` / `whoami` | Forget the active profile / show your identity and private domain. |
-| `unlock [-t MIN]` / `lock` | Cache your unlock key for `-t` minutes (default 15) so you aren't re-prompted / clear it. |
+| `unlock [-t MIN]` / `lock` | Cache your unlock key for `-t` minutes (default 15, at most 1440 = 24 hours) so you aren't re-prompted / clear it. Nothing else caches it: without `unlock`, each command asks again. |
 | `passphrase` | Change the passphrase that encrypts your saved profile. |
 | `profile ls / use NAME / show / rm NAME` | List (active marked `*`) / switch default / inspect / delete a profile. |
 | `put NAME VALUE [flags]` | Store a secret. Read-only by default (`-o` to overwrite, `-i` to make immutable). Protection flags below. |
@@ -563,7 +567,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `ls` / `rm NAME` | List (shows KIND, STATUS, and a RULES summary) / delete secrets. |
 | `rekey NAME [...]` | Change the client-side key on an external secret without changing its value. |
 | `file put PATH [-n NAME] [flags]` | Upload a file (max 64 MiB). Same protection flags as `put`, plus client-side options. |
-| `file get NAME [PATH] [...]` / `file ls` / `file rm NAME` / `file rotate NAME` | Download / list / delete / rotate a file's encryption key. |
+| `file get NAME [PATH] [...]` / `file ls` / `file rm NAME` / `file rotate NAME` | Download (to PATH, `-` for stdout; without PATH to a new `./NAME`, refused if NAME has a path separator, `:`, a leading `.`, a control character or is a device name) / list / delete / rotate a file's encryption key. |
 | `file rekey NAME [...]` | Change the client-side key on an external or resident file. |
 | `client create NAME [-r role] [-t days] [-o PATH]` | **Admin.** Provision a client; it auto-joins `default` and gets its own `~NAME` domain. |
 | `client rotate NAME` / `client ls` / `client revoke NAME` | **Admin.** Reissue credentials / list / revoke a client. |
@@ -612,7 +616,7 @@ Everything below is *optional reading*. Blackbook is safe without you understand
 ### The layered defense
 
 - **In transit:** TLS 1.3 only, modern AEAD ciphers, with compression and renegotiation disabled. The `bbk` CLI (REST calls and the tunnel WebSocket alike) offers only the hybrid post-quantum key exchange `X25519MLKEM768` (ML-KEM-768 combined with X25519), so traffic recorded today can't be decrypted by a future quantum computer; it refuses a server that can't negotiate it rather than fall back. It trusts only the Blackbook CA pinned in its profile, never public roots, and refuses a profile that has none (run `bbk login` again with the full bundle). The server prefers `X25519MLKEM768` too, but still accepts classical X25519 or P-256 from other TLS clients, such as `curl` for a health check; their requests still need the client certificate and token. Every request must present *both* a CA-issued client certificate (its Common Name and SHA3-256 fingerprint pinned to the client's row) *and* a matching bearer token — and both must resolve to the *same* client. There is no cert-only or token-only path.
-- **Credentials at rest (on your machine):** each profile is sealed with `Argon2id(passphrase, salt)` (64 MiB, t=3, p=1) → key → `AES-256-GCM` over the bundle. The passphrase is never stored; a stolen `~/.bbk` is inert without it. Each profile also carries a rotation-stable **Client Master Key**, so client-side-encrypted data survives credential rotation.
+- **Credentials at rest (on your machine):** each profile is sealed with `Argon2id(passphrase, salt)` (64 MiB, t=3, p=1) → key → `AES-256-GCM` over the bundle. The passphrase is never stored; a stolen `~/.bbk` is inert without it, except for a profile that is unlocked at the time. Only `bbk unlock` (for its `-t`, at most 24 hours) and `bbk login` (for 15 minutes) cache the derived key, which opens the profile without the passphrase until it expires or `bbk lock` clears it; a command that asks for the passphrase keeps the key in its own memory only. Where `$XDG_RUNTIME_DIR` names a private (`0700`) directory, as on most Linux systems (a per-user tmpfs, emptied at logout), the cache is `$XDG_RUNTIME_DIR/bbk-agent`, outside `~/.bbk`, so copies and backups of `~/.bbk` don't carry it; elsewhere, including the Docker wrapper's volume, it's `~/.bbk/agent`. On Unix the cache directory is `0700` and each file `0600` from the moment it's created; on Windows the files get the ACL they inherit from your user profile folder (you, SYSTEM and Administrators), with no further hardening. Expired entries are removed at every `bbk` start. Each profile also carries a rotation-stable **Client Master Key**, so client-side-encrypted data survives credential rotation.
 - **Secrets at rest (on the server):** string secrets use a two-layer `AES-256-GCM` envelope (scrypt-derived, domain-separated keys); files use a random per-file key, AES-256-GCM, with the plaintext's SHA3-256 stored separately and verified on retrieval.
 - **Metadata at rest:** the database encrypts not just values but every user-supplied *identifier* — secret names, client names, domain names, permission patterns, file metadata, and audit messages — at the column level. Stable lookups go through domain-separated HMAC index columns. An attacker with full SQL access sees only opaque IDs, ciphertext, and timestamps.
 - **The master key:** derived at every boot from a provider you supply — a keyfile (kept off the data volume as a Docker secret) or a passphrase. The plaintext data-encryption key is **never written to disk**; only a salt or a wrapped blob is persisted. A copy of the data volume alone is not decryptable.

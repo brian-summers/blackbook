@@ -103,7 +103,10 @@ bbk -P agent mcp --allow-write
 
 Online tools read the profile's cached unlock key (from `bbk unlock`) or
 `$BLACKBOOK_PASSPHRASE`. If neither is present, online tools return an error
-telling you to unlock; offline tools keep working regardless.
+telling you to unlock; offline tools keep working regardless. Without
+`$BLACKBOOK_PASSPHRASE`, the server reads the cache on every call, so
+`bbk -P agent lock` stops it at once; and an unlock lasts at most 24 hours
+(`--ttl-minutes 1440`), after which you unlock again.
 
 ## Registering with Claude Code
 

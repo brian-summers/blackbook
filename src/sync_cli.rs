@@ -69,8 +69,9 @@ enum Switch {
 // Per-profile state
 // ---------------------------------------------------------------------------
 
-fn sync_dir() -> Result<PathBuf> {
-    Ok(Session::bbk_dir()?.join("sync"))
+/// `~/.bbk/sync/<profile><suffix>`, for a valid profile name.
+fn sync_file(profile: &str, suffix: &str) -> Result<PathBuf> {
+    Ok(Session::profile_file("sync", profile, suffix)?)
 }
 
 fn now_secs() -> u64 {
@@ -101,19 +102,20 @@ struct State {
 impl State {
     /// The profile's state; the defaults if it has none or it can't be read.
     fn load(profile: &str) -> Self {
-        sync_dir()
+        sync_file(profile, ".json")
             .ok()
-            .and_then(|d| std::fs::read(d.join(format!("{profile}.json"))).ok())
+            .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
 
     fn save(&self, profile: &str) -> Result<()> {
-        let dir = sync_dir()?;
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{profile}.json"));
+        let path = sync_file(profile, ".json")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         // Write then rename, so a reader never sees half a file.
-        let tmp = dir.join(format!("{profile}.json.{}.tmp", std::process::id()));
+        let tmp = sync_file(profile, &format!(".json.{}.tmp", std::process::id()))?;
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         Session::harden(&tmp)?;
         std::fs::rename(&tmp, &path)?;
@@ -141,13 +143,15 @@ struct PassLock {
 impl PassLock {
     /// The lock, or `None` while another pass holds it.
     fn try_take(profile: &str) -> Result<Option<Self>> {
-        let dir = sync_dir()?;
-        std::fs::create_dir_all(&dir)?;
+        let path = sync_file(profile, ".lock")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(format!("{profile}.lock")))?;
+            .open(path)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
