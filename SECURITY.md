@@ -61,9 +61,17 @@ In scope: the Blackbook server and CLI, the cryptographic envelopes, the
 authentication/authorization path (mTLS + token, ACLs, K-of-N, MFA), the
 tunnel handshake, and the Docker/Postgres hardening shipped in this repo.
 
+The web console (`bbk web`) is in scope too. It must serve nothing but its
+static page without the per-launch token it prints; it must answer only
+requests that name its loopback address (or the address it was explicitly
+bound to) and come from no foreign `Origin`; it must refuse the commands its
+allow-list excludes and any local path outside its working directory; and it
+must never render data from the server as HTML. A way around any of these is
+a vulnerability. README "The web console" lists exactly what it enforces.
+
 Out of scope: issues that require a pre-compromised host or root on the machine
-running the CLI (the web console and CLI run at the launching user's trust
-level by design); the operator losing or mishandling the master-key provider
+running the CLI (the CLI, and the web console for whoever holds its token,
+run at the launching user's trust level by design); the operator losing or mishandling the master-key provider
 (keyfile / passphrase); and self-inflicted misconfiguration such as binding the
 web console or API to a public interface without a proxy.
 

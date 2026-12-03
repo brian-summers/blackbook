@@ -89,9 +89,9 @@ cleanup() {
     local rc=$?
     if [ "$failures" -gt 0 ] || [ "$rc" -ne 0 ]; then
         echo; echo "== logs"; compose logs --no-color --tail 60 2>&1 || true
-        for c in bob alice web sync; do dock logs --tail 20 "$PROJECT-$c" 2>&1 | sed "s/^/$c: /" || true; done
+        for c in bob alice web sync webui; do dock logs --tail 20 "$PROJECT-$c" 2>&1 | sed "s/^/$c: /" || true; done
     fi
-    dock rm -f "$PROJECT-bob" "$PROJECT-alice" "$PROJECT-web" "$PROJECT-sync" >/dev/null 2>&1 || true
+    dock rm -f "$PROJECT-bob" "$PROJECT-alice" "$PROJECT-web" "$PROJECT-sync" "$PROJECT-webui" >/dev/null 2>&1 || true
     compose down -v --remove-orphans >/dev/null 2>&1 || true
     dock volume ls -q --filter "name=$PROJECT-" | while read -r v; do dock volume rm "$v" >/dev/null; done
     rm -rf "$WORK"
@@ -546,6 +546,71 @@ expect "with no PATH, a plain name lands in the current directory" bbk_sh admin 
     'cd /tmp && /opt/blackbook/bin/bbk file get blob && test -s /tmp/blob'
 refuse "but never over a file that's already there" 'already exists' bbk_sh admin \
     'cd /tmp && printf old > blob && /opt/blackbook/bin/bbk file get blob'
+
+echo "== web console: launch token, Host and Origin, allow-list, local paths"
+# The console listens on all interfaces, as under the Docker wrapper; curl
+# shares its network namespace, so 127.0.0.1:8088 is the console. (This test
+# container keeps Docker's default log driver, which is how it reads the token.)
+mapfile -t A < <(cli_args alice)
+dock run -d --name "$PROJECT-webui" "${A[@]}" "$IMAGE" web --bind 0.0.0.0:8088 >/dev/null
+WEBTOK=""
+for _ in $(seq 30); do
+    WEBTOK=$(dock logs "$PROJECT-webui" 2>&1 | grep -oE '#token=[0-9a-f]{64}' | head -n 1 | cut -d= -f2) || true
+    [ -n "$WEBTOK" ] && break
+    sleep 1
+done
+expect "the console prints an address with a 256-bit launch token" test "${#WEBTOK}" -eq 64
+says "the address it prints is loopback, even bound to 0.0.0.0" 'http://127.0.0.1:8088/#token=' \
+    dock logs "$PROJECT-webui"
+web() { dock run --rm --network "container:$PROJECT-webui" "$CURL" -s --max-time 60 "$@"; }
+# webcode NAME WANT CURL-ARGS...: the HTTP status is one of WANT (a regex).
+webcode() {
+    local name=$1 want=$2 code; shift 2
+    code=$(web -o /dev/null -w '%{http_code}' "$@" || true)
+    if [[ $code =~ ^($want)$ ]]; then ok "$name ($code)"; else bad "$name (got HTTP $code)"; fi
+}
+WURL=http://127.0.0.1:8088
+WJSON='Content-Type: application/json'
+WAUTH="X-Blackbook-Console-Token: $WEBTOK"
+# webrun LINE: POST a command line to /run with the token; prints the JSON reply.
+webrun() { web -X POST -H "$WJSON" -H "$WAUTH" --data-binary "{\"line\":\"$1\"}" "$WURL/run"; }
+webcode "the page itself is served without the token" 200 "$WURL/"
+says "with a strict Content-Security-Policy" "[Cc]ontent-[Ss]ecurity-[Pp]olicy: default-src 'none'; script-src 'self'" \
+    web -D - -o /dev/null "$WURL/"
+webcode "/run without the token is refused" 401 -X POST -H "$WJSON" --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "/run with a wrong token is refused" 401 -X POST -H "$WJSON" \
+    -H "X-Blackbook-Console-Token: $(printf '0%.0s' $(seq 64))" --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "the token in a query string doesn't count" 401 -X POST -H "$WJSON" \
+    --data-binary '{"line":"whoami"}' "$WURL/run?token=$WEBTOK"
+webcode "the token in a cookie doesn't count" 401 -X POST -H "$WJSON" -H "Cookie: token=$WEBTOK" \
+    --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "the dashboard API needs the token too" 401 -X POST -H "$WJSON" --data-binary '{}' "$WURL/api/ui/secrets"
+webcode "and isn't served over GET" '404|405' -H "$WAUTH" "$WURL/api/ui/secrets"
+webcode "a rebound Host is refused, even with the token" 403 -X POST -H "$WJSON" -H "$WAUTH" \
+    -H "Host: rebind.example:8088" --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "so is the container's own name on the Docker network" 403 -X POST -H "$WJSON" -H "$WAUTH" \
+    -H "Host: $PROJECT-webui:8088" --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "a foreign Origin is refused, even with the token" 403 -X POST -H "$WJSON" -H "$WAUTH" \
+    -H "Origin: http://evil.example" --data-binary '{"line":"whoami"}' "$WURL/run"
+webcode "localhost at the bound port is fine" 200 -X POST -H "$WJSON" -H "$WAUTH" \
+    -H "Host: localhost:8088" -H "Origin: http://localhost:8088" --data-binary '{"line":"whoami"}' "$WURL/run"
+says "with the token it runs alice's commands" 'alice' webrun 'whoami'
+says "it refuses a second console hidden behind -P (the old blocklist bypass)" \
+    'refused by the web console' webrun '-P x web -b 0.0.0.0:9999'
+webcode "and no second console started" 000 "http://127.0.0.1:9999/"
+says "it refuses the API server" 'refused by the web console' webrun '--profile=x server -b 0.0.0.0:8443'
+says "it refuses tunnels" 'refused by the web console' webrun 'tunnel accept'
+says "it refuses sync --auto" 'refused by the web console' webrun 'sync --auto on'
+says "it refuses login" 'refused by the web console' webrun 'login -'
+says "it refuses reading a file outside its directory" 'refused by the web console' \
+    webrun 'file put /etc/passwd'
+says "or writing one" 'refused by the web console' webrun 'crypto keygen -o ../web-k.json'
+says "a file name without PATH is the output path, so it's checked too" 'refused by the web console' \
+    webrun 'file get ../../web-x'
+says "a profile name can't climb out of ~/.bbk/profiles" 'refused by the web console' \
+    webrun '-P ../../x ls'
+says "--help is answered without running anything" 'Usage' webrun '--help'
+dock rm -f "$PROJECT-webui" >/dev/null
 
 echo "== audit and persistence"
 says "audit log hash chain verifies" 'audit chain OK' bbk admin audit --verify

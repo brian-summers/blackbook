@@ -2,66 +2,843 @@
 //!
 //! Design goal: as little new code as possible, and automatic consistency with
 //! every future CLI change. So this does **not** re-implement any API. It serves
-//! one self-contained page and a single `POST /run` endpoint that executes
-//! *this very binary* (`std::env::current_exe()`) with the words the user typed.
-//! Every command, flag, completion, and behavior is therefore inherited from the
-//! CLI for free — add a subcommand tomorrow and it works in the web console with
-//! no changes here.
+//! one page and a `POST /run` endpoint that executes *this very binary*
+//! (`std::env::current_exe()`) with the words the user typed. Every command,
+//! flag, completion, and behavior is therefore inherited from the CLI for free.
 //!
-//! It is intentionally a thin local convenience: bind to loopback, and it runs
-//! commands as whoever launched it (same trust level as a shell). Passphrases
-//! are passed to the child via the environment, never on argv.
+//! It runs commands as whoever launched it, so it treats every request as
+//! hostile until it proves otherwise:
+//!
+//! - **Launch token.** Each launch mints 256 random bits (OS CSPRNG) and prints
+//!   them once, in the fragment of the address it shows
+//!   (`http://127.0.0.1:8088/#token=…`). Browsers never send a fragment to the
+//!   server; the page moves it into sessionStorage, strips it from the address
+//!   bar, and sends it in the `X-Blackbook-Console-Token` header. Every route
+//!   except the static page, its script and its style sheet requires it, and
+//!   it is compared in constant time. It is never accepted from a query string
+//!   or a cookie, and never logged.
+//! - **Host and Origin.** A request must name a loopback host at the bound
+//!   port (or the address the user deliberately bound), which defeats DNS
+//!   rebinding. An `Origin`, when present, must be one of the same.
+//! - **POST only** for every route that runs a command or returns data.
+//! - **An allow-list decided on clap's own parse** of the command line (`vet`):
+//!   nothing that starts a server or a long-running process, or changes the
+//!   host's exposure or the console's own credentials.
+//! - **Local paths stay in the working directory.** Every argument the CLI
+//!   reads or writes as a local path must be relative, without `..`, drive
+//!   letters, UNC prefixes or `:`, and must not lead out through a link.
+//! - **A strict Content-Security-Policy** (scripts and styles from this origin
+//!   only, no inline code, Trusted Types) on every response, and a page that
+//!   builds its DOM with `textContent`, never from HTML strings.
+//!
+//! Passphrases travel in POST bodies and reach the child via the environment,
+//! never on argv. No shell is ever invoked.
 
-use actix_web::{middleware, web, App, HttpResponse, HttpServer};
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use actix_web::http::Method;
+use actix_web::middleware::{from_fn, Next};
+use actix_web::{web, App, HttpResponse, HttpServer};
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use sha2::Sha256;
+use std::any::TypeId;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// The request header that carries the launch token.
+const TOKEN_HEADER: &str = "x-blackbook-console-token";
+
+/// Sent on every response. Scripts and styles come only from this origin (the
+/// page has no inline code or style attributes), nothing may frame the page,
+/// and Trusted Types makes any HTML-string DOM write throw.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+     frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+
+/// The static files, the only routes served without the token. They hold no
+/// data: the page asks for everything through token-bearing POSTs.
+const INDEX_HTML: &str = include_str!("webui/index.html");
+const APP_JS: &str = include_str!("webui/app.js");
+const APP_CSS: &str = include_str!("webui/app.css");
+const PUBLIC_PATHS: &[&str] = &["/", "/app.js", "/app.css", "/favicon.ico"];
 
 // ---------------------------------------------------------------------------
-// Structured dashboard API — used by the visual dashboard in index.html.
-// Each endpoint re-invokes this binary (the same way /run does) but interprets
-// the output as structured data rather than raw text.
+// Who may talk to the console
 // ---------------------------------------------------------------------------
 
-/// Run the blackbook binary with the given args + optional profile/domain/passphrases.
-/// Returns (success, stdout, stderr).
-fn run_bbk(
-    args: &[&str],
-    profile: Option<&str>,
-    domain: Option<&str>,
-    profile_pass: Option<&str>,
-    external_pass: Option<&str>,
-) -> (bool, String, String) {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => return (false, String::new(), format!("cannot locate binary: {e}")),
-    };
-    let mut cmd = Command::new(exe);
-    if let Some(p) = profile {
-        cmd.args(["-P", p]);
-    }
-    if let Some(d) = domain {
-        cmd.args(["-D", d]);
-    }
-    cmd.args(args);
-    cmd.env("BLACKBOOK_NO_PROMPT", "1");
-    if let Some(p) = profile_pass.filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_PASSPHRASE", p);
-    }
-    if let Some(p) = external_pass.filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_EXTERNAL_PASSPHRASE", p);
-    }
-    cmd.stdin(std::process::Stdio::null());
-    match cmd.output() {
-        Ok(o) => (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        ),
-        Err(e) => (false, String::new(), e.to_string()),
+/// Per-launch state shared by every request.
+struct Console {
+    /// Random per launch. The token itself isn't kept: only its HMAC under
+    /// this key, which `token_ok` recomputes for the presented value and
+    /// compares in constant time.
+    mac_key: [u8; 32],
+    token_tag: Vec<u8>,
+    /// Lowercase `host:port` values a request's Host may carry.
+    hosts: Vec<String>,
+    /// `http://host:port` values a request's Origin may carry.
+    origins: Vec<String>,
+    /// Where commands run, as launched (handed to the child)...
+    workdir: PathBuf,
+    /// ...and resolved, for the path-confinement checks.
+    real_workdir: PathBuf,
+}
+
+#[derive(Debug, PartialEq)]
+enum Denied {
+    Host,
+    Origin,
+    Token,
+}
+
+impl Denied {
+    fn response(&self) -> HttpResponse {
+        match self {
+            Denied::Host => HttpResponse::Forbidden()
+                .content_type("text/plain; charset=utf-8")
+                .body(
+                    "This console answers only at the loopback address it printed (Host refused).",
+                ),
+            Denied::Origin => HttpResponse::Forbidden()
+                .content_type("text/plain; charset=utf-8")
+                .body("Requests from other sites are refused (Origin refused)."),
+            Denied::Token => HttpResponse::Unauthorized().json(serde_json::json!({
+                "ok": false,
+                "error": "console token missing or wrong: open the address `bbk web` printed \
+                          (it ends in #token=…)",
+            })),
+        }
     }
 }
 
-#[derive(Deserialize)]
+impl Console {
+    fn new(token: &str, hosts: Vec<String>, workdir: PathBuf, real_workdir: PathBuf) -> Self {
+        use rand::RngCore;
+        let mut mac_key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut mac_key);
+        let token_tag = Self::tag(&mac_key, token.as_bytes());
+        let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
+        Console {
+            mac_key,
+            token_tag,
+            hosts,
+            origins,
+            workdir,
+            real_workdir,
+        }
+    }
+
+    /// HMAC takes any key length; were that ever to fail, the empty tag
+    /// matches nothing and every token is refused.
+    fn tag(key: &[u8], msg: &[u8]) -> Vec<u8> {
+        let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key) else {
+            return Vec::new();
+        };
+        mac.update(msg);
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    /// Constant time: the presented value is MACed and the tags compared with
+    /// `verify_slice`, so neither its length nor its content shows in timing.
+    fn token_ok(&self, presented: Option<&[u8]>) -> bool {
+        let Some(presented) = presented else {
+            return false;
+        };
+        let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(&self.mac_key) else {
+            return false;
+        };
+        mac.update(presented);
+        mac.verify_slice(&self.token_tag).is_ok()
+    }
+
+    fn host_ok(&self, host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        self.hosts.contains(&host)
+    }
+
+    /// Decide whether a request may proceed. Host first (anti-rebinding), then
+    /// Origin and Fetch metadata (cross-site), then the token unless the
+    /// request is a GET of one of the static files.
+    fn admit(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        authority: Option<&str>,
+    ) -> Result<(), Denied> {
+        // Exactly one Host header, and it must be one we answer to. An
+        // absolute-form request target carries its own authority, which then
+        // has to pass as well.
+        let mut hosts = headers.get_all(header::HOST);
+        let host = match (hosts.next(), hosts.next()) {
+            (Some(h), None) => h.to_str().map_err(|_| Denied::Host)?,
+            _ => return Err(Denied::Host),
+        };
+        if !self.host_ok(host) || authority.is_some_and(|a| !self.host_ok(a)) {
+            return Err(Denied::Host);
+        }
+
+        for origin in headers.get_all(header::ORIGIN) {
+            let origin = origin.to_str().map_err(|_| Denied::Origin)?;
+            let origin = origin.trim().to_ascii_lowercase();
+            if !self.origins.contains(&origin) {
+                return Err(Denied::Origin);
+            }
+        }
+        if let Some(site) = headers.get("sec-fetch-site") {
+            if matches!(site.to_str(), Ok("cross-site" | "same-site") | Err(_)) {
+                return Err(Denied::Origin);
+            }
+        }
+
+        if *method == Method::GET && PUBLIC_PATHS.contains(&path) {
+            return Ok(());
+        }
+        let mut tokens = headers.get_all(TOKEN_HEADER);
+        let presented = match (tokens.next(), tokens.next()) {
+            (Some(t), None) => Some(t.as_bytes()),
+            _ => None,
+        };
+        if self.token_ok(presented) {
+            Ok(())
+        } else {
+            Err(Denied::Token)
+        }
+    }
+}
+
+fn harden_headers(h: &mut HeaderMap) {
+    for (name, value) in [
+        ("content-security-policy", CSP),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        h.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+}
+
+/// Every request passes through here, unknown routes included, so a route
+/// added later is protected without having to remember to be.
+async fn guard(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse, actix_web::Error> {
+    let verdict = match req.app_data::<web::Data<Console>>() {
+        Some(c) => c.admit(
+            req.method(),
+            req.path(),
+            req.headers(),
+            req.uri().authority().map(|a| a.as_str()),
+        ),
+        None => Err(Denied::Token),
+    };
+    let mut res = match verdict {
+        Ok(()) => {
+            let http_req = req.request().clone();
+            match next.call(req).await {
+                Ok(res) => res.map_into_boxed_body(),
+                Err(e) => ServiceResponse::from_err(e, http_req),
+            }
+        }
+        Err(denied) => req.into_response(denied.response()),
+    };
+    harden_headers(res.headers_mut());
+    Ok(res)
+}
+
+/// The `host:port` values a request may name. Loopback by name and address
+/// always; the bound address too when the user bound a specific
+/// non-loopback one. A wildcard bind (`0.0.0.0`, `[::]`: the Docker wrapper)
+/// adds nothing, because a browser names the published loopback port.
+fn allowed_hosts(bind_host: &str, ports: &[u16]) -> Vec<String> {
+    let bare = bind_bare(bind_host);
+    let mut names: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "[::1]".into()];
+    if !is_wildcard(&bare) && !is_loopback(&bare) {
+        names.push(if bare.contains(':') {
+            format!("[{bare}]")
+        } else {
+            bare.clone()
+        });
+    }
+    let mut hosts = Vec::new();
+    for &port in ports {
+        for n in &names {
+            let h = format!("{n}:{port}");
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+            // Browsers leave out the default port.
+            if port == 80 && !hosts.contains(n) {
+                hosts.push(n.clone());
+            }
+        }
+    }
+    hosts
+}
+
+/// The host part of `--bind`, lowercase, without IPv6 brackets.
+fn bind_bare(bind_host: &str) -> String {
+    bind_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn is_wildcard(bare: &str) -> bool {
+    matches!(bare, "" | "0.0.0.0" | "::")
+}
+
+fn is_loopback(bare: &str) -> bool {
+    matches!(bare, "localhost" | "::1")
+        || bare
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|a| a.is_loopback())
+}
+
+/// The console's origin: the bound address, or loopback for a wildcard bind
+/// (which is how the Docker wrapper's published port is reached).
+fn console_origin(bind_host: &str, port: u16) -> String {
+    let bare = bind_bare(bind_host);
+    let host = if is_wildcard(&bare) {
+        "127.0.0.1".to_string()
+    } else if bare.contains(':') {
+        format!("[{bare}]")
+    } else {
+        bare
+    };
+    format!("http://{host}:{port}")
+}
+
+/// The address to open, the token in its fragment (browsers never send it).
+fn launch_url(bind_host: &str, port: u16, token: &str) -> String {
+    format!("{}/#token={token}", console_origin(bind_host, port))
+}
+
+/// 256 bits from the OS CSPRNG, hex-encoded.
+fn mint_token() -> Zeroizing<String> {
+    use rand::RngCore;
+    let mut b = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(b.as_mut_slice());
+    Zeroizing::new(hex::encode(b.as_slice()))
+}
+
+// ---------------------------------------------------------------------------
+// What the console may run
+// ---------------------------------------------------------------------------
+
+/// A command line the console has agreed to run. Only `vet` (and the fixed
+/// completion call) make one, so nothing reaches `spawn_bbk` unchecked.
+struct Vetted(Vec<String>);
+
+enum Vet {
+    Run(Vetted),
+    /// Answered without running anything: help, version, or a usage error,
+    /// exactly as clap renders it.
+    Reply {
+        stdout: String,
+        stderr: String,
+        code: i32,
+    },
+    Refuse(String),
+}
+
+/// Parse `argv` with the CLI's own clap definition and decide on the parsed
+/// subcommand, never on a guess at which word is the subcommand.
+fn vet(argv: &[String], real_workdir: &Path) -> Vet {
+    let mut cmd = crate::Cli::command();
+    cmd.build();
+    let words = std::iter::once("bbk".to_string()).chain(argv.iter().cloned());
+    let matches = match cmd.clone().try_get_matches_from(words) {
+        Ok(m) => m,
+        Err(e) => return clap_reply(&e),
+    };
+    let cli = match crate::Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => return clap_reply(&e),
+    };
+    // Only `server` and `health` read a database URL, and an arbitrary one is
+    // a connection to wherever the caller likes.
+    if matches.value_source("database_url") == Some(clap::parser::ValueSource::CommandLine) {
+        return Vet::Refuse("--database-url is for the server, not the console.".into());
+    }
+    if let Some(why) = refusal(&cli.command, &matches) {
+        return Vet::Refuse(why.into());
+    }
+    if let Err(e) = check_args(&cmd, &matches, &mut Vec::new(), real_workdir) {
+        return Vet::Refuse(e);
+    }
+    Vet::Run(Vetted(argv.to_vec()))
+}
+
+fn clap_reply(e: &clap::Error) -> Vet {
+    let text = e.render().to_string();
+    if e.use_stderr() {
+        Vet::Reply {
+            stdout: String::new(),
+            stderr: text,
+            code: e.exit_code(),
+        }
+    } else {
+        Vet::Reply {
+            stdout: text,
+            stderr: String::new(),
+            code: 0,
+        }
+    }
+}
+
+/// The allow-list. Every subcommand is named, so a new one fails to compile
+/// until someone decides whether the console may run it.
+///
+/// Refused, and why:
+/// - `server`, `web`, `mcp`, `tunnel …`, `sync --watch`, `get`/`file get
+///   --wait`: they start servers, listeners or processes that outlive the
+///   request (tunnels also open connections for a peer to any address);
+/// - `sync --auto …`: turns on key sending that follows every later command,
+///   from any process using the profile;
+/// - `login`, `logout`, `passphrase`, `profile rm`: add, replace, re-seal or
+///   delete the credentials the console itself runs on;
+/// - `unlock`: caches the profile key for every process on this host (the
+///   console sends the passphrase with each command instead);
+/// - `profile use`, `domain use NAME|--clear`: change which identity or
+///   domain every later `bbk` (including `bbk mcp` started without `-P`)
+///   uses; the console has its own selectors for both;
+/// - `health`, `rekey-dek`: server maintenance, which reads the database URL
+///   and master-key provider from the environment;
+/// - `__complete`: internal; `/complete` calls it with a fixed shape.
+fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
+    use crate::Commands as C;
+    use crate::{DomainCmd, FileCmd, ProfileCmd};
+    match command {
+        C::Server { .. } => Some("`server` starts the API server; run it on its own."),
+        C::Web { .. } => Some("`web` would start another console."),
+        C::Mcp { .. } => {
+            Some("`mcp` is a long-running server for AI agents; start it from your MCP client.")
+        }
+        C::Tunnel(_) => Some(
+            "`tunnel` opens listeners and connections that outlive the request; run it in a terminal.",
+        ),
+        C::Health | C::RekeyDek => Some("server maintenance isn't run from the console."),
+        C::Login { .. } | C::Logout | C::Passphrase { .. } => Some(
+            "the console doesn't change the credentials it runs on; run this in a terminal.",
+        ),
+        C::Unlock { .. } => Some(
+            "`unlock` caches your profile key for every process on this machine. The console \
+             sends the passphrase with each command instead (🔑 passphrases).",
+        ),
+        C::Profile(p) => match p {
+            ProfileCmd::Ls | ProfileCmd::Show { .. } => None,
+            ProfileCmd::Use { .. } => Some(
+                "`profile use` changes the profile every other bbk process uses; pick one with \
+                 the console's profile selector instead.",
+            ),
+            ProfileCmd::Rm { .. } => Some(
+                "the console doesn't change the credentials it runs on; run this in a terminal.",
+            ),
+        },
+        C::Domain(DomainCmd::Use { name, clear }) if name.is_some() || *clear => Some(
+            "`domain use` changes where every later command lands; pick a domain with the \
+             console's selector, or pass -D.",
+        ),
+        C::Get { wait: true, .. } | C::File(FileCmd::Get { wait: true, .. }) => Some(
+            "--wait blocks until the request is approved; run it in a terminal, or pass \
+             --request-id once it is.",
+        ),
+        C::Sync(_) => sync_refusal(m),
+        C::Complete { .. } => Some("`__complete` is internal."),
+        C::Lock
+        | C::Whoami
+        | C::Completions { .. }
+        | C::Put { .. }
+        | C::Get { .. }
+        | C::Ls { .. }
+        | C::Rm { .. }
+        | C::Rekey { .. }
+        | C::File(_)
+        | C::Key(_)
+        | C::Crypto(_)
+        | C::Share(_)
+        | C::Client(_)
+        | C::Acl(_)
+        | C::Domain(_)
+        | C::Mfa(_)
+        | C::Approve { .. }
+        | C::Requests { .. }
+        | C::Grants(_)
+        | C::Audit { .. }
+        | C::Cleanup => None,
+    }
+}
+
+/// `sync` once, `--yes`, `--dry-run` and `--to` are fine; `--watch` runs
+/// until stopped and `--auto` changes what every later command does. If the
+/// options can't be read (renamed, say), refuse.
+fn sync_refusal(m: &ArgMatches) -> Option<&'static str> {
+    const UNREADABLE: &str = "the console couldn't read sync's options, so it won't run it.";
+    let Some(s) = m.subcommand_matches("sync") else {
+        return Some(UNREADABLE);
+    };
+    let watch = match s.try_get_one::<bool>("watch") {
+        Ok(w) => w.copied().unwrap_or(false),
+        Err(_) => return Some(UNREADABLE),
+    };
+    let auto = match s.try_contains_id("auto") {
+        Ok(a) => a,
+        Err(_) => return Some(UNREADABLE),
+    };
+    if watch {
+        Some("`sync --watch` keeps running until stopped; run it in a terminal.")
+    } else if auto {
+        Some(
+            "`sync --auto` changes what every later command does; set it in a terminal \
+             (`bbk sync --auto` shows the setting).",
+        )
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local paths
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum ArgKind {
+    /// Read or written as a local file or directory.
+    LocalPath,
+    /// Names a saved profile: `~/.bbk/profiles/<name>.json`.
+    ProfileName,
+    Other,
+}
+
+/// Arguments typed `String` whose value the CLI nevertheless opens as a local
+/// path, as (subcommand path, arg id). Arguments typed `PathBuf` are found
+/// from their type and need no entry; `tests::every_string_argument_is_classified`
+/// fails when a new `String` argument appears without being placed here or
+/// declared not to be a path.
+const STRING_PATHS: &[(&str, &str)] = &[
+    ("login", "bundle"),
+    // "base64/hex, or a PEM / JWK / keygen file"
+    ("crypto verify", "public_key"),
+    ("crypto token verify", "public_key"),
+];
+
+/// Arguments that name a saved profile. `""` is the root (the global `-P`).
+const PROFILE_NAMES: &[(&str, &str)] = &[
+    ("", "profile"),
+    ("profile use", "name"),
+    ("profile show", "name"),
+    ("profile rm", "name"),
+];
+
+/// (subcommand, arg, unless): `arg` becomes the local output path when
+/// `unless` is absent. `file get NAME` with no PATH writes to `./NAME`.
+const OUTPUT_DEFAULTS_TO: &[(&str, &str, &str)] = &[("file get", "name", "path")];
+
+fn classify(cmd_path: &str, arg: &clap::Arg) -> ArgKind {
+    if arg.get_value_parser().type_id() == TypeId::of::<PathBuf>() {
+        return ArgKind::LocalPath;
+    }
+    // A global argument is copied into every subcommand; it is listed once,
+    // under the root.
+    let key = (
+        if arg.is_global_set() { "" } else { cmd_path },
+        arg.get_id().as_str(),
+    );
+    if STRING_PATHS.contains(&key) {
+        ArgKind::LocalPath
+    } else if PROFILE_NAMES.contains(&key) {
+        ArgKind::ProfileName
+    } else {
+        ArgKind::Other
+    }
+}
+
+/// Check every path and profile-name value along the parsed subcommand chain.
+fn check_args(
+    cmd: &clap::Command,
+    m: &ArgMatches,
+    chain: &mut Vec<String>,
+    root: &Path,
+) -> Result<(), String> {
+    let here = chain.join(" ");
+    for arg in cmd.get_arguments() {
+        let kind = classify(&here, arg);
+        if kind == ArgKind::Other {
+            continue;
+        }
+        for v in raw_values(m, arg.get_id().as_str())? {
+            let checked = match kind {
+                ArgKind::LocalPath => confine_path(v, root),
+                ArgKind::ProfileName => check_profile_name(v),
+                ArgKind::Other => Ok(()),
+            };
+            checked.map_err(|e| format!("{}: {e}", arg_label(arg)))?;
+        }
+    }
+    for &(at, id, unless) in OUTPUT_DEFAULTS_TO {
+        if at == here && raw_values(m, unless)?.is_empty() {
+            for v in raw_values(m, id)? {
+                confine_path(v, root).map_err(|e| {
+                    format!("{e} (with no PATH, `{at}` writes to NAME; give a relative PATH)")
+                })?;
+            }
+        }
+    }
+    if let Some((name, sub_m)) = m.subcommand() {
+        let sub = cmd
+            .find_subcommand(name)
+            .ok_or_else(|| format!("unknown subcommand `{name}`"))?;
+        chain.push(name.to_string());
+        check_args(sub, sub_m, chain, root)?;
+    }
+    Ok(())
+}
+
+fn raw_values<'a>(m: &'a ArgMatches, id: &str) -> Result<Vec<&'a OsStr>, String> {
+    m.try_get_raw(id)
+        .map(|v| v.map(|v| v.collect()).unwrap_or_default())
+        .map_err(|e| format!("couldn't read `{id}`: {e}"))
+}
+
+fn arg_label(arg: &clap::Arg) -> String {
+    match arg.get_long() {
+        Some(l) => format!("--{l}"),
+        None => format!("<{}>", arg.get_id().as_str().to_uppercase()),
+    }
+}
+
+/// A local path the console lets a command read or write: relative to its
+/// working directory and staying inside it. `-` (stdin/stdout) is fine.
+fn confine_path(raw: &OsStr, real_workdir: &Path) -> Result<(), String> {
+    let s = raw.to_str().ok_or("the path isn't valid UTF-8")?;
+    if s == "-" {
+        return Ok(());
+    }
+    lexical_check(s, cfg!(windows)).map_err(|why| {
+        format!(
+            "`{s}` {why}. The console reads and writes files only under its working directory \
+             ({}); give a relative path without `..`.",
+            shown_dir(real_workdir)
+        )
+    })?;
+    within(s, real_workdir).map_err(|why| format!("`{s}` {why}"))
+}
+
+/// The checks that need no filesystem: no absolute, rooted, UNC or
+/// drive-letter path, no `..` (nor the dot-and-space forms Windows trims to
+/// it), no `:` (drive letters, URLs, NTFS streams), no control characters,
+/// and on Windows no device names.
+fn lexical_check(s: &str, windows: bool) -> Result<(), &'static str> {
+    if s.is_empty() {
+        return Err("is empty");
+    }
+    if s.chars().any(char::is_control) {
+        return Err("contains control characters");
+    }
+    if s.contains(':') {
+        return Err("contains `:` (a drive letter, URL or stream)");
+    }
+    if s.starts_with(['/', '\\']) {
+        return Err("is absolute");
+    }
+    for part in s.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part.trim_end_matches(['.', ' ']).is_empty() {
+            return Err("climbs out with `..`");
+        }
+        if windows && is_windows_device(part) {
+            return Err("names a Windows device");
+        }
+    }
+    Ok(())
+}
+
+/// `CON`, `NUL`, `COM1`, `LPT¹`, `CONIN$`… with or without an extension.
+fn is_windows_device(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    let rest: String = chars.collect();
+    (head == "COM" || head == "LPT")
+        && matches!(
+            rest.as_str(),
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+}
+
+/// Best effort against links: the deepest part of the path that exists now
+/// must resolve inside the working directory. (A link swapped in after this
+/// check isn't caught; making one needs write access to the directory.)
+fn within(rel: &str, real_workdir: &Path) -> Result<(), String> {
+    // Component by component, split the way this OS splits (a resolved
+    // Windows path is in `\\?\` verbatim form, which doesn't split on `/`),
+    // dropping the trailing dots and spaces Windows ignores.
+    let mut probe = real_workdir.to_path_buf();
+    for part in rel.split(std::path::is_separator) {
+        let part = if cfg!(windows) {
+            part.trim_end_matches(['.', ' '])
+        } else {
+            part
+        };
+        if !part.is_empty() && part != "." {
+            probe.push(part);
+        }
+    }
+    while probe.symlink_metadata().is_err() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let real = probe
+        .canonicalize()
+        .map_err(|e| format!("can't be resolved ({e})"))?;
+    if real.starts_with(real_workdir) {
+        Ok(())
+    } else {
+        Err("leads outside the console's working directory through a link".into())
+    }
+}
+
+/// The working directory as people write it (without Windows' `\\?\`).
+fn shown_dir(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s,
+    }
+}
+
+/// A profile name becomes a file name under `~/.bbk/profiles`, so it must be
+/// one plain component.
+fn check_profile_name(raw: &OsStr) -> Result<(), String> {
+    let s = raw.to_str().ok_or("the profile name isn't valid UTF-8")?;
+    if s.is_empty()
+        || s.contains("..")
+        || s.chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+        || s.trim_end_matches(['.', ' ']).is_empty()
+    {
+        return Err(format!("`{s}` isn't a profile name"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Running the CLI
+// ---------------------------------------------------------------------------
+
+/// Run the binary with vetted args and optional passphrases (via env, never
+/// argv), in the console's working directory, off the async workers.
+async fn spawn_bbk(
+    console: &Console,
+    argv: Vetted,
+    profile_pass: Option<String>,
+    external_pass: Option<String>,
+) -> Result<std::process::Output, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate the bbk binary: {e}"))?;
+    let dir = console.workdir.clone();
+    let profile_pass = profile_pass.map(Zeroizing::new);
+    let external_pass = external_pass.map(Zeroizing::new);
+    web::block(move || {
+        let mut cmd = Command::new(exe);
+        cmd.args(&argv.0).current_dir(dir);
+        // Forbid interactive passphrase prompts: a child that tried to prompt
+        // would grab the terminal `bbk web` runs in and hang the request
+        // (rpassword reads the console directly, so closing stdin isn't
+        // enough). With this set, the passphrase sites return a clear error
+        // the UI turns into a "set your passphrase" prompt instead.
+        cmd.env("BLACKBOOK_NO_PROMPT", "1");
+        // Empty → unset, so the child falls through to its own env/agent logic.
+        if let Some(p) = profile_pass.as_deref().filter(|s| !s.is_empty()) {
+            cmd.env("BLACKBOOK_PASSPHRASE", p.as_str());
+        }
+        if let Some(p) = external_pass.as_deref().filter(|s| !s.is_empty()) {
+            cmd.env("BLACKBOOK_EXTERNAL_PASSPHRASE", p.as_str());
+        }
+        cmd.stdin(Stdio::null());
+        cmd.output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("failed to run: {e}"))
+}
+
+/// Vet then run, for the dashboard routes: (ok, stdout, stderr).
+async fn run_checked(
+    console: &Console,
+    argv: Vec<String>,
+    profile_pass: Option<String>,
+    external_pass: Option<String>,
+) -> (bool, String, String) {
+    match vet(&argv, &console.real_workdir) {
+        Vet::Run(v) => match spawn_bbk(console, v, profile_pass, external_pass).await {
+            Ok(o) => (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            ),
+            Err(e) => (false, String::new(), e),
+        },
+        Vet::Reply {
+            stdout,
+            stderr,
+            code,
+        } => (code == 0, stdout, stderr),
+        Vet::Refuse(why) => (
+            false,
+            String::new(),
+            format!("refused by the web console: {why}"),
+        ),
+    }
+}
+
+/// `--profile=P --domain=D` (the `=` form, so a value can't be read as a flag).
+fn ctx_args(profile: Option<&str>, domain: Option<&str>) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(p) = profile.filter(|s| !s.is_empty()) {
+        v.push(format!("--profile={p}"));
+    }
+    if let Some(d) = domain.filter(|s| !s.is_empty()) {
+        v.push(format!("--domain={d}"));
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Structured dashboard API — used by the visual dashboard. Each endpoint
+// re-invokes this binary (through the same `vet` as /run) and interprets the
+// output as structured data. All are POST; passphrases ride in the body.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
 struct UiCtx {
     #[serde(default)]
     profile: Option<String>,
@@ -71,9 +848,9 @@ struct UiCtx {
     passphrase: Option<String>,
 }
 
-/// GET /api/ui/profiles — list saved profiles + which is active.
-async fn ui_profiles() -> HttpResponse {
-    let (_, out, _) = run_bbk(&["profile", "ls"], None, None, None, None);
+/// POST /api/ui/profiles — list saved profiles + which is active.
+async fn ui_profiles(console: web::Data<Console>) -> HttpResponse {
+    let (_, out, _) = run_checked(&console, vec!["profile".into(), "ls".into()], None, None).await;
     let mut profiles: Vec<String> = Vec::new();
     let mut active: Option<String> = None;
     for raw in out.lines() {
@@ -92,15 +869,12 @@ async fn ui_profiles() -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({ "profiles": profiles, "active": active }))
 }
 
-/// GET /api/ui/domains — list domain names visible to a given profile.
-async fn ui_domains(ctx: web::Query<UiCtx>) -> HttpResponse {
-    let (ok, out, err) = run_bbk(
-        &["domain", "ls"],
-        ctx.profile.as_deref(),
-        None,
-        ctx.passphrase.as_deref(),
-        None,
-    );
+/// POST /api/ui/domains — list domain names visible to a given profile.
+async fn ui_domains(console: web::Data<Console>, ctx: web::Json<UiCtx>) -> HttpResponse {
+    let ctx = ctx.into_inner();
+    let mut argv = ctx_args(ctx.profile.as_deref(), None);
+    argv.extend(["domain".into(), "ls".into()]);
+    let (ok, out, err) = run_checked(&console, argv, ctx.passphrase, None).await;
     if !ok {
         return HttpResponse::Ok()
             .json(serde_json::json!({ "ok": false, "error": err, "domains": [] }));
@@ -122,15 +896,12 @@ async fn ui_domains(ctx: web::Query<UiCtx>) -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({ "ok": true, "domains": domains }))
 }
 
-/// GET /api/ui/secrets — list secrets as JSON (calls `ls --json`).
-async fn ui_secrets(ctx: web::Query<UiCtx>) -> HttpResponse {
-    let (ok, out, err) = run_bbk(
-        &["ls", "--json"],
-        ctx.profile.as_deref(),
-        ctx.domain.as_deref(),
-        ctx.passphrase.as_deref(),
-        None,
-    );
+/// POST /api/ui/secrets — list secrets as JSON (calls `ls --json`).
+async fn ui_secrets(console: web::Data<Console>, ctx: web::Json<UiCtx>) -> HttpResponse {
+    let ctx = ctx.into_inner();
+    let mut argv = ctx_args(ctx.profile.as_deref(), ctx.domain.as_deref());
+    argv.extend(["ls".into(), "--json".into()]);
+    let (ok, out, err) = run_checked(&console, argv, ctx.passphrase, None).await;
     if !ok {
         return HttpResponse::Ok().json(serde_json::json!({ "ok": false, "error": err }));
     }
@@ -139,15 +910,12 @@ async fn ui_secrets(ctx: web::Query<UiCtx>) -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({ "ok": true, "data": data }))
 }
 
-/// GET /api/ui/files — list files as JSON (calls `file ls --json`).
-async fn ui_files(ctx: web::Query<UiCtx>) -> HttpResponse {
-    let (ok, out, err) = run_bbk(
-        &["file", "ls", "--json"],
-        ctx.profile.as_deref(),
-        ctx.domain.as_deref(),
-        ctx.passphrase.as_deref(),
-        None,
-    );
+/// POST /api/ui/files — list files as JSON (calls `file ls --json`).
+async fn ui_files(console: web::Data<Console>, ctx: web::Json<UiCtx>) -> HttpResponse {
+    let ctx = ctx.into_inner();
+    let mut argv = ctx_args(ctx.profile.as_deref(), ctx.domain.as_deref());
+    argv.extend(["file".into(), "ls".into(), "--json".into()]);
+    let (ok, out, err) = run_checked(&console, argv, ctx.passphrase, None).await;
     if !ok {
         return HttpResponse::Ok().json(serde_json::json!({ "ok": false, "error": err }));
     }
@@ -156,12 +924,11 @@ async fn ui_files(ctx: web::Query<UiCtx>) -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({ "ok": true, "data": data }))
 }
 
-/// GET /api/ui/commands — the full command catalog, walked from the live clap
+/// POST /api/ui/commands — the full command catalog, walked from the live clap
 /// command tree (the same `Cli::command()` the shell completion uses), so the
 /// palette can never drift from the real CLI surface. Returns one entry per
 /// non-hidden (sub)command with its path + one-line description.
 async fn ui_commands() -> HttpResponse {
-    use clap::CommandFactory;
     let root = crate::Cli::command();
     let mut out: Vec<serde_json::Value> = Vec::new();
     walk_commands(&root, &[], &mut out);
@@ -225,59 +992,34 @@ struct RevealReq {
 }
 
 /// POST /api/ui/reveal — read one secret value via `get NAME`.
-async fn ui_reveal(req: web::Json<RevealReq>) -> HttpResponse {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            return HttpResponse::Ok()
-                .json(serde_json::json!({ "ok": false, "error": e.to_string() }))
-        }
-    };
-    let mut cmd = Command::new(exe);
-    // Global flags come before the subcommand.
-    if let Some(p) = req.profile.as_deref() {
-        cmd.args(["-P", p]);
+async fn ui_reveal(console: web::Data<Console>, req: web::Json<RevealReq>) -> HttpResponse {
+    let req = req.into_inner();
+    let mut argv = ctx_args(req.profile.as_deref(), req.domain.as_deref());
+    if let Some(m) = req.mfa.as_deref().filter(|s| !s.is_empty()) {
+        argv.push(format!("--mfa={m}"));
     }
-    if let Some(d) = req.domain.as_deref() {
-        cmd.args(["-D", d]);
+    argv.push("get".into());
+    if let Some(rid) = req.request_id.as_deref().filter(|s| !s.is_empty()) {
+        argv.push(format!("--request-id={rid}"));
     }
-    if let Some(m) = req.mfa.as_deref() {
-        cmd.args(["-m", m]);
-    }
-    cmd.arg("get").arg(req.name.as_str());
-    if let Some(rid) = req.request_id.as_deref() {
-        cmd.args(["-r", rid]);
-    }
-    cmd.env("BLACKBOOK_NO_PROMPT", "1");
-    if let Some(p) = req.passphrase.as_deref().filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_PASSPHRASE", p);
-    }
-    if let Some(p) = req.external_passphrase.as_deref().filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_EXTERNAL_PASSPHRASE", p);
-    }
-    cmd.stdin(std::process::Stdio::null());
-    match cmd.output() {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
-            HttpResponse::Ok().json(serde_json::json!({
-                "ok": o.status.success(),
-                "value": stdout.trim_end_matches('\n'),
-                "stderr": stderr,
-            }))
-        }
-        Err(e) => {
-            HttpResponse::Ok().json(serde_json::json!({ "ok": false, "error": e.to_string() }))
-        }
-    }
+    // `--` so a name that starts with `-` stays a name.
+    argv.extend(["--".into(), req.name]);
+    let (ok, stdout, stderr) =
+        run_checked(&console, argv, req.passphrase, req.external_passphrase).await;
+    HttpResponse::Ok().json(serde_json::json!({
+        "ok": ok,
+        "value": stdout.trim_end_matches('\n'),
+        "stderr": stderr,
+    }))
 }
 
-/// The embedded single-page app. One file, no build step, no external assets.
-const INDEX_HTML: &str = include_str!("webui/index.html");
+// ---------------------------------------------------------------------------
+// The terminal view
+// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct RunRequest {
-    /// The full command line the user typed (without a leading "blackbook").
+    /// The full command line the user typed (without a leading "bbk").
     line: String,
     /// Optional passphrases, passed to the child via env so they never hit argv
     /// or the process list. `profile` → $BLACKBOOK_PASSPHRASE (unlock),
@@ -294,6 +1036,17 @@ struct RunResponse {
     code: i32,
     stdout: String,
     stderr: String,
+}
+
+impl RunResponse {
+    fn failed(stderr: String) -> Self {
+        RunResponse {
+            ok: false,
+            code: -1,
+            stdout: String::new(),
+            stderr,
+        }
+    }
 }
 
 /// Split a command line into argv the way a POSIX-ish shell would, honoring
@@ -346,44 +1099,12 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Subcommands the web console must never spawn: long-running servers (would
-/// hang the request / recurse) and anything that opens an interactive prompt
-/// the browser can't answer. Everything else is fair game.
-fn is_blocked(argv: &[String]) -> Option<&'static str> {
-    // Find the first non-global-flag token = the subcommand.
-    let sub = argv
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(|s| s.as_str());
-    match sub {
-        Some("server") => {
-            Some("`server` runs the API daemon — start it separately, not from the web console.")
-        }
-        Some("web") => Some("`web` would start another console (no nesting)."),
-        Some("__complete") => None, // used by the completion endpoint, but harmless directly
-        _ => None,
-    }
-}
-
-async fn index() -> HttpResponse {
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(INDEX_HTML)
-}
-
-/// Run a blackbook command by re-invoking this binary. The heart of the reuse:
-/// the web console is a thin shell over the exact same CLI.
-async fn run(req: web::Json<RunRequest>) -> HttpResponse {
+/// POST /run — run a vetted blackbook command by re-invoking this binary.
+async fn run(console: web::Data<Console>, req: web::Json<RunRequest>) -> HttpResponse {
+    let req = req.into_inner();
     let argv = match tokenize(&req.line) {
         Ok(v) => v,
-        Err(e) => {
-            return HttpResponse::Ok().json(RunResponse {
-                ok: false,
-                code: -1,
-                stdout: String::new(),
-                stderr: format!("parse error: {e}"),
-            })
-        }
+        Err(e) => return HttpResponse::Ok().json(RunResponse::failed(format!("parse error: {e}"))),
     };
     if argv.is_empty() {
         return HttpResponse::Ok().json(RunResponse {
@@ -393,59 +1114,41 @@ async fn run(req: web::Json<RunRequest>) -> HttpResponse {
             stderr: String::new(),
         });
     }
-    if let Some(reason) = is_blocked(&argv) {
-        return HttpResponse::Ok().json(RunResponse {
-            ok: false,
-            code: -1,
-            stdout: String::new(),
-            stderr: reason.into(),
-        });
-    }
-
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
+    let vetted = match vet(&argv, &console.real_workdir) {
+        Vet::Run(v) => v,
+        Vet::Reply {
+            stdout,
+            stderr,
+            code,
+        } => {
             return HttpResponse::Ok().json(RunResponse {
-                ok: false,
-                code: -1,
-                stdout: String::new(),
-                stderr: format!("cannot locate blackbook binary: {e}"),
-            })
+                ok: code == 0,
+                code,
+                stdout,
+                stderr,
+            });
+        }
+        Vet::Refuse(why) => {
+            return HttpResponse::Ok().json(RunResponse::failed(format!(
+                "refused by the web console: {why}"
+            )));
         }
     };
-
-    let mut cmd = Command::new(exe);
-    cmd.args(&argv);
-    // Forbid interactive passphrase prompts: a child that tried to prompt would
-    // grab the terminal `blackbook web` runs in and hang the HTTP request
-    // forever (rpassword reads the console directly, so closing stdin isn't
-    // enough). With this set, the passphrase sites return a clear error the UI
-    // turns into a "set your passphrase" prompt instead.
-    cmd.env("BLACKBOOK_NO_PROMPT", "1");
-    // Passphrases via env (never argv / process list). Empty → unset so the
-    // child falls through to its own env/agent logic unchanged.
-    if let Some(p) = req.profile_passphrase.as_deref().filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_PASSPHRASE", p);
-    }
-    if let Some(p) = req.external_passphrase.as_deref().filter(|s| !s.is_empty()) {
-        cmd.env("BLACKBOOK_EXTERNAL_PASSPHRASE", p);
-    }
-    // Belt and suspenders: also close stdin.
-    cmd.stdin(std::process::Stdio::null());
-
-    match cmd.output() {
+    match spawn_bbk(
+        &console,
+        vetted,
+        req.profile_passphrase,
+        req.external_passphrase,
+    )
+    .await
+    {
         Ok(o) => HttpResponse::Ok().json(RunResponse {
             ok: o.status.success(),
             code: o.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
         }),
-        Err(e) => HttpResponse::Ok().json(RunResponse {
-            ok: false,
-            code: -1,
-            stdout: String::new(),
-            stderr: format!("failed to run: {e}"),
-        }),
+        Err(e) => HttpResponse::Ok().json(RunResponse::failed(e)),
     }
 }
 
@@ -459,27 +1162,19 @@ struct CompleteResponse {
     candidates: Vec<String>,
 }
 
-/// Tab-completion: reuse the CLI's own `__complete` brain so suggestions can
-/// never drift from the real command surface.
-async fn complete(req: web::Json<CompleteRequest>) -> HttpResponse {
-    let mut argv = vec!["bbk".to_string()];
-    match tokenize(&req.line) {
-        Ok(v) => argv.extend(v),
-        Err(_) => {}
+/// POST /complete — tab-completion: reuse the CLI's own `__complete` brain so
+/// suggestions can never drift from the real command surface. It reads only
+/// local names and makes no network calls; the words go after `--`.
+async fn complete(console: web::Data<Console>, req: web::Json<CompleteRequest>) -> HttpResponse {
+    let mut words = vec!["__complete".to_string(), "--".into(), "bbk".into()];
+    if let Ok(v) = tokenize(&req.line) {
+        words.extend(v);
     }
     // If the line ends in whitespace, the user is starting a new word.
     if req.line.ends_with(char::is_whitespace) || req.line.is_empty() {
-        argv.push(String::new());
+        words.push(String::new());
     }
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => return HttpResponse::Ok().json(CompleteResponse { candidates: vec![] }),
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg("__complete").arg("--").args(&argv);
-    cmd.env("BLACKBOOK_NO_PROMPT", "1");
-    cmd.stdin(std::process::Stdio::null());
-    let candidates = match cmd.output() {
+    let candidates = match spawn_bbk(&console, Vetted(words), None, None).await {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
             .lines()
             .map(|s| s.to_string())
@@ -490,28 +1185,899 @@ async fn complete(req: web::Json<CompleteRequest>) -> HttpResponse {
     HttpResponse::Ok().json(CompleteResponse { candidates })
 }
 
-/// Launch the web console. Plain HTTP on loopback by default — it's a local
-/// convenience that drives the local CLI, so it carries the user's own
-/// credentials/profiles exactly as a terminal would.
+// ---------------------------------------------------------------------------
+// Static files and launch
+// ---------------------------------------------------------------------------
+
+async fn index() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(INDEX_HTML)
+}
+
+async fn app_js() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/javascript; charset=utf-8")
+        .body(APP_JS)
+}
+
+async fn app_css() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/css; charset=utf-8")
+        .body(APP_CSS)
+}
+
+async fn favicon() -> HttpResponse {
+    HttpResponse::NoContent().finish()
+}
+
+/// Launch the web console. Plain HTTP, loopback by default. It drives the
+/// local CLI with the user's own profiles, so only a request that names the
+/// address it printed and carries this launch's token gets anywhere.
 pub async fn run_web(bind: &str) -> std::io::Result<()> {
-    log::info!("Blackbook web console on http://{bind}  (drives the local CLI)");
-    println!("\n  🕮  Blackbook web console → http://{bind}\n");
-    let bind = bind.to_string();
-    HttpServer::new(|| {
+    use std::net::ToSocketAddrs;
+
+    let workdir = std::env::current_dir()?;
+    let real_workdir = workdir.canonicalize()?;
+
+    // Bind every address the name resolves to, as actix's own `bind` does,
+    // so the allowed hosts can name the ports actually bound.
+    let mut listeners = Vec::new();
+    let mut last_err = None;
+    for addr in bind.to_socket_addrs()? {
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => listeners.push(l),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if listeners.is_empty() {
+        return Err(last_err.unwrap_or_else(|| std::io::Error::other("nothing to bind")));
+    }
+    let mut ports: Vec<u16> = Vec::new();
+    for l in &listeners {
+        let p = l.local_addr()?.port();
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    let bind_host = bind.rsplit_once(':').map_or(bind, |(h, _)| h);
+
+    let token = mint_token();
+    let console = web::Data::new(Console::new(
+        &token,
+        allowed_hosts(bind_host, &ports),
+        workdir,
+        real_workdir,
+    ));
+
+    // The log line names the address only, never the token.
+    log::info!(
+        "Blackbook web console on {} (drives the local CLI)",
+        console_origin(bind_host, ports[0])
+    );
+    let bare = bind_bare(bind_host);
+    if !is_wildcard(&bare) && !is_loopback(&bare) {
+        eprintln!(
+            "warning: the console is plain HTTP; on {bind} its token and your passphrases \
+             cross the network unencrypted."
+        );
+    }
+    // The token goes to this terminal and nowhere else.
+    println!(
+        "\n  🕮  Blackbook web console → {}\n     \
+         The part after # is this launch's key: open that exact address, and keep it to \
+         yourself.\n",
+        launch_url(bind_host, ports[0], &token)
+    );
+    drop(token);
+
+    let mut server = HttpServer::new(move || {
         App::new()
-            .wrap(middleware::Compress::default())
+            .app_data(console.clone())
+            .wrap(from_fn(guard))
             .route("/", web::get().to(index))
+            .route("/app.js", web::get().to(app_js))
+            .route("/app.css", web::get().to(app_css))
+            .route("/favicon.ico", web::get().to(favicon))
             .route("/run", web::post().to(run))
             .route("/complete", web::post().to(complete))
             // Dashboard structured API
-            .route("/api/ui/profiles", web::get().to(ui_profiles))
-            .route("/api/ui/domains", web::get().to(ui_domains))
-            .route("/api/ui/secrets", web::get().to(ui_secrets))
-            .route("/api/ui/files", web::get().to(ui_files))
-            .route("/api/ui/commands", web::get().to(ui_commands))
+            .route("/api/ui/profiles", web::post().to(ui_profiles))
+            .route("/api/ui/domains", web::post().to(ui_domains))
+            .route("/api/ui/secrets", web::post().to(ui_secrets))
+            .route("/api/ui/files", web::post().to(ui_files))
+            .route("/api/ui/commands", web::post().to(ui_commands))
             .route("/api/ui/reveal", web::post().to(ui_reveal))
     })
-    .bind(&bind)?
-    .run()
-    .await
+    // HTTP/1.1 only: a browser never speaks cleartext HTTP/2, and HTTP/1.1
+    // always carries the Host header the rebinding check reads.
+    .auto_h2c(false);
+    for l in listeners {
+        server = server.listen(l)?;
+    }
+    server.run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::http::header::HeaderValue;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn console(bind_host: &str) -> Console {
+        let dir = std::env::temp_dir();
+        let real = dir.canonicalize().unwrap();
+        Console::new(TOKEN, allowed_hosts(bind_host, &[8088]), dir, real)
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn post_run(c: &Console, pairs: &[(&str, &str)]) -> Result<(), Denied> {
+        c.admit(&Method::POST, "/run", &headers(pairs), None)
+    }
+
+    // ---- token ----------------------------------------------------------
+
+    #[test]
+    fn token_must_match_exactly() {
+        let c = console("127.0.0.1");
+        assert!(c.token_ok(Some(TOKEN.as_bytes())));
+        assert!(!c.token_ok(None));
+        assert!(!c.token_ok(Some(b"")));
+        assert!(!c.token_ok(Some(&TOKEN.as_bytes()[..63])));
+        assert!(!c.token_ok(Some(format!("{TOKEN}0").as_bytes())));
+        assert!(!c.token_ok(Some(TOKEN.to_uppercase().as_bytes())));
+        assert!(!c.token_ok(Some(format!("Bearer {TOKEN}").as_bytes())));
+    }
+
+    #[test]
+    fn minted_tokens_are_256_bit_hex_and_differ() {
+        let a = mint_token();
+        let b = mint_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn every_route_but_the_static_files_needs_the_token() {
+        let c = console("127.0.0.1");
+        let host = ("host", "127.0.0.1:8088");
+        let ok = [host, (TOKEN_HEADER, TOKEN)];
+        for path in [
+            "/run",
+            "/complete",
+            "/api/ui/profiles",
+            "/api/ui/domains",
+            "/api/ui/secrets",
+            "/api/ui/files",
+            "/api/ui/commands",
+            "/api/ui/reveal",
+            "/anything-else",
+        ] {
+            let h = headers(&[host]);
+            assert_eq!(c.admit(&Method::POST, path, &h, None), Err(Denied::Token));
+            assert_eq!(c.admit(&Method::GET, path, &h, None), Err(Denied::Token));
+            assert_eq!(c.admit(&Method::POST, path, &headers(&ok), None), Ok(()));
+        }
+        for path in PUBLIC_PATHS {
+            assert_eq!(c.admit(&Method::GET, path, &headers(&[host]), None), Ok(()));
+            // Only a GET of them is free.
+            assert_eq!(
+                c.admit(&Method::POST, path, &headers(&[host]), None),
+                Err(Denied::Token)
+            );
+        }
+        // Wrong, duplicated, or in a cookie or query string: no.
+        assert_eq!(
+            post_run(&c, &[host, (TOKEN_HEADER, "nope")]),
+            Err(Denied::Token)
+        );
+        assert_eq!(
+            post_run(&c, &[host, (TOKEN_HEADER, TOKEN), (TOKEN_HEADER, TOKEN)]),
+            Err(Denied::Token)
+        );
+        let cookie = format!("token={TOKEN}");
+        assert_eq!(
+            post_run(&c, &[host, ("cookie", cookie.as_str())]),
+            Err(Denied::Token)
+        );
+        assert_eq!(
+            c.admit(
+                &Method::POST,
+                &format!("/run?token={TOKEN}"),
+                &headers(&[host]),
+                None
+            ),
+            Err(Denied::Token)
+        );
+    }
+
+    // ---- Host / Origin ---------------------------------------------------
+
+    #[test]
+    fn host_must_be_loopback_at_the_bound_port() {
+        let c = console("127.0.0.1");
+        let tok = (TOKEN_HEADER, TOKEN);
+        for good in [
+            "127.0.0.1:8088",
+            "localhost:8088",
+            "LOCALHOST:8088",
+            "[::1]:8088",
+        ] {
+            assert_eq!(post_run(&c, &[("host", good), tok]), Ok(()), "{good}");
+        }
+        for bad in [
+            "evil.example:8088",
+            "127.0.0.1.nip.io:8088",
+            "127.0.0.1:9999",
+            "127.0.0.1",
+            "localhost",
+            "0.0.0.0:8088",
+            "blackbook-web:8088",
+            "",
+        ] {
+            assert_eq!(
+                post_run(&c, &[("host", bad), tok]),
+                Err(Denied::Host),
+                "{bad}"
+            );
+        }
+        // Missing, or two of them.
+        assert_eq!(post_run(&c, &[tok]), Err(Denied::Host));
+        assert_eq!(
+            post_run(
+                &c,
+                &[("host", "127.0.0.1:8088"), ("host", "evil:8088"), tok]
+            ),
+            Err(Denied::Host)
+        );
+        // An absolute-form target's authority must pass too.
+        assert_eq!(
+            c.admit(
+                &Method::POST,
+                "/run",
+                &headers(&[("host", "127.0.0.1:8088"), tok]),
+                Some("evil.example:8088")
+            ),
+            Err(Denied::Host)
+        );
+        // The static page is checked as well.
+        assert_eq!(
+            c.admit(
+                &Method::GET,
+                "/",
+                &headers(&[("host", "evil.example:8088")]),
+                None
+            ),
+            Err(Denied::Host)
+        );
+    }
+
+    #[test]
+    fn allowed_hosts_follow_the_bind_address() {
+        // Wildcard (the Docker wrapper): loopback names only.
+        let wild = allowed_hosts("0.0.0.0", &[8088]);
+        assert!(wild.contains(&"127.0.0.1:8088".to_string()));
+        assert!(!wild.iter().any(|h| h.starts_with("0.0.0.0")));
+        assert_eq!(wild, allowed_hosts("[::]", &[8088]));
+        // A deliberate non-loopback bind adds that address.
+        assert!(allowed_hosts("192.168.1.5", &[8088]).contains(&"192.168.1.5:8088".to_string()));
+        assert!(allowed_hosts("[fe80::1]", &[9000]).contains(&"[fe80::1]:9000".to_string()));
+        assert!(allowed_hosts("MyHost.lan", &[8088]).contains(&"myhost.lan:8088".to_string()));
+        // Port 80: browsers omit it.
+        assert!(allowed_hosts("127.0.0.1", &[80]).contains(&"localhost".to_string()));
+        assert!(!allowed_hosts("127.0.0.1", &[8088]).contains(&"localhost".to_string()));
+
+        let c = console("192.168.1.5");
+        assert_eq!(
+            post_run(&c, &[("host", "192.168.1.5:8088"), (TOKEN_HEADER, TOKEN)]),
+            Ok(())
+        );
+        assert_eq!(
+            post_run(
+                &c,
+                &[
+                    ("host", "192.168.1.5:8088"),
+                    ("origin", "http://192.168.1.5:8088"),
+                    (TOKEN_HEADER, TOKEN)
+                ]
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn launch_url_names_a_reachable_loopback_address() {
+        assert_eq!(
+            launch_url("0.0.0.0", 8088, "t"),
+            "http://127.0.0.1:8088/#token=t"
+        );
+        assert_eq!(launch_url("[::1]", 8088, "t"), "http://[::1]:8088/#token=t");
+        assert_eq!(
+            launch_url("localhost", 8088, "t"),
+            "http://localhost:8088/#token=t"
+        );
+    }
+
+    #[test]
+    fn a_foreign_origin_is_refused() {
+        let c = console("127.0.0.1");
+        let base = [("host", "127.0.0.1:8088"), (TOKEN_HEADER, TOKEN)];
+        let with = |extra: (&'static str, &'static str)| {
+            let mut v = base.to_vec();
+            v.push(extra);
+            post_run(&c, &v)
+        };
+        assert_eq!(with(("origin", "http://127.0.0.1:8088")), Ok(()));
+        assert_eq!(with(("origin", "http://localhost:8088")), Ok(()));
+        assert_eq!(with(("sec-fetch-site", "same-origin")), Ok(()));
+        assert_eq!(with(("sec-fetch-site", "none")), Ok(()));
+        for bad in [
+            "http://evil.example",
+            "http://127.0.0.1:3000",
+            "https://127.0.0.1:8088",
+            "null",
+            "http://127.0.0.1:8088.evil.example",
+        ] {
+            assert_eq!(with(("origin", bad)), Err(Denied::Origin), "{bad}");
+        }
+        assert_eq!(with(("sec-fetch-site", "cross-site")), Err(Denied::Origin));
+        assert_eq!(with(("sec-fetch-site", "same-site")), Err(Denied::Origin));
+        // Origin is checked before the token, and on the static files too.
+        assert_eq!(
+            c.admit(
+                &Method::GET,
+                "/",
+                &headers(&[
+                    ("host", "127.0.0.1:8088"),
+                    ("origin", "http://evil.example")
+                ]),
+                None
+            ),
+            Err(Denied::Origin)
+        );
+    }
+
+    #[test]
+    fn every_response_gets_the_hardening_headers() {
+        let mut h = HeaderMap::new();
+        harden_headers(&mut h);
+        let get = |k: &str| h.get(k).unwrap().to_str().unwrap().to_string();
+        let csp = get("content-security-policy");
+        for part in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "frame-ancestors 'none'",
+            "require-trusted-types-for 'script'",
+        ] {
+            assert!(csp.contains(part), "{part}");
+        }
+        assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"));
+        assert_eq!(get("x-content-type-options"), "nosniff");
+        assert_eq!(get("x-frame-options"), "DENY");
+        assert_eq!(get("referrer-policy"), "no-referrer");
+        assert_eq!(get("cache-control"), "no-store");
+    }
+
+    #[test]
+    fn the_page_has_no_inline_code_or_html_sinks() {
+        // CSP blocks inline handlers and styles; keep the page free of them so
+        // it doesn't break, and of HTML-string sinks, which Trusted Types
+        // would make throw.
+        let lower = INDEX_HTML.to_lowercase();
+        assert!(!regex_like_handler(&lower), "an on…= handler attribute");
+        assert!(!lower.contains("<script>") && !lower.contains("<style"));
+        assert!(!lower.contains("style=\""));
+        assert!(lower.contains("<script src=\"/app.js\""));
+        for sink in [
+            "innerhtml",
+            "outerhtml",
+            "insertadjacenthtml",
+            "document.write",
+            "eval(",
+            "new function",
+        ] {
+            assert!(!APP_JS.to_lowercase().contains(sink), "app.js uses {sink}");
+        }
+        // Never a token in a URL the page builds, nor any query string.
+        assert!(!APP_JS.contains("?token") && !APP_JS.contains("URLSearchParams"));
+    }
+
+    /// An ` onclick=`-style attribute anywhere in the markup.
+    fn regex_like_handler(html: &str) -> bool {
+        html.match_indices(" on").any(|(i, _)| {
+            let rest = &html[i + 3..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            !name.is_empty() && rest[name.len()..].trim_start().starts_with('=')
+        })
+    }
+
+    // ---- the allow-list --------------------------------------------------
+
+    fn workdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bbk-webui-test-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn line(l: &str) -> Vet {
+        vet(&tokenize(l).unwrap(), &workdir())
+    }
+
+    fn runs(l: &str) -> bool {
+        matches!(line(l), Vet::Run(_))
+    }
+
+    fn refused(l: &str) -> bool {
+        matches!(line(l), Vet::Refuse(_))
+    }
+
+    #[test]
+    fn servers_and_long_running_commands_are_refused_however_written() {
+        for l in [
+            "web",
+            "web -b 0.0.0.0:9999",
+            // The old heuristic took `x` for the subcommand.
+            "-P x web -b 0.0.0.0:9999",
+            "--profile x web",
+            "--profile=x web",
+            "-D d -m 123456 web",
+            "-L debug server",
+            "-P x server -b 0.0.0.0:8443",
+            "mcp",
+            "-P agent mcp --allow-write",
+            "tunnel forward bob --listen 0.0.0.0:5432 --to 10.0.0.5:5432",
+            "tunnel accept",
+            "tunnel ls",
+            "sync --watch",
+            "sync --auto on",
+            "sync --auto off",
+            "sync --auto",
+            "sync --auto on --every 0",
+            "get x --wait",
+            "file get x out --wait",
+            "login bundle.json",
+            "login -",
+            "logout",
+            "unlock",
+            "unlock -t 600",
+            "passphrase --old a --new b",
+            "profile use admin",
+            "profile rm admin -y",
+            "domain use prod",
+            "domain use --clear",
+            "health",
+            "rekey-dek",
+            "__complete -- bbk",
+            // A database URL is for the server.
+            "-d postgres://evil/db ls",
+            "--database-url=postgres://evil/db whoami",
+        ] {
+            assert!(refused(l), "should refuse: {l}");
+        }
+    }
+
+    #[test]
+    fn everyday_commands_run() {
+        for l in [
+            "ls",
+            "whoami",
+            "-P alice -D e2e ls --json",
+            "--profile=alice --domain=e2e get x",
+            "put a b",
+            "put -- -dash value",
+            "get x -r 123",
+            "rm x -y",
+            "file ls --json",
+            "file get x sub/out.txt",
+            "file put notes.txt",
+            "file put ./sub/notes.txt --name n",
+            "key create k --import key.json",
+            "crypto encrypt in.txt -p -o out.env",
+            "crypto keygen -o k.json",
+            "crypto keygen -o -",
+            "crypto verify --public-key AAAA -s sig in.txt",
+            "client create bob -o bob.json",
+            "acl grant bob 'app-*' --read",
+            "sync",
+            "sync --yes",
+            "sync --dry-run",
+            "sync --to bob --yes",
+            "profile ls",
+            "profile show alice",
+            "domain use",
+            "lock",
+            "share ls",
+            "audit --verify-archive audit-1.json.gz.enc",
+            "completions bash",
+        ] {
+            assert!(runs(l), "should run: {l}");
+        }
+    }
+
+    #[test]
+    fn help_and_usage_errors_are_answered_without_running() {
+        match line("--help") {
+            Vet::Reply { stdout, code, .. } => {
+                assert_eq!(code, 0);
+                assert!(stdout.contains("Usage"));
+                assert!(!stdout.contains('\u{1b}'), "no ANSI escapes");
+            }
+            _ => panic!("--help should be answered in-process"),
+        }
+        assert!(matches!(line("web --help"), Vet::Reply { code: 0, .. }));
+        assert!(matches!(line("help server"), Vet::Reply { code: 0, .. }));
+        assert!(matches!(line("--version"), Vet::Reply { code: 0, .. }));
+        match line("no-such-command") {
+            Vet::Reply { stderr, code, .. } => {
+                assert_ne!(code, 0);
+                assert!(stderr.contains("no-such-command"));
+            }
+            _ => panic!("a usage error should be answered in-process"),
+        }
+    }
+
+    // ---- path confinement ------------------------------------------------
+
+    #[test]
+    fn local_paths_stay_in_the_working_directory() {
+        for l in [
+            "file put /etc/passwd",
+            "file put ../secret.txt",
+            "file put sub/../../secret.txt",
+            "file put 'C:\\Users\\me\\x'",
+            "file put C:x",
+            "file put '\\\\server\\share\\x'",
+            "file put //server/share/x",
+            "file put '\\x'",
+            "file put 'notes.txt:stream'",
+            "file put '.. /x'",
+            "file put '.../x'",
+            "file get x /tmp/out",
+            "file get x ../out",
+            // No PATH: the name is the output path.
+            "file get ../../x",
+            "file get /etc/cron.d/x",
+            "file get 'C:\\Users\\Public\\x.cmd'",
+            "key create k --import /etc/shadow",
+            "key create k --import=../k",
+            "crypto encrypt /etc/passwd -p",
+            "crypto encrypt in.txt -p -o /tmp/x",
+            "crypto encrypt in.txt --key-file ../k.bin",
+            "crypto decrypt in.txt --key-file /k -o out",
+            "crypto sign --key-file ~/../k in",
+            "crypto hash /etc/passwd",
+            "crypto fingerprint ../x",
+            "crypto keygen -o ../k.json",
+            "crypto keygen -o /home/u/.ssh/authorized_keys",
+            "crypto token issue --key-file /k --sub s",
+            "crypto token verify t --public-key /etc/key.pem",
+            "crypto verify --public-key ../k.pem -s s in",
+            "client create bob -o /tmp/bob.json",
+            "client rotate bob -o ../bob.json",
+            // Profile names become file names.
+            "-P ../../x ls",
+            "--profile=a/b ls",
+            "--profile=C:x ls",
+            "profile show ../x",
+        ] {
+            assert!(refused(l), "should refuse: {l}");
+        }
+        // clap itself rejects an empty path; either way nothing runs.
+        assert!(!runs("file put ''"));
+        // The dashboard's own routes go through the same checks.
+        let mut argv = ctx_args(Some("../../evil"), Some("d"));
+        argv.extend(["ls".into(), "--json".into()]);
+        assert!(matches!(vet(&argv, &workdir()), Vet::Refuse(_)));
+        let mut argv = ctx_args(Some("alice"), Some("--help"));
+        argv.extend(["get".into(), "--".into(), "--overwrite".into()]);
+        assert!(matches!(vet(&argv, &workdir()), Vet::Run(_)));
+    }
+
+    #[test]
+    fn lexical_rules() {
+        for ok in ["a", "a/b", "./a", "a.txt", "dir/sub/f", "~x", "a..b", "-"] {
+            assert!(lexical_check(ok, true).is_ok() || ok == "-", "{ok}");
+        }
+        for bad in [
+            "/a", "\\a", "C:a", "c:\\a", "..", "a/..", "a\\..\\b", "...", ".. ", ". .", "a\nb",
+            "a\0b", "",
+        ] {
+            assert!(lexical_check(bad, false).is_err(), "{bad}");
+        }
+        for dev in [
+            "CON", "nul.txt", "Com1", "LPT9.log", "aux", "CONIN$", "com¹",
+        ] {
+            assert!(lexical_check(dev, true).is_err(), "{dev}");
+            assert!(is_windows_device(dev), "{dev}");
+        }
+        assert!(lexical_check("aux.c", false).is_ok(), "only on Windows");
+        for name in ["console", "com", "com10", "lpt", "nulled"] {
+            assert!(!is_windows_device(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_working_directory_is_refused() {
+        let root = workdir().join("links");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent-target", root.join("dangling")).unwrap();
+        std::fs::create_dir(root.join("in")).unwrap();
+        std::os::unix::fs::symlink(root.join("in"), root.join("inside")).unwrap();
+        assert!(confine_path(OsStr::new("out/passwd"), &root).is_err());
+        assert!(confine_path(OsStr::new("out"), &root).is_err());
+        assert!(confine_path(OsStr::new("dangling"), &root).is_err());
+        assert!(confine_path(OsStr::new("inside/x"), &root).is_ok());
+        assert!(confine_path(OsStr::new("new/dir/x"), &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- classification can't drift ---------------------------------------
+
+    /// String-typed arguments that are not local paths: names on the server,
+    /// patterns, timestamps, inline values. A new `String` argument must be
+    /// added here or to STRING_PATHS / PROFILE_NAMES / OUTPUT_DEFAULTS_TO.
+    const NOT_PATHS: &[(&str, &str)] = &[
+        ("", "database_url"),
+        ("", "log_level"),
+        ("", "domain"),
+        ("", "mfa"),
+        ("server", "bind"),
+        ("web", "bind"),
+        ("login", "server"),
+        ("passphrase", "old"),
+        ("passphrase", "new"),
+        ("completions", "shell"),
+        ("__complete", "words"),
+        ("put", "name"),
+        ("put", "value"),
+        ("put", "signatories"),
+        ("put", "external_passphrase"),
+        ("get", "name"),
+        ("get", "request_id"),
+        ("get", "external_passphrase"),
+        ("rm", "name"),
+        ("rekey", "name"),
+        ("rekey", "old_external_passphrase"),
+        ("rekey", "external_passphrase"),
+        ("file put", "name"),
+        ("file put", "mime"),
+        ("file put", "signatories"),
+        ("file put", "external_passphrase"),
+        ("file get", "request_id"),
+        ("file get", "external_passphrase"),
+        ("file rm", "name"),
+        ("file rotate", "name"),
+        ("file rekey", "name"),
+        ("file rekey", "old_external_passphrase"),
+        ("file rekey", "external_passphrase"),
+        ("key create", "name"),
+        ("key create", "key_type"),
+        ("key show", "name"),
+        ("key jwks", "name"),
+        ("key rotate", "name"),
+        ("key rm", "name"),
+        ("crypto encrypt", "text"),
+        ("crypto encrypt", "key"),
+        ("crypto encrypt", "aad"),
+        ("crypto decrypt", "text"),
+        ("crypto decrypt", "key"),
+        ("crypto decrypt", "aad"),
+        ("crypto sign", "text"),
+        ("crypto sign", "key"),
+        ("crypto verify", "text"),
+        ("crypto verify", "signature"),
+        ("crypto verify", "key"),
+        ("crypto verify", "algorithm"),
+        ("crypto hash", "text"),
+        ("crypto hash", "algorithm"),
+        ("crypto hash", "key"),
+        ("crypto hash", "encoding"),
+        ("crypto token issue", "key"),
+        ("crypto token issue", "sub"),
+        ("crypto token issue", "aud"),
+        ("crypto token issue", "iss"),
+        ("crypto token issue", "ttl"),
+        ("crypto token issue", "nbf"),
+        ("crypto token issue", "claims"),
+        ("crypto token issue", "claims_json"),
+        ("crypto token verify", "token"),
+        ("crypto token verify", "key"),
+        ("crypto token verify", "aud"),
+        ("crypto keygen", "key_type"),
+        ("crypto keygen", "format"),
+        ("crypto datakey", "key"),
+        ("crypto random", "encoding"),
+        ("crypto derive-key", "algorithm"),
+        ("crypto derive-key", "salt"),
+        ("crypto password-verify", "hash"),
+        ("crypto fingerprint", "text"),
+        ("tunnel forward", "peer"),
+        ("tunnel forward", "listen"),
+        ("tunnel forward", "target"),
+        ("tunnel accept", "from"),
+        ("share reject", "id"),
+        ("share trust", "client"),
+        ("share trust", "fingerprint"),
+        ("sync", "to"),
+        ("sync", "every"),
+        ("client create", "name"),
+        ("client create", "role"),
+        ("client rotate", "name"),
+        ("client revoke", "name"),
+        ("acl grant", "subject"),
+        ("acl grant", "pattern"),
+        ("acl grant", "expires_at"),
+        ("acl grant", "not_before"),
+        ("acl grant", "rate"),
+        ("acl grant", "schedule"),
+        ("acl revoke", "id"),
+        ("domain create", "name"),
+        ("domain create", "description"),
+        ("domain use", "name"),
+        ("domain members", "domain"),
+        ("domain add-member", "domain"),
+        ("domain add-member", "client"),
+        ("domain add-member", "role"),
+        ("domain rm-member", "domain"),
+        ("domain rm-member", "client"),
+        ("mfa verify", "code"),
+        ("approve", "request_id"),
+        ("requests", "id"),
+        ("grants add", "grantee"),
+        ("grants add", "pattern"),
+        ("grants add", "kind"),
+        ("grants add", "expires_at"),
+        ("grants add", "not_before"),
+        ("grants rm", "id"),
+        ("audit", "before"),
+        ("audit", "verify_archive"),
+    ];
+
+    fn walk_args(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String, ArgKind, bool)>) {
+        for arg in cmd.get_arguments() {
+            if !arg.get_action().takes_values() {
+                continue;
+            }
+            if !path.is_empty() && arg.is_global_set() {
+                continue;
+            }
+            let ty = arg.get_value_parser().type_id();
+            let typed_non_path = [
+                TypeId::of::<bool>(),
+                TypeId::of::<i8>(),
+                TypeId::of::<i16>(),
+                TypeId::of::<i32>(),
+                TypeId::of::<i64>(),
+                TypeId::of::<u8>(),
+                TypeId::of::<u16>(),
+                TypeId::of::<u32>(),
+                TypeId::of::<u64>(),
+                TypeId::of::<usize>(),
+            ]
+            .iter()
+            .any(|t| ty == *t)
+                || arg.get_value_parser().possible_values().is_some();
+            out.push((
+                path.to_string(),
+                arg.get_id().as_str().to_string(),
+                classify(path, arg),
+                typed_non_path,
+            ));
+        }
+        for sub in cmd.get_subcommands() {
+            let p = if path.is_empty() {
+                sub.get_name().to_string()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            walk_args(sub, &p, out);
+        }
+    }
+
+    fn all_args() -> Vec<(String, String, ArgKind, bool)> {
+        let mut cmd = crate::Cli::command();
+        cmd.build();
+        let mut out = Vec::new();
+        walk_args(&cmd, "", &mut out);
+        out
+    }
+
+    #[test]
+    fn every_string_argument_is_classified() {
+        let mut unclassified = Vec::new();
+        for (path, id, kind, typed_non_path) in all_args() {
+            if kind != ArgKind::Other || typed_non_path {
+                continue;
+            }
+            let key = (path.as_str(), id.as_str());
+            let known = NOT_PATHS.contains(&key)
+                || OUTPUT_DEFAULTS_TO
+                    .iter()
+                    .any(|&(at, arg, _)| (at, arg) == key);
+            if !known {
+                unclassified.push(format!("(\"{path}\", \"{id}\"),"));
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "New String-typed CLI arguments the web console hasn't classified. If one is read \
+             or written as a local file, make it a PathBuf or add it to STRING_PATHS in \
+             src/webui.rs; otherwise add it to NOT_PATHS in its tests:\n{}",
+            unclassified.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_known_path_arguments_are_found() {
+        let found: Vec<(String, String)> = all_args()
+            .into_iter()
+            .filter(|(_, _, k, _)| *k == ArgKind::LocalPath)
+            .map(|(p, i, _, _)| (p, i))
+            .collect();
+        for (p, i) in [
+            ("file put", "path"),
+            ("file get", "path"),
+            ("key create", "import"),
+            ("crypto encrypt", "input"),
+            ("crypto encrypt", "out"),
+            ("crypto encrypt", "key_file"),
+            ("crypto decrypt", "out"),
+            ("crypto keygen", "out"),
+            ("crypto token issue", "key_file"),
+            ("crypto verify", "public_key"),
+            ("client create", "out"),
+            ("client rotate", "out"),
+            ("login", "bundle"),
+        ] {
+            assert!(
+                found.contains(&(p.to_string(), i.to_string())),
+                "{p} {i} should be a local path"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hand_listed_entries_still_exist() {
+        let args: Vec<(String, String)> =
+            all_args().into_iter().map(|(p, i, _, _)| (p, i)).collect();
+        let has = |p: &str, i: &str| args.contains(&(p.to_string(), i.to_string()));
+        for &(p, i) in STRING_PATHS.iter().chain(PROFILE_NAMES).chain(NOT_PATHS) {
+            assert!(has(p, i), "stale entry: ({p:?}, {i:?})");
+        }
+        for &(p, i, unless) in OUTPUT_DEFAULTS_TO {
+            assert!(has(p, i) && has(p, unless), "stale entry: {p} {i} {unless}");
+        }
+    }
+
+    // ---- tokenizer ---------------------------------------------------------
+
+    #[test]
+    fn tokenize_honours_quotes_without_expanding() {
+        assert_eq!(
+            tokenize(r#"put 'a b' "c d" e\ f $HOME `x`"#).unwrap(),
+            vec!["put", "a b", "c d", "e f", "$HOME", "`x`"]
+        );
+        assert_eq!(tokenize("put 'it'\\''s'").unwrap(), vec!["put", "it's"]);
+        assert!(tokenize("put 'open").is_err());
+    }
 }
