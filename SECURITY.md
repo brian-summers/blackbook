@@ -65,8 +65,10 @@ The web console (`bbk web`) is in scope too. It must serve nothing but its
 static page without the per-launch token it prints; it must answer only
 requests that name its loopback address (or the address it was explicitly
 bound to) and come from no foreign `Origin`; it must refuse the commands its
-allow-list excludes and any local path outside its working directory; and it
-must never render data from the server as HTML. A way around any of these is
+allow-list excludes, any working directory that holds credentials, and any
+local path outside its working directory or into `~/.bbk`; it must bind every
+address it is given or none; and it must never render data from the server
+as HTML. A way around any of these is
 a vulnerability. README "The web console" lists exactly what it enforces.
 
 Out of scope: issues that require a pre-compromised host or root on the machine

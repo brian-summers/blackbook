@@ -568,7 +568,11 @@ echo "== web console: launch token, Host and Origin, allow-list, local paths"
 # shares its network namespace, so 127.0.0.1:8088 is the console. (This test
 # container keeps Docker's default log driver, which is how it reads the token.)
 mapfile -t A < <(cli_args alice)
-dock run -d --name "$PROJECT-webui" "${A[@]}" "$IMAGE" web --bind 0.0.0.0:8088 >/dev/null
+refuse "the console won't take your home directory as its file directory" 'home directory' \
+    bbk alice web --bind 127.0.0.1:0 --dir /home/blackbook
+refuse "nor one that holds secrets/" 'holds `secrets`' \
+    bbk_sh alice 'mkdir -p /tmp/web-co/secrets && exec /opt/blackbook/bin/bbk web --bind 127.0.0.1:0 --dir /tmp/web-co'
+dock run -d --name "$PROJECT-webui" "${A[@]}" "$IMAGE" web --bind 0.0.0.0:8088 --dir /tmp/bbk-web >/dev/null
 WEBTOK=""
 for _ in $(seq 30); do
     WEBTOK=$(dock logs "$PROJECT-webui" 2>&1 | grep -oE '#token=[0-9a-f]{64}' | head -n 1 | cut -d= -f2) || true
