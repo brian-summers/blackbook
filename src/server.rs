@@ -6038,18 +6038,17 @@ pub async fn audit_archive_list(
 /// Build the OpenSSL acceptor for the API server.
 ///
 /// - Pins to TLS 1.3 (no SSLv3/TLS1.0/1.1/1.2 fallback).
-/// - Loads the auto-generated server cert + key.
+/// - Loads the auto-generated server cert, and its private key from memory:
+///   the key rests sealed under the master key, so there's no file to read.
 /// - Trusts only our internal CA for client cert verification.
 /// - Accepts client certs (`SslVerifyMode::PEER`) but does NOT require them
 ///   at the TLS layer — the app layer decides between cert-or-token paths.
 fn build_ssl_acceptor(
     cert_path: &str,
-    key_path: &str,
+    key_pem: &[u8],
     ca_path: &str,
 ) -> std::io::Result<openssl::ssl::SslAcceptorBuilder> {
-    use openssl::ssl::{
-        SslAcceptor, SslFiletype, SslMethod, SslOptions, SslVerifyMode, SslVersion,
-    };
+    use openssl::ssl::{SslAcceptor, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 
     let mut acceptor = SslAcceptor::mozilla_modern_v5(SslMethod::tls())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -6061,8 +6060,10 @@ fn build_ssl_acceptor(
     acceptor
         .set_certificate_chain_file(cert_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let key = openssl::pkey::PKey::private_key_from_pem(key_pem)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
-        .set_private_key_file(key_path, SslFiletype::PEM)
+        .set_private_key(&key)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor
         .check_private_key()
@@ -6395,11 +6396,12 @@ pub async fn run_server(
     state: AppState,
     bind_addr: &str,
     cert_path: &str,
-    key_path: &str,
+    key_pem: zeroize::Zeroizing<Vec<u8>>,
     ca_path: &str,
 ) -> std::io::Result<()> {
     log::info!("Starting Blackbook HTTPS server on {bind_addr}");
-    let acceptor = build_ssl_acceptor(cert_path, key_path, ca_path)?;
+    let acceptor = build_ssl_acceptor(cert_path, &key_pem, ca_path)?;
+    drop(key_pem); // OpenSSL holds its own copy now; wipe ours.
 
     // Tier 1: one shared, loose per-client network rate limiter across workers.
     let net_limiter = std::sync::Arc::new(crate::net_ratelimit::NetRateLimiter::from_env());

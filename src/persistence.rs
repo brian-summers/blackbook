@@ -11,10 +11,13 @@
 //!                       provider). The plaintext DEK is derived/unwrapped in
 //!                       memory at boot and never touches disk.
 //!     master.bbkey    — encrypt_aes_gcm(serde_json::to_vec(BlackbookKey), DEK)
-//!     ca.crt / ca.key — root CA used to sign server + client certs
+//!     ca.crt          — root CA certificate (public; the clients' trust anchor)
+//!     ca.key.sealed   — the CA's private key, sealed under the master key
 //!     server.crt      — server's TLS certificate (signed by the CA)
-//!     server.key      — server's TLS private key
-//!     admin-token     — first-run admin bearer token (plain; secure or delete)
+//!     server.key.sealed — server's TLS private key, sealed under the master key
+//!     admin-token     — first-run admin bearer token (plain; the server
+//!                       deletes all four admin-* files at the admin's
+//!                       first authenticated request)
 //!     admin-cert.pem  — admin client certificate (signed by the CA, CN=admin)
 //!     admin-key.pem   — admin client private key
 //!     admin-bundle.json — the four above bundled for `blackbook login`
@@ -40,9 +43,27 @@
 //! provider is configured the server refuses to start ([`PersistenceError::NoProvider`]).
 //! Legacy volumes that still hold a raw `dek`/`dek.mode` are transparently
 //! migrated to the keyfile/passphrase scheme on first boot (see `migrate_legacy_dek`).
+//!
+//! # TLS private keys are sealed under the master key
+//!
+//! `ca.key` and `server.key` never rest as plaintext PEM: each is stored as
+//! `<name>.sealed`, AES-256-GCM under [`BlackbookKey::tls_key_seal_kek`] with
+//! the file's name as associated data. So the master key must be loaded
+//! before the CA, and a copy of the volume can't mint certificates the
+//! clients trust. Plaintext keys from older versions are sealed at boot by
+//! [`load_sealed_key`], which leaves a bootable state at every crash point.
+//!
+//! # The first-run admin bundle doesn't outlive its pickup
+//!
+//! The `admin-*` files are deleted (overwritten, then unlinked) at the
+//! bootstrap admin's first authenticated request ([`claim_admin_bundle`]),
+//! which records `blackbook_clients.bundle_claimed_at` first. Every start
+//! re-checks with [`reconcile_admin_bundle`], so a crash between the two
+//! still ends with the files gone.
 
 use crate::blackbook_core::{
-    aead_open, aead_seal, decrypt_aes_gcm, encrypt_aes_gcm, BlackbookKey, CryptoError,
+    aead_open, aead_open_aad, aead_seal, aead_seal_aad, decrypt_aes_gcm, encrypt_aes_gcm,
+    BlackbookKey, CryptoError,
 };
 use crate::tls::{self, Ca, CertBundle, TlsError};
 use base64::Engine as _;
@@ -512,31 +533,53 @@ pub fn load_or_init_master(paths: &DataPaths, dek: &[u8; DEK_LEN]) -> Result<(Bl
 }
 
 /// Load the CA if present, otherwise generate a new one and write the cert
-/// + key to disk.
-pub fn load_or_init_ca(paths: &DataPaths) -> Result<(Ca, bool)> {
-    if paths.ca_cert.exists() && paths.ca_key.exists() {
-        let cert_pem = fs::read_to_string(&paths.ca_cert)?;
-        let key_pem = fs::read_to_string(&paths.ca_key)?;
-        let ca = Ca::from_pem(&cert_pem, &key_pem)?;
-        Ok((ca, false))
-    } else {
-        let ca = Ca::generate()?;
-        write_secret(&paths.ca_key, ca.key_pem.as_bytes())?;
-        // CA cert is public — it's the trust anchor distributed to clients.
-        fs::write(&paths.ca_cert, ca.cert_pem.as_bytes())?;
-        Ok((ca, true))
+/// + key to disk. The private key rests sealed under `kek`
+/// ([`BlackbookKey::tls_key_seal_kek`]); a plaintext `ca.key` from an older
+/// version is sealed on the way through (see [`load_sealed_key`]).
+pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
+    if paths.ca_cert.exists() {
+        if let Some(key_pem) = load_sealed_key(&paths.ca_key, kek)? {
+            let cert_pem = fs::read_to_string(&paths.ca_cert)?;
+            let key_pem = std::str::from_utf8(&key_pem).map_err(|_| PersistenceError::Corrupt {
+                what: "CA private key",
+                detail: "not UTF-8 PEM".into(),
+            })?;
+            let ca = Ca::from_pem(&cert_pem, key_pem)?;
+            return Ok((ca, false));
+        }
     }
+    let ca = Ca::generate()?;
+    // Drop a stale certificate first, so a crash part-way never pairs the
+    // old certificate with the new key: no certificate means "generate".
+    remove_if_exists(&paths.ca_cert)?;
+    store_sealed_key(&paths.ca_key, kek, ca.key_pem.as_bytes())?;
+    // CA cert is public — it's the trust anchor distributed to clients.
+    write_atomic(&paths.ca_cert, ca.cert_pem.as_bytes(), 0o644)?;
+    Ok((ca, true))
 }
 
-/// Load the server cert if present, otherwise issue one from the CA.
-pub fn load_or_init_server_cert(paths: &DataPaths, ca: &Ca, sans: &[String]) -> Result<bool> {
-    if paths.server_cert.exists() && paths.server_key.exists() {
-        return Ok(false);
+/// Load the server certificate's private key if both are present, otherwise
+/// issue a new pair from the CA. Returns the key's PEM, held only in memory,
+/// for the TLS acceptor, and whether the pair was just issued. The key rests
+/// sealed under `kek`, like the CA's.
+pub fn load_or_init_server_cert(
+    paths: &DataPaths,
+    ca: &Ca,
+    sans: &[String],
+    kek: &[u8],
+) -> Result<(Zeroizing<Vec<u8>>, bool)> {
+    if paths.server_cert.exists() {
+        if let Some(key_pem) = load_sealed_key(&paths.server_key, kek)? {
+            return Ok((key_pem, false));
+        }
     }
     let bundle = tls::issue_server_cert(ca, sans)?;
-    fs::write(&paths.server_cert, bundle.cert_pem.as_bytes())?;
-    write_secret(&paths.server_key, bundle.key_pem.as_bytes())?;
-    Ok(true)
+    let key_pem = Zeroizing::new(bundle.key_pem.into_bytes());
+    // As for the CA: certificate last, so a crash never leaves a mismatched pair.
+    remove_if_exists(&paths.server_cert)?;
+    store_sealed_key(&paths.server_key, kek, &key_pem)?;
+    write_atomic(&paths.server_cert, bundle.cert_pem.as_bytes(), 0o644)?;
+    Ok((key_pem, true))
 }
 
 /// Write the admin credential set to the data dir. Emits both the individual
@@ -582,6 +625,449 @@ fn write_secret(path: &Path, contents: &[u8]) -> Result<()> {
         fs::set_permissions(path, perms)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TLS private keys, sealed at rest
+// ---------------------------------------------------------------------------
+
+/// First bytes of a sealed key file. Names the format and its version, so a
+/// plaintext PEM (or anything else) is never taken for one.
+const SEALED_KEY_MAGIC: &[u8; 8] = b"BBKSEAL1";
+
+/// Where the sealed form of a private-key file lives: `<plain path>.sealed`.
+pub fn sealed_key_path(plain: &Path) -> PathBuf {
+    let mut p = plain.as_os_str().to_owned();
+    p.push(".sealed");
+    PathBuf::from(p)
+}
+
+/// The temporary file a sealed key is written to before it's renamed into
+/// place. Never authoritative: a leftover one is an unfinished write.
+fn sealed_key_tmp_path(plain: &Path) -> PathBuf {
+    let mut p = plain.as_os_str().to_owned();
+    p.push(".sealed.tmp");
+    PathBuf::from(p)
+}
+
+/// The key file's own name (`ca.key`, `server.key`), bound into the seal.
+fn key_file_name(plain: &Path) -> Result<&str> {
+    plain
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| PersistenceError::Corrupt {
+            what: "private key path",
+            detail: format!("{} has no UTF-8 file name", plain.display()),
+        })
+}
+
+/// Associated data for a sealed key: a format tag and the file's name, so a
+/// sealed `ca.key` can't be passed off as `server.key`, or the reverse.
+fn sealed_key_aad(name: &str) -> Vec<u8> {
+    let mut aad = b"blackbook/sealed-key/v1\0".to_vec();
+    aad.extend_from_slice(name.as_bytes());
+    aad
+}
+
+/// Seal a private key's PEM for the file `name`:
+/// `BBKSEAL1 ‖ nonce(12) ‖ AES-256-GCM(kek, pem, aad = tag ‖ name)`.
+pub fn seal_key_pem(pem: &[u8], kek: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut out = SEALED_KEY_MAGIC.to_vec();
+    out.extend_from_slice(&aead_seal_aad(pem, kek, &sealed_key_aad(name))?);
+    Ok(out)
+}
+
+/// Inverse of [`seal_key_pem`]. Fails, rather than return anything, on a
+/// wrong key, a wrong file name, or any change to the bytes.
+pub fn unseal_key_pem(sealed: &[u8], kek: &[u8], name: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let body = sealed
+        .strip_prefix(SEALED_KEY_MAGIC.as_slice())
+        .ok_or_else(|| PersistenceError::Corrupt {
+            what: "sealed private key",
+            detail: format!("{name}.sealed doesn't start with the sealed-key header"),
+        })?;
+    let pem =
+        aead_open_aad(body, kek, &sealed_key_aad(name)).map_err(|_| PersistenceError::Corrupt {
+            what: "sealed private key",
+            detail: format!(
+                "{name}.sealed doesn't open under this master key: the volume's master.bbkey \
+                 isn't the one it was sealed with, or the file was altered or renamed. \
+                 Restore the data volume and its master key provider together."
+            ),
+        })?;
+    Ok(Zeroizing::new(pem))
+}
+
+/// Whether `pem` holds a private key we can use (and not, say, the random
+/// bytes an interrupted secure delete leaves behind).
+fn is_private_key_pem(pem: &[u8]) -> bool {
+    std::str::from_utf8(pem)
+        .map(|s| rcgen::KeyPair::from_pem(s).is_ok())
+        .unwrap_or(false)
+}
+
+/// Load the private key whose plaintext path is `plain`, from its sealed form,
+/// sealing a legacy plaintext copy first if there is one. Returns the PEM in
+/// memory, or `None` when the key exists in neither form (the caller then
+/// generates one). Fails closed: a sealed file that won't open, with no usable
+/// plaintext beside it, is an error, never a reason to generate a new key.
+///
+/// The migration writes the sealed file (temporary file, fsync, rename),
+/// reads it back and checks it, and only then securely deletes the plaintext,
+/// so every crash point leaves a state this resolves on the next boot:
+///
+/// | on disk                                    | what happens                          |
+/// |--------------------------------------------|---------------------------------------|
+/// | a `.sealed.tmp`                            | an unfinished write: removed          |
+/// | plaintext only                             | sealed, verified, plaintext deleted   |
+/// | sealed only                                | unsealed                              |
+/// | both, the same key                         | plaintext deleted                     |
+/// | both, plaintext no longer a key            | (a torn secure delete) deleted        |
+/// | both, sealed won't open, plaintext a key   | resealed from the plaintext           |
+/// | both, two different keys                   | refused: the operator must choose     |
+pub fn load_sealed_key(plain: &Path, kek: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let name = key_file_name(plain)?;
+    let sealed = sealed_key_path(plain);
+    // Holds ciphertext at most, and only a completed rename makes it count.
+    remove_if_exists(&sealed_key_tmp_path(plain))?;
+
+    let opened = if sealed.exists() {
+        Some(unseal_key_pem(&fs::read(&sealed)?, kek, name))
+    } else {
+        None
+    };
+    if !plain.exists() {
+        return opened.transpose();
+    }
+
+    let pem = Zeroizing::new(fs::read(plain)?);
+    let pem_is_key = is_private_key_pem(&pem);
+    let seal_unopened = matches!(opened, Some(Err(_)));
+    match opened {
+        Some(Ok(key)) if key.as_slice() == pem.as_slice() || !pem_is_key => {
+            secure_delete_if_exists(plain)?;
+            log::warn!("{name}: finished sealing it at rest; the plaintext copy is gone");
+            Ok(Some(key))
+        }
+        Some(Ok(_)) => Err(PersistenceError::Corrupt {
+            what: "private key",
+            detail: format!(
+                "both a plaintext {name} and {name}.sealed are on the data volume, and they \
+                 hold different keys. Keep the one that matches the certificate, remove the \
+                 other, and start again."
+            ),
+        }),
+        Some(Err(e)) if !pem_is_key => Err(e),
+        None if !pem_is_key => Err(PersistenceError::Corrupt {
+            what: "private key",
+            detail: format!("{name} is not a PEM private key"),
+        }),
+        // A plaintext key, alone or beside a sealed copy that doesn't open
+        // (damaged, or from another deployment): the plaintext is the key
+        // this volume has been using, so seal it afresh.
+        Some(Err(_)) | None => {
+            if seal_unopened {
+                log::warn!("{name}.sealed doesn't open; resealing it from the plaintext {name}");
+            }
+            store_sealed_key(plain, kek, &pem)?;
+            log::warn!("{name}: sealed under the master key; the plaintext copy is gone");
+            Ok(Some(pem))
+        }
+    }
+}
+
+/// Write `pem` as the sealed form of `plain`, read it back to prove it opens,
+/// and only then securely delete any plaintext copy.
+fn store_sealed_key(plain: &Path, kek: &[u8], pem: &[u8]) -> Result<()> {
+    let name = key_file_name(plain)?;
+    let sealed = sealed_key_path(plain);
+    let blob = seal_key_pem(pem, kek, name)?;
+    write_atomic_via(&sealed, &sealed_key_tmp_path(plain), &blob, 0o600)?;
+    let back = unseal_key_pem(&fs::read(&sealed)?, kek, name)?;
+    if back.as_slice() != pem {
+        return Err(PersistenceError::Corrupt {
+            what: "sealed private key",
+            detail: format!("{name}.sealed didn't read back as written; kept any plaintext copy"),
+        });
+    }
+    secure_delete_if_exists(plain)?;
+    Ok(())
+}
+
+/// Replace `path` atomically and durably with `contents`, through `path.tmp`.
+fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    write_atomic_via(path, Path::new(&tmp), contents, mode)
+}
+
+/// Write `contents` to a fresh `tmp` (created with `mode` on Unix), fsync it,
+/// rename it over `path`, then fsync the directory so the rename survives a
+/// crash too.
+fn write_atomic_via(path: &Path, tmp: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+    remove_if_exists(tmp)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    {
+        let mut f = opts.open(tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+    }
+    fs::rename(tmp, path)?;
+    if let Some(dir) = path.parent() {
+        // Best effort: Windows can't open a directory as a file.
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// [`crate::credstore::secure_delete`] (overwrite, flush, unlink), where a
+/// file that's already gone counts as done.
+fn secure_delete_if_exists(path: &Path) -> io::Result<()> {
+    match crate::credstore::secure_delete(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-run admin bundle: deleted once the admin has picked it up
+// ---------------------------------------------------------------------------
+
+/// The first-run admin files, the bundle and the token first: an interrupted
+/// delete leaves at most a certificate and key, which can't log in without
+/// the token (both factors are required).
+fn admin_bundle_files(paths: &DataPaths) -> [&Path; 4] {
+    [
+        paths.admin_bundle.as_path(),
+        paths.admin_token.as_path(),
+        paths.admin_key.as_path(),
+        paths.admin_cert.as_path(),
+    ]
+}
+
+/// Whether any of the first-run admin files is still on the volume.
+pub fn admin_bundle_present(paths: &DataPaths) -> bool {
+    admin_bundle_files(paths).iter().any(|p| p.exists())
+}
+
+/// Overwrite and remove every first-run admin file still on the volume.
+/// Tries them all, and reports the first failure.
+pub fn delete_admin_bundle(paths: &DataPaths) -> io::Result<()> {
+    let mut first_err = None;
+    for path in admin_bundle_files(paths) {
+        if let Err(e) = secure_delete_if_exists(path) {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// The bearer token the first-run files carry: `admin-token`, else the
+/// bundle's `token`. `None` once neither is left.
+fn admin_bundle_token(paths: &DataPaths) -> Option<Zeroizing<String>> {
+    if let Ok(t) = fs::read_to_string(&paths.admin_token) {
+        let t = Zeroizing::new(t);
+        if !t.trim().is_empty() {
+            return Some(Zeroizing::new(t.trim().to_string()));
+        }
+    }
+    let raw = Zeroizing::new(fs::read(&paths.admin_bundle).ok()?);
+    let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let token = json.get("token")?.as_str()?;
+    Some(Zeroizing::new(token.to_string()))
+}
+
+/// What the database says about the client the first-run files belong to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleOwner {
+    /// No token left in the files: only the tail of an interrupted delete.
+    Unknown,
+    /// No client holds that token now: rotated since, or another database.
+    Gone,
+    /// The client is revoked or expired.
+    Inactive,
+    /// Active, and hasn't authenticated yet: the bundle awaits its pickup.
+    Unclaimed(String),
+    /// Active, and has authenticated: the bundle was picked up.
+    Claimed,
+}
+
+/// What to do with first-run admin files found at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleAction {
+    /// There are none.
+    Nothing,
+    /// Keep them until this client (the bootstrap admin) first authenticates.
+    Keep(String),
+    /// Delete them: picked up already, or they can no longer log in anyway.
+    Delete,
+}
+
+/// The startup decision. Only an active admin that has never authenticated
+/// keeps its bundle; in every other case nobody needs the files any more, so
+/// they go.
+pub fn admin_bundle_action(present: bool, owner: BundleOwner) -> BundleAction {
+    if !present {
+        return BundleAction::Nothing;
+    }
+    match owner {
+        BundleOwner::Unclaimed(client_id) => BundleAction::Keep(client_id),
+        BundleOwner::Unknown | BundleOwner::Gone | BundleOwner::Inactive | BundleOwner::Claimed => {
+            BundleAction::Delete
+        }
+    }
+}
+
+/// The bootstrap admin whose bundle is still on the volume. Set at startup by
+/// [`reconcile_admin_bundle`]; `PICKUP_ARMED` lets every other request skip
+/// the lock.
+static PICKUP_CLIENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PICKUP_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn arm_pickup(client_id: Option<String>) {
+    let armed = client_id.is_some();
+    *PICKUP_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = client_id;
+    PICKUP_ARMED.store(armed, std::sync::atomic::Ordering::Release);
+}
+
+/// Run at every server start, after the bootstrap: delete first-run admin
+/// files the admin has already picked up (including after a crash between
+/// that first login and the delete), or that can no longer log in; otherwise
+/// arm [`claim_admin_bundle`] for the admin's first request. The signal is
+/// `blackbook_clients.bundle_claimed_at`, set before the files are deleted
+/// and before that first request is served, on the row the bundle's own
+/// token identifies. It lives in the database, not on the volume, so a
+/// restore of an older volume copy still sees it.
+pub async fn reconcile_admin_bundle(db: &sqlx::PgPool, paths: &DataPaths) -> Result<BundleAction> {
+    let present = admin_bundle_present(paths);
+    let token = if present {
+        admin_bundle_token(paths)
+    } else {
+        None
+    };
+    let owner = match token {
+        None => BundleOwner::Unknown,
+        Some(token) => {
+            type Row = (
+                String,
+                Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
+                Option<chrono::NaiveDateTime>,
+            );
+            let row: Option<Row> = sqlx::query_as(
+                "SELECT id, revoked_at, expires_at, bundle_claimed_at FROM blackbook_clients
+                 WHERE token_hash = $1",
+            )
+            .bind(crate::auth::hash_token(&token))
+            .fetch_optional(db)
+            .await
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "looking up the first-run admin bundle's owner: {e}"
+                ))
+            })?;
+            let now = chrono::Utc::now().naive_utc();
+            match row {
+                None => BundleOwner::Gone,
+                Some((_, revoked, expires, _))
+                    if revoked.is_some() || expires.is_some_and(|e| e <= now) =>
+                {
+                    BundleOwner::Inactive
+                }
+                Some((_, _, _, Some(_))) => BundleOwner::Claimed,
+                Some((id, _, _, None)) => BundleOwner::Unclaimed(id),
+            }
+        }
+    };
+    let action = admin_bundle_action(present, owner);
+    match &action {
+        BundleAction::Keep(id) => arm_pickup(Some(id.clone())),
+        BundleAction::Nothing => arm_pickup(None),
+        BundleAction::Delete => {
+            arm_pickup(None);
+            // Fail closed: leaving a picked-up admin credential on the
+            // volume is what this exists to prevent.
+            delete_admin_bundle(paths).map_err(|e| {
+                io::Error::other(format!(
+                    "could not delete the first-run admin bundle, which is no longer needed \
+                     ({e}); remove admin-bundle.json, admin-token, admin-key.pem and \
+                     admin-cert.pem from {} by hand",
+                    paths.dir.display()
+                ))
+            })?;
+        }
+    }
+    Ok(action)
+}
+
+/// Called for every authenticated request. On the bootstrap admin's first
+/// one while its bundle is still on the volume: record the pickup, then
+/// delete the files. Both happen before the request is served, so a crash in
+/// between still ends with the files gone at the next start. A failure is
+/// logged, never turned against the request, and the next request retries.
+pub async fn claim_admin_bundle(db: &sqlx::PgPool, data_dir: &Path, client_id: &str) {
+    use std::sync::atomic::Ordering;
+    if !PICKUP_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        // Take the claim, so concurrent first requests don't all run it.
+        let mut pending = PICKUP_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.as_deref() != Some(client_id) {
+            return;
+        }
+        *pending = None;
+        PICKUP_ARMED.store(false, Ordering::Release);
+    }
+    if let Err(e) = sqlx::query(
+        "UPDATE blackbook_clients SET bundle_claimed_at = $2
+         WHERE id = $1 AND bundle_claimed_at IS NULL",
+    )
+    .bind(client_id)
+    .bind(chrono::Utc::now().naive_utc())
+    .execute(db)
+    .await
+    {
+        log::error!("could not record the first-run admin bundle's pickup: {e}");
+    }
+    let paths = DataPaths::under(data_dir);
+    let deleted = tokio::task::spawn_blocking(move || delete_admin_bundle(&paths))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r);
+    match deleted {
+        Ok(()) => log::warn!(
+            "the admin has logged in: deleted the first-run admin bundle (admin-bundle.json, \
+             admin-token, admin-key.pem, admin-cert.pem) from {}",
+            data_dir.display()
+        ),
+        Err(e) => {
+            log::error!(
+                "could not delete the first-run admin bundle from {}: {e}; retrying at the \
+                 admin's next request and at the next start",
+                data_dir.display()
+            );
+            arm_pickup(Some(client_id.to_string()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -745,6 +1231,326 @@ mod tests {
             dek2.as_slice(),
             "same passphrase must derive the same DEK"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -- TLS private keys sealed at rest ------------------------------------
+
+    fn test_kek() -> [u8; 32] {
+        let mut k = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut k);
+        k
+    }
+
+    /// A fresh private key in PEM, as the CA and server keys are written.
+    fn key_pem() -> Vec<u8> {
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem()
+            .into_bytes()
+    }
+
+    #[test]
+    fn sealed_key_round_trips_and_hides_the_pem() {
+        let kek = test_kek();
+        let pem = key_pem();
+        let sealed = seal_key_pem(&pem, &kek, "ca.key").unwrap();
+        assert!(sealed.starts_with(SEALED_KEY_MAGIC));
+        assert!(
+            !sealed.windows(16).any(|w| pem.windows(16).any(|p| p == w)),
+            "no run of the PEM may appear in the sealed bytes"
+        );
+        let opened = unseal_key_pem(&sealed, &kek, "ca.key").unwrap();
+        assert_eq!(opened.as_slice(), pem.as_slice());
+    }
+
+    #[test]
+    fn sealed_key_fails_under_another_name_key_or_any_change() {
+        let kek = test_kek();
+        let sealed = seal_key_pem(&key_pem(), &kek, "ca.key").unwrap();
+        // The AAD names the file: a sealed ca.key won't pass as server.key.
+        assert!(unseal_key_pem(&sealed, &kek, "server.key").is_err());
+        assert!(unseal_key_pem(&sealed, &test_kek(), "ca.key").is_err());
+        let mut flipped = sealed.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(unseal_key_pem(&flipped, &kek, "ca.key").is_err());
+        // No header: not a sealed key at all, whatever follows.
+        assert!(unseal_key_pem(&sealed[SEALED_KEY_MAGIC.len()..], &kek, "ca.key").is_err());
+    }
+
+    /// A data dir with a key file path in it, plus that path's sealed and
+    /// temporary forms.
+    fn key_paths(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let dir = unique_dir(tag);
+        let plain = dir.join("ca.key");
+        let (sealed, tmp) = (sealed_key_path(&plain), sealed_key_tmp_path(&plain));
+        (dir, plain, sealed, tmp)
+    }
+
+    #[test]
+    fn migration_plaintext_only_is_sealed_and_the_plaintext_deleted() {
+        let (dir, plain, sealed, _) = key_paths("mig-plain");
+        let kek = test_kek();
+        let pem = key_pem();
+        fs::write(&plain, &pem).unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!plain.exists(), "the plaintext key must be gone");
+        let on_disk = unseal_key_pem(&fs::read(&sealed).unwrap(), &kek, "ca.key").unwrap();
+        assert_eq!(on_disk.as_slice(), pem.as_slice());
+        // The next boot reads the sealed key and changes nothing.
+        let before = fs::read(&sealed).unwrap();
+        let again = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(again.as_slice(), pem.as_slice());
+        assert_eq!(before, fs::read(&sealed).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_neither_form_means_generate() {
+        let (dir, plain, sealed, tmp) = key_paths("mig-none");
+        fs::write(&tmp, b"half a write").unwrap();
+        assert!(load_sealed_key(&plain, &test_kek()).unwrap().is_none());
+        assert!(!tmp.exists() && !sealed.exists() && !plain.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_both_same_key_deletes_the_plaintext() {
+        // A crash after the seal was verified, before the plaintext went.
+        let (dir, plain, sealed, _) = key_paths("mig-both");
+        let kek = test_kek();
+        let pem = key_pem();
+        fs::write(&plain, &pem).unwrap();
+        fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!plain.exists() && sealed.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_both_with_a_torn_secure_delete_finishes_it() {
+        // A crash while the plaintext was being overwritten with random bytes.
+        let (dir, plain, sealed, _) = key_paths("mig-torn");
+        let kek = test_kek();
+        let pem = key_pem();
+        let mut torn = pem.clone();
+        torn[..40].copy_from_slice(&[0x5a; 40]);
+        fs::write(&plain, &torn).unwrap();
+        fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!plain.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_both_with_different_keys_is_refused_and_touches_nothing() {
+        let (dir, plain, sealed, _) = key_paths("mig-differ");
+        let kek = test_kek();
+        let (a, b) = (key_pem(), key_pem());
+        fs::write(&plain, &a).unwrap();
+        let sealed_b = seal_key_pem(&b, &kek, "ca.key").unwrap();
+        fs::write(&sealed, &sealed_b).unwrap();
+        assert!(load_sealed_key(&plain, &kek).is_err());
+        assert_eq!(fs::read(&plain).unwrap(), a);
+        assert_eq!(fs::read(&sealed).unwrap(), sealed_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_reseals_when_the_sealed_copy_wont_open_beside_a_plaintext_key() {
+        let (dir, plain, sealed, _) = key_paths("mig-reseal");
+        let kek = test_kek();
+        let pem = key_pem();
+        fs::write(&plain, &pem).unwrap();
+        fs::write(&sealed, b"BBKSEAL1 not really").unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!plain.exists());
+        let on_disk = unseal_key_pem(&fs::read(&sealed).unwrap(), &kek, "ca.key").unwrap();
+        assert_eq!(on_disk.as_slice(), pem.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_fails_closed_without_a_usable_key() {
+        let (dir, plain, sealed, _) = key_paths("mig-closed");
+        let kek = test_kek();
+        // A sealed key under another master key, alone: an error, never None
+        // (which would make the caller generate a new CA).
+        let foreign = seal_key_pem(&key_pem(), &test_kek(), "ca.key").unwrap();
+        fs::write(&sealed, &foreign).unwrap();
+        assert!(load_sealed_key(&plain, &kek).is_err());
+        assert_eq!(fs::read(&sealed).unwrap(), foreign, "left as it was");
+        // The same beside a plaintext that isn't a key.
+        fs::write(&plain, b"not a key").unwrap();
+        assert!(load_sealed_key(&plain, &kek).is_err());
+        assert!(plain.exists());
+        // A plaintext that isn't a key, alone.
+        fs::remove_file(&sealed).unwrap();
+        assert!(load_sealed_key(&plain, &kek).is_err());
+        assert!(plain.exists() && !sealed.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_removes_tmp_leftovers() {
+        let kek = test_kek();
+        let pem = key_pem();
+        // Beside a plaintext key: a crash before the rename. Migrate anew.
+        let (dir, plain, sealed, tmp) = key_paths("mig-tmp-plain");
+        fs::write(&plain, &pem).unwrap();
+        fs::write(&tmp, &seal_key_pem(&pem, &kek, "ca.key").unwrap()[..20]).unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!tmp.exists() && !plain.exists() && sealed.exists());
+        let _ = fs::remove_dir_all(&dir);
+        // Beside a sealed key: a crash while resealing. The sealed key stands.
+        let (dir, plain, sealed, tmp) = key_paths("mig-tmp-sealed");
+        fs::write(&sealed, seal_key_pem(&pem, &kek, "ca.key").unwrap()).unwrap();
+        fs::write(&tmp, b"garbage").unwrap();
+        let got = load_sealed_key(&plain, &kek).unwrap().unwrap();
+        assert_eq!(got.as_slice(), pem.as_slice());
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ca_and_server_cert_rest_sealed_and_reload() {
+        let dir = unique_dir("tls-sealed");
+        let paths = DataPaths::under(&dir);
+        let kek = test_kek();
+        let sans = vec!["localhost".to_string()];
+
+        let (ca, new) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(new);
+        let (key1, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert!(issued);
+        for plain in [&paths.ca_key, &paths.server_key] {
+            assert!(!plain.exists(), "{} must not exist", plain.display());
+            assert!(sealed_key_path(plain).exists());
+        }
+        // The key in memory is the one the certificate was issued for.
+        let cert = openssl::x509::X509::from_pem(&fs::read(&paths.server_cert).unwrap()).unwrap();
+        let pkey = openssl::pkey::PKey::private_key_from_pem(&key1).unwrap();
+        assert!(cert.public_key().unwrap().public_eq(&pkey));
+
+        // Next boot: the same CA and server key, nothing regenerated.
+        let ca_crt = fs::read(&paths.ca_cert).unwrap();
+        let (ca2, new2) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(!new2);
+        assert_eq!(ca2.key_pem, ca.key_pem);
+        assert_eq!(fs::read(&paths.ca_cert).unwrap(), ca_crt);
+        let (key2, issued2) = load_or_init_server_cert(&paths, &ca2, &sans, &kek).unwrap();
+        assert!(!issued2);
+        assert_eq!(key1.as_slice(), key2.as_slice());
+
+        // Under another master key the CA doesn't load, and isn't replaced.
+        assert!(load_or_init_ca(&paths, &test_kek()).is_err());
+        assert_eq!(fs::read(&paths.ca_cert).unwrap(), ca_crt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_ca_and_server_keys_are_migrated() {
+        let dir = unique_dir("tls-legacy");
+        let paths = DataPaths::under(&dir);
+        let kek = test_kek();
+        let sans = vec!["localhost".to_string()];
+        // The layout older versions wrote.
+        let ca = Ca::generate().unwrap();
+        fs::write(&paths.ca_key, &ca.key_pem).unwrap();
+        fs::write(&paths.ca_cert, &ca.cert_pem).unwrap();
+        let server = tls::issue_server_cert(&ca, &sans).unwrap();
+        fs::write(&paths.server_key, &server.key_pem).unwrap();
+        fs::write(&paths.server_cert, &server.cert_pem).unwrap();
+
+        let (loaded, new) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(!new, "the existing CA is kept, not regenerated");
+        assert_eq!(loaded.key_pem, ca.key_pem);
+        let (key, issued) = load_or_init_server_cert(&paths, &loaded, &sans, &kek).unwrap();
+        assert!(!issued);
+        assert_eq!(key.as_slice(), server.key_pem.as_bytes());
+        assert!(!paths.ca_key.exists() && !paths.server_key.exists());
+        assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca.cert_pem);
+        assert_eq!(
+            fs::read_to_string(&paths.server_cert).unwrap(),
+            server.cert_pem
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rekey_dek_leaves_the_tls_key_seal_kek_alone() {
+        let dir = unique_dir("tls-rekey");
+        let paths = DataPaths::under(&dir);
+        let provider = DekProvider::Keyfile(keyfile_in(&dir));
+        let dek = resolve_dek(&paths, &provider).unwrap();
+        let (keys, _) = load_or_init_master(&paths, &dek).unwrap();
+        let kek = keys.tls_key_seal_kek().unwrap();
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+
+        rekey_master_dek(&paths, &provider).unwrap();
+
+        let dek2 = resolve_dek(&paths, &provider).unwrap();
+        let (keys2, _) = load_or_init_master(&paths, &dek2).unwrap();
+        let kek2 = keys2.tls_key_seal_kek().unwrap();
+        assert_eq!(kek.as_slice(), kek2.as_slice());
+        let (ca2, new) = load_or_init_ca(&paths, &kek2).unwrap();
+        assert!(!new);
+        assert_eq!(ca2.key_pem, ca.key_pem);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -- First-run admin bundle ---------------------------------------------
+
+    #[test]
+    fn admin_bundle_is_kept_only_for_an_active_unclaimed_admin() {
+        use BundleAction::*;
+        let id = || "admin-id".to_string();
+        assert_eq!(
+            admin_bundle_action(true, BundleOwner::Unclaimed(id())),
+            Keep(id())
+        );
+        for owner in [
+            BundleOwner::Claimed,
+            BundleOwner::Inactive,
+            BundleOwner::Gone,
+            BundleOwner::Unknown,
+        ] {
+            assert_eq!(admin_bundle_action(true, owner), Delete);
+        }
+        assert_eq!(
+            admin_bundle_action(false, BundleOwner::Unclaimed(id())),
+            Nothing
+        );
+        assert_eq!(admin_bundle_action(false, BundleOwner::Claimed), Nothing);
+    }
+
+    #[test]
+    fn admin_bundle_is_written_read_and_deleted_whole() {
+        let dir = unique_dir("admin-bundle");
+        let paths = DataPaths::under(&dir);
+        let ca = Ca::generate().unwrap();
+        let cert = tls::issue_client_cert(&ca, "admin", 1).unwrap();
+        let token = crate::auth::generate_token();
+        write_admin_bundle(&paths, &token, &cert, &ca.cert_pem, "https://x:8443").unwrap();
+        assert!(admin_bundle_present(&paths));
+        assert_eq!(admin_bundle_token(&paths).unwrap().as_str(), token);
+        // Without admin-token, the bundle still names the token.
+        fs::remove_file(&paths.admin_token).unwrap();
+        assert_eq!(admin_bundle_token(&paths).unwrap().as_str(), token);
+
+        delete_admin_bundle(&paths).unwrap();
+        assert!(!admin_bundle_present(&paths));
+        for p in admin_bundle_files(&paths) {
+            assert!(!p.exists(), "{} must be gone", p.display());
+        }
+        assert!(admin_bundle_token(&paths).is_none());
+        // Deleting again, with nothing left, is not an error.
+        delete_admin_bundle(&paths).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

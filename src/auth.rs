@@ -151,6 +151,8 @@ impl FromRequest for AuthenticatedClient {
                 (Some(c), Some(t)) if c.id == t.id => {
                     let mut x = c;
                     x.auth_method = AuthMethod::MutualTlsAndToken;
+                    // The bootstrap admin's first login deletes the first-run bundle.
+                    crate::persistence::claim_admin_bundle(&state.db, &state.data_dir, &x.id).await;
                     Ok(x)
                 }
                 (Some(_), Some(_)) => Err(actix_error::ErrorUnauthorized(
