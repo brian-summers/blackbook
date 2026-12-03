@@ -333,7 +333,7 @@ applog=$(compose logs --no-color blackbook 2>&1)
 leaks=$(grep -E "$LOGTAG|e2e-db-password|app-db-password|shared-token|shared-once|$LEGACY_KC|key_component|[?]domain=" <<<"$applog" | head -n 5 || true)
 if [ -z "$leaks" ]; then ok "the server log names no item, domain or file, and holds no key half"
 else bad "the server log names no item, domain or file, and holds no key half" "$leaks"; fi
-if [[ $applog == *"PUT /api/v1/files/{name} 200 "* ]] && [[ $applog == *"PUT /api/v1/files/{name} 400 "* ]]; then
+if [[ $applog == *"PUT /api/v1/files/{name} 201 "* ]] && [[ $applog == *"PUT /api/v1/files/{name} 400 "* ]]; then
     ok "it logs requests by route pattern and status"
 else bad "it logs requests by route pattern and status" "$(tail -n 20 <<<"$applog")"; fi
 
