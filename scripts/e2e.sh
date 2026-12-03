@@ -415,6 +415,7 @@ reads "with both, alice reads app-quorum" "$SECRET" \
     bbk alice get -D e2e app-quorum --request-id "$REQ"
 refuse "and the request is used up" 'approval_pending' \
     bbk alice get -D e2e app-quorum --request-id "$REQ"
+
 # No valid TOTP code can be made here, so these show only what holds without
 # one: a pending authenticator opens nothing, and enrollment can't be redone
 # or reset by just anyone.
@@ -446,6 +447,7 @@ refuse "admin can't reset their own MFA" '\[self_reset\]' bbk admin client mfa-r
 expect "admin resets mfa-carol's MFA" bbk admin client mfa-reset mfa-carol --yes
 says "after which mfa-carol can enroll afresh" 'otpauth://' bbk mfa-carol mfa enroll
 says "the audit log has the reset" 'mfa\.reset' bbk admin audit
+
 echo "== first-run credentials and private keys on the data volume"
 # The admin logged in long ago (its first request deleted the bundle), and the
 # CA and server private keys rest sealed under the master key, not as PEM.
@@ -461,6 +463,7 @@ expect "the CA and server private keys are sealed, with no plaintext copy" \
         ! grep -q "PRIVATE KEY" ca.key.sealed server.key.sealed'
 expect "ca.crt stays public plaintext" \
     compose exec -T blackbook grep -q "BEGIN CERTIFICATE" /opt/blackbook/data/ca.crt
+
 echo "== audit tamper evidence"
 # Only the CLI: whether tampering through Postgres is caught is for the unit
 # tests of the checks; here the legitimate paths must still work end to end.
@@ -476,6 +479,7 @@ says "the live chain verifies from the prune's MAC'd anchor" \
 says "a second prune continues from the first anchor" 'pruned [1-9]' \
     bbk admin audit --archive --keep-last 2 --prune
 says "and the chain still verifies" 'audit chain OK .*after the archive anchor' bbk admin audit --verify
+
 echo "== logs carry no names, tokens or key material"
 LOGTAG="logs-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 expect "admin creates domain $LOGTAG-dom" bbk admin domain create "$LOGTAG-dom"
@@ -512,6 +516,7 @@ else bad "the server log names no item, domain or file, and holds no key half" "
 if [[ $applog == *"PUT /api/v1/files/{name} 200 "* ]] && [[ $applog == *"PUT /api/v1/files/{name} 400 "* ]]; then
     ok "it logs requests by route pattern and status"
 else bad "it logs requests by route pattern and status" "$(tail -n 20 <<<"$applog")"; fi
+
 echo "== client-local trust: names, re-login, the unlock cache, download paths"
 # relogin WHO BUNDLE [LOGIN-ARGS...]: `login` to WHO's existing profile.
 relogin() { local who=$1 bundle=$2; shift 2; printf '%s' "$bundle" | bbk "$who" login "$@" -; }
