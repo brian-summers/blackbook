@@ -437,6 +437,40 @@ else bad "the server log names no item, domain or file, and holds no key half" "
 if [[ $applog == *"PUT /api/v1/files/{name} 200 "* ]] && [[ $applog == *"PUT /api/v1/files/{name} 400 "* ]]; then
     ok "it logs requests by route pattern and status"
 else bad "it logs requests by route pattern and status" "$(tail -n 20 <<<"$applog")"; fi
+echo "== client-local trust: names, re-login, the unlock cache, download paths"
+# relogin WHO BUNDLE [LOGIN-ARGS...]: `login` to WHO's existing profile.
+relogin() { local who=$1 bundle=$2; shift 2; printf '%s' "$bundle" | bbk "$who" login "$@" -; }
+for n in '../cn-evil' 'cn\evil' 'cn:evil' 'cn@evil' '~cn-evil' '.cn-evil' 'cn evil' 'con'; do
+    refuse "a new client can't be named '$n'" 'validation_error' bbk admin client create "$n"
+done
+refuse "a profile name that's a path is refused" "can't be a profile name" bbk_sh alice \
+    '/opt/blackbook/bin/bbk -P ../cn-x whoami'
+refuse "a login over alice's profile from a bundle for another server is refused" 'pass --replace' \
+    relogin alice "$ALICE" --server https://127.0.0.1:9
+refuse "--replace still needs that server to answer" 'error sending request' \
+    relogin alice "$ALICE" --server https://127.0.0.1:9 --replace
+expect "and alice's profile is untouched" bbk alice whoami
+says "a re-login with the same server and CA keeps alice's client master key" \
+    'Carried the existing client master key' relogin alice "$ALICE" --server https://blackbook:8443
+refuse "unlock refuses more than 24 hours" '1 to 1440' bbk alice unlock --ttl-minutes 1441
+expect "lock clears the key login cached" bbk alice lock
+expect "a command that asks for the passphrase caches no key" bbk_sh alice \
+    '/opt/blackbook/bin/bbk whoami >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
+same "unlock caches it in a 0700 directory, in a 0600 file" "700 600" bbk_sh alice \
+    '/opt/blackbook/bin/bbk unlock -t 5 >/dev/null && echo $(stat -c %a "$HOME/.bbk/agent" "$HOME/.bbk/agent/alice")'
+expect "an expired cached key is swept at the next start" bbk_sh alice \
+    'printf "{\"kek\":\"AAAA\",\"expires_at\":1}" > "$HOME/.bbk/agent/alice" &&
+     /opt/blackbook/bin/bbk profile ls >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
+expect "admin stores a file named like a dotfile" bbk_sh admin \
+    'printf x > /tmp/f && /opt/blackbook/bin/bbk file put /tmp/f --name .dl-dotfile >/dev/null'
+refuse "file get with no PATH won't write a dotfile into the current directory" 'file get NAME PATH' \
+    bbk_sh admin 'cd /tmp && /opt/blackbook/bin/bbk file get .dl-dotfile'
+expect "given a PATH, it writes it there" bbk_sh admin \
+    'cd /tmp && /opt/blackbook/bin/bbk file get .dl-dotfile ./.dl-dotfile && test -f /tmp/.dl-dotfile'
+expect "with no PATH, a plain name lands in the current directory" bbk_sh admin \
+    'cd /tmp && /opt/blackbook/bin/bbk file get blob && test -s /tmp/blob'
+refuse "but never over a file that's already there" 'already exists' bbk_sh admin \
+    'cd /tmp && printf old > blob && /opt/blackbook/bin/bbk file get blob'
 
 echo "== audit and persistence"
 says "audit log hash chain verifies" 'audit chain OK' bbk admin audit --verify

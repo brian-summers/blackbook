@@ -877,6 +877,17 @@ pub async fn create_client(
         return Err(AuthOpError::Invalid(format!(
             "client name may not start with '{USER_DOMAIN_PREFIX}' (reserved for private user domains)")));
     }
+    // A new client's name must be a valid profile name: `bbk login` names the
+    // profile after it, and the profile name becomes file names on the
+    // client's machine. That also keeps out `~` (user domains), `@` (groups),
+    // path syntax and control characters. Existing clients are unaffected.
+    if let Some(why) = crate::client::profile_name_problem(name) {
+        return Err(AuthOpError::Invalid(format!(
+            "client name {name:?} is not allowed: {why}. A client name is 1 to 64 characters \
+             from A-Z, a-z, 0-9, '.', '_' and '-', starting with a letter or digit, and not a \
+             Windows device name (CON, NUL, COM1, ...)"
+        )));
+    }
     let token = generate_token();
     let token_hash = hash_token(&token);
     let id = Id::new(16).encode();

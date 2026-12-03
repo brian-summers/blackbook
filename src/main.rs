@@ -151,7 +151,16 @@ enum Commands {
     ///
     /// By default the profile is named after the authenticated identity
     /// (`admin` → profile `admin`, `dave` → profile `dave`). Override the
-    /// target profile with the global `--profile/-P`.
+    /// target profile with the global `--profile/-P`, which you must do if
+    /// the identity's name can't be a profile name (1-64 characters from
+    /// A-Z, a-z, 0-9, '.', '_', '-', starting with a letter or digit).
+    ///
+    /// Logging in to a profile that already exists is a re-login (after
+    /// `client rotate`, say): it takes the profile's passphrase and keeps its
+    /// client master key. It is refused if the bundle's server URL or CA
+    /// differs from the profile's, unless you pass --replace.
+    ///
+    /// The profile is then active, and unlocked for 15 minutes.
     Login {
         /// Path to the bundle JSON (or `-` to read it from stdin).
         bundle: String,
@@ -159,18 +168,31 @@ enum Commands {
         /// admin bundle's default `127.0.0.1` isn't how you reach the host).
         #[arg(short = 's', long)]
         server: Option<String>,
+        /// Start an existing profile of the same name over, even though it's
+        /// pinned to another server or CA, or you can't open it. The old
+        /// profile file is renamed to `<name>.json.replaced-<time>`, not
+        /// deleted; its cached unlock key and default domain are cleared. The
+        /// new profile gets a new passphrase and a new client master key, so
+        /// items sealed under the old one (`--external-key`, resident files)
+        /// don't open from it.
+        #[arg(long)]
+        replace: bool,
     },
     /// Forget the active profile's saved session.
     Logout,
-    /// Unlock an encrypted profile for a while, caching the derived key in the
-    /// local agent so subsequent commands don't re-prompt. The passphrase
-    /// comes from $BLACKBOOK_PASSPHRASE or an interactive prompt.
+    /// Unlock an encrypted profile for a while, caching its derived key so
+    /// later commands don't ask for the passphrase. Only `unlock` and `login`
+    /// cache it: a command that asks for the passphrase doesn't. The
+    /// passphrase comes from $BLACKBOOK_PASSPHRASE or an interactive prompt.
+    /// While unlocked, the key is in $XDG_RUNTIME_DIR/bbk-agent (when that is
+    /// a private directory, as on most Linux systems) or else ~/.bbk/agent;
+    /// on Unix only you can read it. `lock` clears it.
     Unlock {
-        /// Minutes to keep the profile unlocked (default 15).
+        /// Minutes to keep the profile unlocked: 1 to 1440 (24 hours).
         #[arg(short = 't', long, default_value_t = 15)]
         ttl_minutes: u64,
     },
-    /// Clear the active profile's cached unlock key from the agent.
+    /// Clear the active profile's cached unlock key.
     Lock,
     /// Change the passphrase that encrypts the active profile (the credential
     /// bundle is re-sealed locally; the embedded client master key is preserved
@@ -531,7 +553,10 @@ enum FileCmd {
         #[arg(long, hide = true)]
         external_passphrase_env: bool,
     },
-    /// Download a file. Output defaults to ./<name> (or `-` for stdout).
+    /// Download a file to PATH (`-` for stdout). Without PATH it goes to
+    /// ./NAME, which must not exist yet, and only if NAME is a plain file
+    /// name: one with a path separator, ':', a leading '.', a control
+    /// character or a Windows device name needs an explicit PATH.
     Get {
         name: String,
         path: Option<PathBuf>,
@@ -2125,10 +2150,102 @@ struct LoginBundle {
     // unknown fields, so we don't model them here.
 }
 
+/// What a login finds already saved under the profile name it is to use.
+enum PriorProfile {
+    /// Nothing: a new profile.
+    New,
+    /// The same server and CA (a re-login, e.g. after `client rotate`): its
+    /// client master key carries over, sealed again under its passphrase
+    /// (`None` for a legacy plaintext profile, which had none).
+    Same {
+        cmk: Option<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+    /// `--replace`: set aside, and started over.
+    Replaced,
+}
+
+/// Look at the profile `profile` before a login saves `new` over it. A
+/// re-login has to open it (with its passphrase) and match its server URL
+/// and CA; otherwise it's refused unless `replace`. Nothing is changed here.
+fn prior_profile(profile: &str, new: &client::Session, replace: bool) -> Result<PriorProfile> {
+    let Some(bytes) = client::Session::read_saved(profile)? else {
+        return Ok(PriorProfile::New);
+    };
+    if replace {
+        return Ok(PriorProfile::Replaced);
+    }
+    let start_over = format!(
+        "use another profile name (`bbk -P NAME login …`), or pass --replace to set \
+         '{profile}' aside and start it over with a new client master key"
+    );
+    let (old, passphrase): (client::Session, _) = match credstore::sealed_profile(&bytes) {
+        Some(env) => {
+            let pass = credstore::resolve_passphrase(
+                None,
+                &format!("Passphrase for existing profile '{profile}': "),
+                false,
+            )
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "profile '{profile}' already exists and is passphrase-protected: {e}. \
+                     Logging in to it again needs its passphrase; or {start_over}."
+                ))
+            })?;
+            let inner = env.open_with_passphrase(&pass).map_err(|_| {
+                AppError::Config(format!(
+                    "that passphrase doesn't open the existing profile '{profile}'. Log in \
+                     again with its passphrase, or {start_over}."
+                ))
+            })?;
+            (serde_json::from_slice(&inner)?, Some(pass))
+        }
+        None => (
+            serde_json::from_slice(&bytes).map_err(|e| {
+                AppError::Config(format!(
+                    "the existing profile '{profile}' can't be read ({e}); {start_over}."
+                ))
+            })?,
+            None,
+        ),
+    };
+    let server_differs = !client::same_server(&old.server, &new.server);
+    // A legacy profile may pin no CA (it can't connect until it does): then
+    // only its server URL can be checked, and it has to match.
+    let ca_differs = match (old.ca_pem.as_deref(), new.ca_pem.as_deref()) {
+        (Some(old_ca), Some(new_ca)) => !client::same_ca(old_ca, new_ca),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if server_differs || ca_differs {
+        let what = match (server_differs, ca_differs) {
+            (true, true) => format!("a different server ({:?}) and CA", new.server),
+            (true, false) => format!("a different server ({:?})", new.server),
+            _ => "a different CA".to_string(),
+        };
+        return Err(AppError::Config(format!(
+            "profile '{profile}' is pinned to {} and its CA, but this bundle is for {what}. \
+             Logging in over it would carry the profile's client master key to the other \
+             server, so it is refused. If you trust this bundle, {start_over}.",
+            old.server
+        )));
+    }
+    if old.ca_pem.is_none() {
+        eprintln!(
+            "note: profile '{profile}' pinned no CA; from now on it is pinned to this bundle's."
+        );
+    }
+    Ok(PriorProfile::Same {
+        cmk: old.cmk.clone(),
+        passphrase,
+    })
+}
+
 async fn cmd_login(
     bundle: String,
     server_override: Option<String>,
     profile_override: Option<String>,
+    replace: bool,
 ) -> Result<()> {
     let raw = if bundle == "-" {
         use std::io::Read;
@@ -2180,51 +2297,93 @@ async fn cmd_login(
         )));
     }
 
+    // A profile named on the command line is looked at before the bundle's
+    // server is contacted: a re-login to another server or CA stops here.
+    let mut prior = None;
+    if let Some(p) = profile_override.as_deref() {
+        client::check_profile_name(p)?;
+        prior = Some(prior_profile(p, &session, replace)?);
+    }
+
     let bb = client::BlackbookClient::from_session(&session)?;
     let me = bb.whoami().await?;
     // Profile defaults to the authenticated identity's name; --profile/-P
-    // (or $BLACKBOOK_PROFILE) overrides.
-    let profile = profile_override.unwrap_or_else(|| me.name.clone());
+    // (or $BLACKBOOK_PROFILE) overrides. The server's name becomes a file
+    // name, so it has to be a valid profile name.
+    let profile = match profile_override {
+        Some(p) => p,
+        None => {
+            if let Some(why) = client::profile_name_problem(&me.name) {
+                return Err(AppError::Config(format!(
+                    "the server calls this identity {:?}, which can't be a profile name ({why}). \
+                     Choose one: `bbk -P NAME login …`.",
+                    me.name
+                )));
+            }
+            me.name.clone()
+        }
+    };
 
     // Decide whether this is a *fresh* login (mint a new CMK + new passphrase)
     // or a *re-login* into an existing profile (carry the CMK forward, reuse
     // the existing passphrase) — the latter is what `client rotate` does, and
     // a fresh CMK there would orphan all prior CMK-sealed external data.
-    let existing = client::Session::load_named(&profile).ok();
-    let carried_cmk = existing.as_ref().and_then(|s| s.cmk.clone());
-    let reuse = carried_cmk.is_some();
-
-    let pass = if reuse {
-        // Re-login: the user must prove the existing passphrase (no confirm).
-        credstore::resolve_passphrase(
-            None,
-            &format!("Passphrase for existing profile '{profile}': "),
-            false,
-        )
-        .map_err(|e| {
-            AppError::Config(format!("the existing profile is passphrase-protected: {e}"))
-        })?
-    } else {
+    let prior = match prior {
+        Some(p) => p,
+        None => prior_profile(&profile, &session, replace)?,
+    };
+    let choose = || {
         credstore::resolve_passphrase(None, "Choose a passphrase to protect this profile: ", true)
             .map_err(|e| {
-            AppError::Config(format!(
-                "a passphrase is required to protect local credentials: {e}"
-            ))
-        })?
+                AppError::Config(format!(
+                    "a passphrase is required to protect local credentials: {e}"
+                ))
+            })
     };
+    let replacing = matches!(prior, PriorProfile::Replaced);
+    let (carried_cmk, pass) = match prior {
+        PriorProfile::Same {
+            cmk,
+            passphrase: Some(pass),
+        } => (cmk, pass),
+        PriorProfile::Same {
+            cmk,
+            passphrase: None,
+        } => (cmk, choose()?),
+        PriorProfile::New | PriorProfile::Replaced => (None, choose()?),
+    };
+    let reuse = carried_cmk.is_some();
 
     // Carry the prior CMK forward; only mint one if there was none.
     session.cmk = carried_cmk;
     let minted = session.ensure_cmk();
 
-    let path = session.save_encrypted(&profile, &pass)?;
+    if replacing {
+        credstore::agent_clear(&profile);
+        client::Session::clear_domain_pref(&profile)?;
+        for aside in client::Session::set_aside(&profile)? {
+            println!(
+                "Set the old profile '{profile}' aside as {} (--replace). Its client master key \
+                 is only in that file: items sealed under it don't open from the new profile.",
+                aside.display()
+            );
+        }
+    }
+    let (path, kek) = session.save_encrypted(&profile, &pass)?;
+    // `login` leaves the profile unlocked, as `bbk unlock` would for 15 minutes.
+    if let Err(e) =
+        credstore::agent_store(&profile, kek.as_slice(), credstore::DEFAULT_AGENT_TTL_SECS)
+    {
+        eprintln!("warning: couldn't cache the unlock key ({e}); run `bbk unlock` to unlock it");
+    }
     println!(
         "Logged in to {} as {} ({}) via {}.",
         session.server, me.name, me.role, me.auth_method
     );
     println!(
-        "Saved encrypted profile '{profile}' ({}); it is now active and unlocked.",
-        path.display()
+        "Saved encrypted profile '{profile}' ({}); it is now active, and unlocked for {} minutes.",
+        path.display(),
+        credstore::DEFAULT_AGENT_TTL_SECS / 60
     );
     if reuse && !minted {
         println!(
@@ -2241,8 +2400,16 @@ async fn cmd_login(
     // Default this profile to the identity's private user domain, so commands
     // land in the user's own namespace without needing -D. Only set it if the
     // user hasn't already chosen a default via `domain use` (explicit wins).
+    // The server names the domain, so it's saved only if it is a well-formed
+    // private domain name.
     if let Some(ud) = me.user_domain.as_deref() {
-        if client::Session::read_domain_pref(&profile).is_none() {
+        if !client::is_private_domain_name(ud) {
+            eprintln!(
+                "note: the server's name for your user domain, {ud:?}, isn't a well-formed \
+                 private domain name ('~' and a profile-style name), so it wasn't saved as \
+                 the profile's default (set one with `blackbook -P {profile} domain use NAME`)."
+            );
+        } else if client::Session::read_domain_pref(&profile).is_none() {
             client::Session::write_domain_pref(&profile, ud)?;
             println!("Default domain for '{profile}' set to your user domain '{ud}' (change with `blackbook -P {profile} domain use NAME`).");
         }
@@ -2266,9 +2433,11 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
             }
         }
         ProfileCmd::Use { name } => {
-            // Make sure it exists before switching.
-            client::Session::load_named(&name)
-                .map_err(|_| AppError::Config(format!("no such profile '{name}'")))?;
+            // Make sure it exists before switching. (Switching opens nothing,
+            // so it doesn't ask for the passphrase.)
+            if !client::Session::exists(&name)? {
+                return Err(AppError::Config(format!("no such profile '{name}'")));
+            }
             client::Session::write_active_pointer(&name)?;
             println!("active profile is now '{name}'");
         }
@@ -2296,6 +2465,9 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
                     return Ok(());
                 }
             }
+            client::check_profile_name(&name)?;
+            // Its cached unlock key goes with it.
+            credstore::agent_clear(&name);
             if client::Session::clear_named(&name)? {
                 println!("deleted profile '{name}'");
             } else {
@@ -2324,7 +2496,9 @@ fn build_client(
 
 async fn cmd_logout() -> Result<()> {
     let profile = client::active_profile();
-    // Drop any cached unlock key first so the credential can't be reopened.
+    client::check_profile_name(&profile)?;
+    // Drop any cached unlock key first, wherever it is, so the credential
+    // can't be reopened.
     credstore::agent_clear(&profile);
     if client::Session::clear()? {
         println!("Logged out of profile '{profile}'.");
@@ -2335,6 +2509,7 @@ async fn cmd_logout() -> Result<()> {
 }
 
 async fn cmd_unlock(ttl_minutes: u64) -> Result<()> {
+    let ttl = credstore::unlock_ttl_secs(ttl_minutes).map_err(AppError::Config)?;
     let profile = client::active_profile();
     let path = client::Session::path_for(&profile).map_err(|e| AppError::Config(e.to_string()))?;
     let bytes = std::fs::read(&path).map_err(|_| {
@@ -2356,15 +2531,15 @@ async fn cmd_unlock(ttl_minutes: u64) -> Result<()> {
         .map_err(|e| AppError::Config(e.to_string()))?;
     env.open_with_kek(kek.as_slice())
         .map_err(|_| AppError::Config("wrong passphrase — profile not unlocked".into()))?;
-    let ttl = ttl_minutes.saturating_mul(60);
     credstore::agent_store(&profile, kek.as_slice(), ttl)
         .map_err(|e| AppError::Config(e.to_string()))?;
-    println!("Profile '{profile}' unlocked for {ttl_minutes} minute(s).");
+    println!("Profile '{profile}' unlocked for {ttl_minutes} minute(s); `bbk lock` locks it now.");
     Ok(())
 }
 
 async fn cmd_lock() -> Result<()> {
     let profile = client::active_profile();
+    client::check_profile_name(&profile)?;
     if credstore::agent_clear(&profile) {
         println!("Profile '{profile}' locked (cached key cleared).");
     } else {
@@ -2422,17 +2597,18 @@ async fn cmd_passphrase(old: Option<String>, new: Option<String>) -> Result<()> 
         ));
     }
 
-    // Re-seal the exact inner bundle under the new passphrase, write atomically,
-    // and refresh the agent so the session stays unlocked.
+    // Re-seal the exact inner bundle under the new passphrase, and write it
+    // owner-only and atomically. A cached unlock key was for the old envelope
+    // and opens nothing now: clear it rather than cache a new one (only
+    // `unlock` and `login` cache keys).
     let sealed =
         credstore::seal_profile(&new_pp, &inner).map_err(|e| AppError::Config(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&sealed)?)?;
-    std::fs::rename(&tmp, &path)?;
-    if let Ok(kek) = sealed.derive_kek(&new_pp) {
-        let _ = credstore::agent_store(&profile, kek.as_slice(), credstore::DEFAULT_AGENT_TTL_SECS);
-    }
+    credstore::write_private(&path, &serde_json::to_vec_pretty(&sealed)?)?;
+    let was_unlocked = credstore::agent_clear(&profile);
     println!("✓ passphrase changed for profile '{profile}'. The client master key was preserved — all external data still decrypts.");
+    if was_unlocked {
+        println!("The profile is locked now; `bbk unlock` unlocks it with the new passphrase.");
+    }
     Ok(())
 }
 
@@ -3541,6 +3717,131 @@ async fn cmd_tunnel(cmd: TunnelCmd) -> Result<()> {
     }
 }
 
+/// Where `file get NAME` writes when it's given no PATH: `./NAME`, and only
+/// if NAME is a plain file name. NAME is often the server's (the web
+/// console's Download button fills it in from the file list), so anything
+/// that could put the file other than as a new, ordinary file in the current
+/// directory is refused, with a request for an explicit PATH: a path
+/// separator (`/` or `\`), `:` (a drive or a Windows stream), a leading `.`
+/// (`.`, `..`, or a hidden file such as `.bashrc` that a shell or tool would
+/// load), a control character, a trailing `.` or space (which Windows drops),
+/// or a Windows device name (`CON`, `nul.txt`).
+fn default_download_path(name: &str) -> Result<PathBuf> {
+    let why = if name.is_empty() {
+        Some("it is empty")
+    } else if name.contains(['/', '\\']) {
+        Some("it contains a path separator")
+    } else if name.contains(':') {
+        Some("it contains ':' (a drive or stream)")
+    } else if name.chars().any(char::is_control) {
+        Some("it contains a control character")
+    } else if name.starts_with('.') {
+        Some("it starts with '.'")
+    } else if name.ends_with(['.', ' ']) {
+        Some("it ends with '.' or a space")
+    } else if name.len() > 255 {
+        Some("it is longer than 255 bytes")
+    } else if client::is_windows_device_name(name) {
+        Some("it is a Windows device name")
+    } else {
+        // Whatever the checks above miss: it must be exactly one ordinary
+        // path component, on this platform's terms.
+        let mut parts = std::path::Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(n)), None) if n == name => None,
+            _ => Some("it isn't a plain file name"),
+        }
+    };
+    match why {
+        None => Ok(PathBuf::from(name)),
+        Some(why) => Err(AppError::Config(format!(
+            "not deriving where to save the file from its name {name:?}: {why}. Give the \
+             path to write it to: `bbk file get NAME PATH` (`-` for stdout)."
+        ))),
+    }
+}
+
+/// `~/.bbk/resident/<stash_id>`, for an id this CLI makes (32 hex digits and
+/// `.bbkr`). Ids come from the local index; checking them means the index
+/// can't name a file outside the stash directory.
+fn resident_stash_path(stash_id: &str) -> Result<PathBuf> {
+    let ok = stash_id
+        .strip_suffix(".bbkr")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !ok {
+        return Err(AppError::Config(format!(
+            "the resident index names a stash {stash_id:?} that bbk didn't make; not reading it"
+        )));
+    }
+    Ok(resident_dir()?.join(stash_id))
+}
+
+#[cfg(test)]
+mod download_path_tests {
+    use super::*;
+
+    #[test]
+    fn default_download_path_is_a_plain_name_in_the_current_directory() {
+        for ok in [
+            "blob",
+            "report.pdf",
+            "a b.txt",
+            "x..y",
+            "café.txt",
+            "console.log",
+        ] {
+            assert_eq!(
+                default_download_path(ok).unwrap(),
+                PathBuf::from(ok),
+                "{ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".bashrc",
+            ".env",
+            "../x",
+            "a/b",
+            "/etc/passwd",
+            "a\\b",
+            "C:\\Users\\Public\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\u.cmd",
+            "\\\\server\\share\\x",
+            "C:x",
+            "file.txt:stream",
+            "nl\nx",
+            "esc\u{1b}[2J",
+            "nul\0x",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "nul.txt",
+            "Com1.log",
+            &"x".repeat(256),
+        ] {
+            let err = default_download_path(bad).unwrap_err().to_string();
+            assert!(err.contains("bbk file get NAME PATH"), "{bad:?}: {err}");
+            assert!(!err.contains('\n') && !err.contains('\u{1b}'), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn resident_stash_ids_are_ours() {
+        let id = format!("{}.bbkr", "0123456789abcdef".repeat(2));
+        assert!(resident_stash_path(&id).unwrap().ends_with(&id));
+        for bad in [
+            "../../.ssh/id_ed25519",
+            "x.bbkr",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdeg.bbkr",
+            "../0123456789abcdef0123456789abcd.bbkr",
+        ] {
+            assert!(resident_stash_path(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
 async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> Result<()> {
     let session = client::Session::load()?;
     let bb = build_client(&session, domain, mfa)?;
@@ -3625,7 +3926,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                 let (stash, kc_b64, _) = resident_seal(&key, &body, &name)?;
                 // Persist the stash file under ~/.bbk/resident/<id>.bbkr.
                 let stash_id = format!("{}.bbkr", blackbook_core::Id::new(16).to_hex());
-                let stash_path = resident_dir()?.join(&stash_id);
+                let stash_path = resident_stash_path(&stash_id)?;
                 std::fs::create_dir_all(resident_dir()?)?;
                 std::fs::write(&stash_path, &stash)?;
                 // The body uploaded to the server is the client ciphertext only
@@ -3751,6 +4052,22 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             wait_timeout,
             external_passphrase,
         } => {
+            // With no PATH, decide where the file goes before reading it, so a
+            // name that can't be saved as is doesn't use up a limited read.
+            let default_out = match path {
+                Some(_) => None,
+                None => {
+                    let out = default_download_path(&name)?;
+                    if std::fs::symlink_metadata(&out).is_ok() {
+                        return Err(AppError::Config(format!(
+                            "{} already exists; give a PATH to write the file to \
+                             (an explicit PATH is overwritten)",
+                            out.display()
+                        )));
+                    }
+                    Some(out)
+                }
+            };
             let kind = share_api::ItemKind::File;
             let (bb_ref, rid) = (&bb, request_id.as_deref());
             let read = |held: Option<String>| {
@@ -3802,7 +4119,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
                              this machine doesn't hold the ciphertext"
                     ))
                 })?;
-                let stash = std::fs::read(resident_dir()?.join(stash_id))
+                let stash = std::fs::read(resident_stash_path(stash_id)?)
                     .map_err(|e| AppError::Config(format!("reading resident stash: {e}")))?;
                 let (header, ct) = resident_parse(&stash)?;
                 resident_open(&header, &ct, &kc, &session, external_passphrase)?
@@ -3828,18 +4145,32 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             } else {
                 dl.bytes
             };
-            match path.as_deref().and_then(|p| p.to_str()) {
-                Some("-") => {
+            match path.as_deref() {
+                Some(p) if p == std::path::Path::new("-") => {
                     use std::io::Write;
                     std::io::stdout().write_all(&bytes)?;
                 }
                 Some(p) => {
                     std::fs::write(p, &bytes)?;
-                    eprintln!("wrote {} bytes to {}", bytes.len(), p);
+                    eprintln!("wrote {} bytes to {}", bytes.len(), p.display());
                 }
                 None => {
-                    let out = PathBuf::from(&name);
-                    std::fs::write(&out, &bytes)?;
+                    // A new file only: never through a file or link that
+                    // appeared since the check above.
+                    use std::io::Write;
+                    let out = default_out
+                        .ok_or_else(|| AppError::Config("no path to write the file to".into()))?;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&out)
+                        .map_err(|e| {
+                            AppError::Config(format!(
+                                "{}: {e}; give a PATH to write the file to",
+                                out.display()
+                            ))
+                        })?;
+                    f.write_all(&bytes)?;
                     eprintln!("wrote {} bytes to {}", bytes.len(), out.display());
                 }
             }
@@ -3905,7 +4236,7 @@ async fn cmd_file(cmd: FileCmd, domain: Option<String>, mfa: Option<String>) -> 
             // Detect locally (the stash is what we'd rewrap) without a download.
             let idx = resident_index_load();
             if let Some(stash_id) = idx.get(&resident_key(&dom, &name)).cloned() {
-                let stash_path = resident_dir()?.join(&stash_id);
+                let stash_path = resident_stash_path(&stash_id)?;
                 let stash = std::fs::read(&stash_path)
                     .map_err(|e| AppError::Config(format!("reading resident stash: {e}")))?;
                 let (header, ct) = resident_parse(&stash)?;
@@ -4853,6 +5184,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.log_level);
 
+    // Drop expired (or otherwise unusable) cached unlock keys now, rather
+    // than leave them on disk until something next reads them.
+    credstore::agent_sweep();
+
     // Resolve which credential profile this invocation uses, in precedence
     // order: explicit --profile/-P (or $BLACKBOOK_PROFILE, via clap `env`) →
     // the persisted `~/.bbk/active` pointer → `default`. Stashed once so every
@@ -5223,9 +5558,11 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             .await?;
         }
 
-        Commands::Login { bundle, server } => {
-            cmd_login(bundle, server, cli.profile.clone()).await?
-        }
+        Commands::Login {
+            bundle,
+            server,
+            replace,
+        } => cmd_login(bundle, server, cli.profile.clone(), replace).await?,
         Commands::Logout => cmd_logout().await?,
         Commands::Unlock { ttl_minutes } => cmd_unlock(ttl_minutes).await?,
         Commands::Lock => cmd_lock().await?,

@@ -70,7 +70,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    Credentials on your own machine are encrypted under an Argon2id-derived key. A copied `~/.bbk` folder is inert without your passphrase.
+    Credentials on your own machine are encrypted under an Argon2id-derived key. A copied `~/.bbk` folder is inert without your passphrase, unless a profile was unlocked (`bbk unlock`, at most 24 hours) when it was copied.
 
 </div>
 
