@@ -225,7 +225,7 @@ Expected variables:
 Key settings:
 
 - **Security**: SCRAM-SHA-256 password hashing, connection logging
-- **Logging**: All statements logged for audit trail
+- **Logging**: connections, schema changes, errors and statements slower than 250 ms, never their parameter values (see [Audit Logging](#audit-logging))
 - **Performance**: Tuned for 1GB shared buffers
 - **WAL**: Write-Ahead Logging enabled for recovery
 
@@ -284,6 +284,8 @@ Creates:
 Both scripts carry their own OpenSSL config, so they work with any OpenSSL build, including Windows builds (such as the one bundled with Strawberry Perl) whose default `openssl.cnf` is missing. To serve other names, edit `subjectAltName` in the script.
 
 `bbk` offers only the post-quantum `X25519MLKEM768` key exchange, so a proxy that terminates TLS must support it (nginx or HAProxy built on OpenSSL 3.5 or later).
+
+A proxy that terminates TLS sees every request URL, and the URLs carry item, key, client and domain names (`/api/v1/files/{name}`, `?domain=`). Blackbook's own request log leaves them out; make the proxy's access log leave them out too, or turn it off. Key material never travels in a URL.
 
 For production reverse-proxy certs obtain them from a trusted CA (DigiCert, Let's Encrypt, your organisation's CA). The Blackbook server itself will continue to use its own internal CA regardless of what the proxy presents to external clients.
 
@@ -389,7 +391,11 @@ This prevents:
 
 ### Audit Logging
 
-PostgreSQL logs all operations:
+Blackbook's audit trail is its hash-chained audit table (`bbk audit`, `bbk audit --verify`). The container logs are operational, and carry no secret metadata:
+
+- **Blackbook** logs each request as one line: the method, the route pattern it matched, the status and the duration, such as `PUT /api/v1/files/{name} 200 4.2ms`. A request that matches no route shows `<unmatched>`. It never logs the path, the query string, a header, the peer address or a body, so no item, key, client or domain name, token or key material reaches the log. Its other lines (startup, `delete_on_read` and `max_reads` events, errors) refer to items by opaque id.
+- **PostgreSQL** logs connections, schema changes, errors and statements slower than 250 ms, never their parameter values (`log_parameter_max_length = 0` in `config/postgres.conf`).
+
 ```bash
 # View PostgreSQL logs
 docker-compose logs postgres | grep LOG
@@ -398,10 +404,14 @@ docker-compose logs postgres | grep LOG
 docker-compose logs blackbook
 ```
 
+`RUST_LOG` sets Blackbook's level, `info` by default; `warn` drops the request lines. Raising it to `debug` or `trace` raises only Blackbook's own logs: the HTTP, TLS and web-framework libraries never log above `info`, because at debug level they print URLs, headers and frames.
+
+> **Logs from a server older than 0.4.2 are sensitive.** Such a server logged each request line in full, so its logs hold item, key, client and domain names and, for every resident file uploaded to it, the server's half of the file's split key. Restrict and expire those logs (including copies in aggregators and backups), and rotate the resident files uploaded before the upgrade: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers).
+
 Log storage:
 
-- PostgreSQL: `/var/log/postgresql/` in container (ephemeral)
-- Blackbook: stdout (Docker logs)
+- PostgreSQL: stderr (Docker logs; `logging_collector` is off)
+- Blackbook: stderr (Docker logs)
 
 For persistent logs:
 ```bash
@@ -555,6 +565,8 @@ docker-compose up -d blackbook
 docker-compose logs blackbook
 ```
 
+**Upgrading from a server older than 0.4.2**: its logs contain names and resident-file key halves, so treat them as sensitive and rotate (re-upload) the resident files uploaded before the upgrade, as [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers) describes. Clients need the new `bbk` too: the server refuses a resident, client-side-encrypted or K-of-N file upload from an older one, which would put key material or names in the URL. `docker-compose restart postgres` applies the new `config/postgres.conf`, which stops Postgres logging query parameters.
+
 **Update PostgreSQL Version**:
 ```bash
 # WARNING: This requires database migration
@@ -679,12 +691,14 @@ docker-compose restart
 # Update .env
 RUST_LOG=debug
 
-# Restart
-docker-compose restart blackbook
+# Recreate the container so it picks up the new environment
+docker-compose up -d blackbook
 
 # View debug logs
 docker-compose logs -f blackbook | grep -i debug
 ```
+
+`debug` and `trace` raise only Blackbook's own logs, which still hold no names, tokens or key material. The HTTP, TLS and web-framework libraries stay at `info` whatever `RUST_LOG` says, because at debug level they print URLs, headers and frames. The same holds for the CLI's `bbk -L debug`.
 
 **Access container shell** (for investigation):
 ```bash

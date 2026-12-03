@@ -496,6 +496,12 @@ impl DomainQuery {
 /// is the raw file bytes, so flags can't ride in a JSON body the way they do
 /// for secrets). Parsed alongside `DomainQuery` — each `web::Query` extractor
 /// ignores fields it doesn't declare. Mirrors the secret `put` flags + K-of-N.
+///
+/// Only flags, numbers and key ids belong here. Key material and client names
+/// ride in headers ([`UploadHeaders`]): a URL is the part of a request that
+/// ends up in logs. `signatories`, `meta` and `key_component` are declared
+/// only so that a client still sending them here is refused
+/// ([`Self::url_borne_secrets`]), never served.
 #[derive(Debug, Deserialize, Default)]
 pub struct FilePolicyQuery {
     #[serde(default)]
@@ -512,30 +518,30 @@ pub struct FilePolicyQuery {
     pub no_overwrite: Option<bool>,
     #[serde(default)]
     pub overwrite: Option<bool>,
-    /// K-of-N threshold. Requires `signatories`.
+    /// K-of-N threshold. Requires the signatories, in [`SIGNATORIES_HEADER`].
     #[serde(default)]
     pub quorum: Option<i32>,
-    /// Comma-separated client names allowed to approve.
+    /// Refused: the signatories' names now ride in [`SIGNATORIES_HEADER`].
     #[serde(default)]
     pub signatories: Option<String>,
     /// Client-side ("external") storage: the request body is already the
     /// client's ciphertext; the server stores it verbatim and keeps the
-    /// base64 `meta` (salt + wrapped DEK) alongside.
+    /// base64 meta (salt + wrapped DEK, in [`EXTERNAL_META_HEADER`]) alongside.
     #[serde(default)]
     pub external: Option<bool>,
-    /// base64 of the external meta ({salt, wrapped_dek}); required when
-    /// `external=true`.
+    /// Refused: the external meta now rides in [`EXTERNAL_META_HEADER`].
     #[serde(default)]
     pub meta: Option<String>,
     /// Phase 4 "resident" file: the ciphertext lives on the *client's* disk;
-    /// the server stores only a manifest + the client-supplied `key_component`
-    /// (the server's half of the split file key). Body is the client ciphertext
-    /// only when `server_copy=true` (an opt-in encrypted backup); otherwise the
-    /// body is discarded after hashing.
+    /// the server stores only a manifest + the client-supplied key component
+    /// (the server's half of the split file key, in [`KEY_COMPONENT_HEADER`]).
+    /// Body is the client ciphertext only when `server_copy=true` (an opt-in
+    /// encrypted backup); otherwise the body is discarded after hashing.
     #[serde(default)]
     pub resident: Option<bool>,
-    /// base64 of the server's key-component half (`Kf_s`); required when
-    /// `resident=true`. Stored wrapped under `file_dek_kek` at rest.
+    /// Refused: the server's key half (`Kf_s`) now rides in
+    /// [`KEY_COMPONENT_HEADER`]. In a URL it reached the request log in
+    /// plaintext, which undid the split-key custody.
     #[serde(default)]
     pub key_component: Option<String>,
     /// Keep an encrypted backup copy of the client ciphertext server-side.
@@ -562,24 +568,233 @@ impl FilePolicyQuery {
             no_overwrite: self.no_overwrite.unwrap_or(false),
         }
     }
-    /// Parse the K-of-N policy (threshold + signatory names), if requested.
-    fn access_policy(&self) -> std::result::Result<Option<AccessPolicy>, String> {
-        match (self.quorum, self.signatories.as_deref()) {
-            (None, None) | (None, Some("")) => Ok(None),
-            (Some(_), None) | (Some(_), Some("")) => Err("quorum requires signatories".into()),
+    /// Parse the K-of-N policy, if requested: the threshold from the query,
+    /// the signatory names from [`SIGNATORIES_HEADER`] (`signatories`).
+    fn access_policy(
+        &self,
+        signatories: Option<&[String]>,
+    ) -> std::result::Result<Option<AccessPolicy>, String> {
+        let sigs: Option<Vec<String>> = signatories.map(|s| {
+            s.iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        });
+        match (self.quorum, sigs) {
+            (None, None) => Ok(None),
             (None, Some(_)) => Err("signatories requires quorum".into()),
-            (Some(k), Some(s)) => {
-                let sigs: Vec<String> = s
-                    .split(',')
-                    .map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty())
-                    .collect();
-                Ok(Some(AccessPolicy {
-                    threshold_k: k,
-                    signatories: sigs,
-                }))
-            }
+            (Some(_), None) => Err("quorum requires signatories".into()),
+            (Some(_), Some(s)) if s.is_empty() => Err("quorum requires signatories".into()),
+            (Some(k), Some(sigs)) => Ok(Some(AccessPolicy {
+                threshold_k: k,
+                signatories: sigs,
+            })),
         }
+    }
+    /// The parameters this query carries that belong in headers: key material
+    /// and names, which an older `bbk` put in the URL. The upload refuses
+    /// them rather than read them, so a URL is never a way in for them.
+    fn url_borne_secrets(&self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if self.key_component.is_some() {
+            found.push("key_component");
+        }
+        if self.meta.is_some() {
+            found.push("meta");
+        }
+        if self.signatories.is_some() {
+            found.push("signatories");
+        }
+        found
+    }
+}
+
+/// Request header carrying a resident upload's server key half (`Kf_s`),
+/// base64. The download hands it back under the same name.
+pub(crate) const KEY_COMPONENT_HEADER: &str = "X-Blackbook-Key-Component";
+/// Request header carrying an external upload's meta (salt + wrapped data
+/// key), base64. The download hands it back under the same name.
+pub(crate) const EXTERNAL_META_HEADER: &str = "X-Blackbook-External-Meta";
+/// Request header carrying a K-of-N upload's signatory names; see
+/// [`encode_signatories_header`].
+pub(crate) const SIGNATORIES_HEADER: &str = "X-Blackbook-Signatories";
+
+/// Encode signatory names for [`SIGNATORIES_HEADER`]: base64 of a JSON array.
+/// A header value must be ASCII, and this carries any name unchanged, commas
+/// included.
+pub(crate) fn encode_signatories_header(names: &[String]) -> String {
+    use base64::Engine as _;
+    // Serializing a list of strings can't fail; an empty value would be
+    // refused by the server anyway.
+    base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(names).unwrap_or_default())
+}
+
+/// Decode [`SIGNATORIES_HEADER`]. Anything but base64 of a JSON array of
+/// strings is refused.
+fn decode_signatories_header(value: &str) -> std::result::Result<Vec<String>, String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| format!("{SIGNATORIES_HEADER} is not valid base64"))?;
+    serde_json::from_slice(&raw)
+        .map_err(|_| format!("{SIGNATORIES_HEADER} is not a JSON list of client names"))
+}
+
+/// A request header that may appear at most once. Absent is `Ok(None)`; a
+/// repeated or non-ASCII value is refused rather than guessed at.
+fn single_header<'a>(
+    headers: &'a actix_web::http::header::HeaderMap,
+    name: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    let mut values = headers.get_all(name);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(format!("{name} was sent more than once"));
+    }
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| format!("{name} is not valid ASCII"))
+}
+
+/// The parts of a file upload that ride in headers rather than the URL. No
+/// `Debug`: the key component is key material.
+#[derive(Default)]
+struct UploadHeaders {
+    key_component: Option<String>,
+    meta: Option<String>,
+    signatories: Option<Vec<String>>,
+}
+
+impl UploadHeaders {
+    fn parse(headers: &actix_web::http::header::HeaderMap) -> std::result::Result<Self, String> {
+        Ok(Self {
+            key_component: single_header(headers, KEY_COMPONENT_HEADER)?.map(str::to_string),
+            meta: single_header(headers, EXTERNAL_META_HEADER)?.map(str::to_string),
+            signatories: single_header(headers, SIGNATORIES_HEADER)?
+                .map(decode_signatories_header)
+                .transpose()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod upload_header_tests {
+    use super::*;
+    use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_static(k),
+                HeaderValue::from_bytes(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn signatories_round_trip_any_name() {
+        let sigs = names(&["alice", "bob,the,builder", "  spaced ", "émile", ""]);
+        let encoded = encode_signatories_header(&sigs);
+        assert!(encoded.is_ascii(), "a header value must be ASCII");
+        assert!(HeaderValue::from_str(&encoded).is_ok());
+        assert_eq!(decode_signatories_header(&encoded).unwrap(), sigs);
+    }
+
+    #[test]
+    fn signatories_header_refuses_anything_else() {
+        use base64::Engine as _;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        // A bare comma list, as the old query string carried it.
+        assert!(decode_signatories_header("alice,bob").is_err());
+        assert!(decode_signatories_header("").is_err());
+        assert!(decode_signatories_header(&b64("alice,bob")).is_err());
+        assert!(decode_signatories_header(&b64(r#"{"a":"b"}"#)).is_err());
+        assert!(decode_signatories_header(&b64(r#"["alice", 7]"#)).is_err());
+        assert!(decode_signatories_header(&b64("\"alice\"")).is_err());
+    }
+
+    #[test]
+    fn upload_headers_parse() {
+        let kc = "q".repeat(43) + "=";
+        let sigs = encode_signatories_header(&names(&["alice", "bob"]));
+        let h = headers(&[
+            ("x-blackbook-key-component", kc.as_bytes()),
+            ("x-blackbook-external-meta", b"bWV0YQ=="),
+            ("x-blackbook-signatories", sigs.as_bytes()),
+        ]);
+        let u = UploadHeaders::parse(&h).unwrap();
+        assert_eq!(u.key_component.as_deref(), Some(kc.as_str()));
+        assert_eq!(u.meta.as_deref(), Some("bWV0YQ=="));
+        assert_eq!(u.signatories, Some(names(&["alice", "bob"])));
+
+        let none = UploadHeaders::parse(&HeaderMap::new()).unwrap();
+        assert!(none.key_component.is_none() && none.meta.is_none() && none.signatories.is_none());
+    }
+
+    #[test]
+    fn upload_headers_refuse_repeats_and_non_ascii() {
+        let twice = headers(&[
+            ("x-blackbook-key-component", b"AAAA"),
+            ("x-blackbook-key-component", b"BBBB"),
+        ]);
+        assert!(UploadHeaders::parse(&twice).is_err());
+        let non_ascii = headers(&[("x-blackbook-external-meta", "m\u{e9}ta".as_bytes())]);
+        assert!(UploadHeaders::parse(&non_ascii).is_err());
+        let bad_sigs = headers(&[("x-blackbook-signatories", b"alice,bob")]);
+        assert!(UploadHeaders::parse(&bad_sigs).is_err());
+    }
+
+    fn query(q: &str) -> FilePolicyQuery {
+        web::Query::<FilePolicyQuery>::from_query(q)
+            .unwrap()
+            .into_inner()
+    }
+
+    #[test]
+    fn key_material_in_the_url_is_found() {
+        assert!(query("resident=true&mfa_required=true&quorum=2&key_id=k1")
+            .url_borne_secrets()
+            .is_empty());
+        assert_eq!(
+            query("resident=true&key_component=QUFBQQ%3D%3D").url_borne_secrets(),
+            vec!["key_component"]
+        );
+        // Empty still counts, and a percent-encoded name decodes to the same field.
+        assert_eq!(
+            query("key%5Fcomponent=").url_borne_secrets(),
+            vec!["key_component"]
+        );
+        assert_eq!(
+            query("external=true&meta=bWV0YQ&quorum=1&signatories=alice").url_borne_secrets(),
+            vec!["meta", "signatories"]
+        );
+    }
+
+    #[test]
+    fn access_policy_takes_signatories_from_the_header() {
+        let q = |k: Option<i32>| FilePolicyQuery {
+            quorum: k,
+            ..Default::default()
+        };
+        assert!(q(None).access_policy(None).unwrap().is_none());
+        assert!(q(Some(1)).access_policy(None).is_err());
+        assert!(q(None).access_policy(Some(&names(&["alice"]))).is_err());
+        assert!(q(Some(1)).access_policy(Some(&names(&[" ", ""]))).is_err());
+        let p = q(Some(2))
+            .access_policy(Some(&names(&[" alice ", "", "bob"])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.threshold_k, 2);
+        assert_eq!(p.signatories, names(&["alice", "bob"]));
     }
 }
 
@@ -1544,7 +1759,7 @@ pub async fn retrieve_data(
             .bind(&res_id)
             .execute(&state.db)
             .await;
-        log::info!("delete_on_read consumed resource {res_name} (id {res_id})");
+        log::info!("delete_on_read consumed resource {res_id}");
         Some("consumed by delete_on_read")
     } else if reached_max {
         // Final allowed read: scrub all crypto material in place — including
@@ -1558,7 +1773,7 @@ pub async fn retrieve_data(
         .bind(&res_id)
         .execute(&state.db)
         .await;
-        log::info!("max_reads exhausted; tombstoned resource {res_name} (id {res_id})");
+        log::info!("max_reads exhausted; tombstoned resource {res_id}");
         Some("tombstoned: max_reads reached on this read")
     } else {
         None
@@ -1938,6 +2153,25 @@ pub async fn upload_file(
     pol: web::Query<FilePolicyQuery>,
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
+    // Key material and names travel in headers, never the URL, which ends up
+    // in logs. A client that still puts them in the query is refused before
+    // anything reads them.
+    let url_borne = pol.url_borne_secrets();
+    if !url_borne.is_empty() {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "client_outdated",
+            format!(
+                "this bbk sends {} in the URL, which this server refuses because URLs end up \
+                 in logs; update bbk and upload again",
+                url_borne.join(", ")
+            ),
+        ));
+    }
+    let upload_headers = match UploadHeaders::parse(req.headers()) {
+        Ok(h) => h,
+        Err(msg) => return Ok(err(StatusCode::BAD_REQUEST, "validation_error", msg)),
+    };
     let name = path.into_inner();
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return Ok(err(
@@ -2055,7 +2289,7 @@ pub async fn upload_file(
     // resource's existing policy, like secrets).
     let flags = pol.flags();
     let access_policy = pol
-        .access_policy()
+        .access_policy(upload_headers.signatories.as_deref())
         .map_err(|e| actix_web::error::ErrorBadRequest(e))?;
     if let Some(p) = &access_policy {
         if let Some(resp) = invalid_policy(p) {
@@ -2075,10 +2309,27 @@ pub async fn upload_file(
     let is_resident = pol.resident.unwrap_or(false);
     let is_external = !is_resident && pol.external.unwrap_or(false);
     let want_server_copy = is_resident && pol.server_copy.unwrap_or(false);
+    // Key material is taken only for the mode that uses it, never ignored.
+    if upload_headers.key_component.is_some() && !is_resident {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            format!("{KEY_COMPONENT_HEADER} is only for a resident upload"),
+        ));
+    }
+    if upload_headers.meta.is_some() && !is_external {
+        return Ok(err(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            format!("{EXTERNAL_META_HEADER} is only for an external upload"),
+        ));
+    }
 
     let external_meta: Option<Vec<u8>> = if is_external {
-        let m = pol.meta.as_deref().ok_or_else(|| {
-            actix_web::error::ErrorBadRequest("external upload requires the `meta` query parameter")
+        let m = upload_headers.meta.as_deref().ok_or_else(|| {
+            actix_web::error::ErrorBadRequest(format!(
+                "external upload requires the {EXTERNAL_META_HEADER} header"
+            ))
         })?;
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -2100,10 +2351,10 @@ pub async fn upload_file(
     // so a DB thief can't read it without the server's file_dek_kek.
     let server_key_component_wrapped: Option<Vec<u8>> = if is_resident {
         use base64::Engine as _;
-        let kc_b64 = pol.key_component.as_deref().ok_or_else(|| {
-            actix_web::error::ErrorBadRequest(
-                "resident upload requires the `key_component` query parameter",
-            )
+        let kc_b64 = upload_headers.key_component.as_deref().ok_or_else(|| {
+            actix_web::error::ErrorBadRequest(format!(
+                "resident upload requires the {KEY_COMPONENT_HEADER} header"
+            ))
         })?;
         let kc = base64::engine::general_purpose::STANDARD
             .decode(kc_b64)
@@ -2814,7 +3065,7 @@ pub async fn download_file(
             let _ = sqlx::query(
                 "UPDATE blackbook_pages SET server_key_component = NULL, exhausted_at = NOW() WHERE id = $1",
             ).bind(&page_id).execute(&state.db).await;
-            log::info!("max_reads exhausted; tombstoned resident file {name} (page {page_id})");
+            log::info!("max_reads exhausted; tombstoned resident file page {page_id}");
             Some("tombstoned: max_reads reached on this read")
         } else {
             None
@@ -2866,7 +3117,7 @@ pub async fn download_file(
     // `served` is what we hand back; `kek_opt` is kept only for rotate-on-read.
     let (served, kek_opt): (Vec<u8>, Option<Vec<u8>>) = if is_external {
         if stored_hash_id != expected_hash_id {
-            log::error!("stored ciphertext hash mismatch for external file {name}");
+            log::error!("stored ciphertext hash mismatch for external file page {page_id}");
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2900,7 +3151,7 @@ pub async fn download_file(
         hp.update(&plain);
         let got_hash_id = file_hash_id_hex(&state.name_index_key, &hex::encode(hp.finalize()));
         if got_hash_id != expected_hash_id {
-            log::error!("plaintext hash mismatch for {name}");
+            log::error!("plaintext hash mismatch for file page {page_id}");
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -2919,7 +3170,7 @@ pub async fn download_file(
             ));
         }
         if plain.len() as i64 != plaintext_size {
-            log::error!("plaintext size mismatch for {name}");
+            log::error!("plaintext size mismatch for file page {page_id}");
             return Ok(err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "integrity_error",
@@ -2945,7 +3196,7 @@ pub async fn download_file(
             .execute(&state.db)
             .await;
         let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&storage_path)).await;
-        log::info!("delete_on_read consumed file {name} (page {page_id})");
+        log::info!("delete_on_read consumed file page {page_id}");
         Some("consumed by delete_on_read")
     } else if reached_max {
         // Tombstone: scrub the DEK + remove the blob, keep the page row (and
@@ -2955,7 +3206,7 @@ pub async fn download_file(
             "UPDATE blackbook_pages SET wrapped_dek = ''::bytea, exhausted_at = NOW() WHERE id = $1",
         ).bind(&page_id).execute(&state.db).await;
         let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&storage_path)).await;
-        log::info!("max_reads exhausted; tombstoned file {name} (page {page_id})");
+        log::info!("max_reads exhausted; tombstoned file page {page_id}");
         Some("tombstoned: max_reads reached on this read")
     } else if flags.rotate_on_read && !is_external {
         // Re-key the per-file DEK (counter already incremented by the claim).
@@ -2965,7 +3216,7 @@ pub async fn download_file(
             if let Err(e) =
                 rekey_file_dek(&state, &page_id, &content_id, &storage_path, &served, kek).await
             {
-                log::warn!("rotate_on_read re-key failed for {name}: {e}");
+                log::warn!("rotate_on_read re-key failed for file page {page_id}: {e}");
             }
         }
         Some("dek rotated on read")
@@ -7128,6 +7379,188 @@ fn net_client_key(req: &actix_web::dev::ServiceRequest) -> String {
     format!("ip:{ip}")
 }
 
+/// What the request log prints, in place of the path, for a request that
+/// matched no route.
+const UNMATCHED_ROUTE: &str = "<unmatched>";
+
+/// The request log's label for a request: its method and the route *pattern*
+/// it matched (`PUT /api/v1/files/{name}`). Never the concrete path or the
+/// query, which carry item, key, client and domain names. A method outside
+/// the standard set prints as `OTHER`, so a client can't write its own text
+/// into the log.
+fn request_log_label(method: &actix_web::http::Method, pattern: Option<&str>) -> String {
+    use actix_web::http::Method;
+    let method = [
+        Method::GET,
+        Method::HEAD,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::PATCH,
+        Method::OPTIONS,
+        Method::CONNECT,
+        Method::TRACE,
+    ]
+    .iter()
+    .find(|m| *m == method)
+    .map_or("OTHER", |m| m.as_str());
+    format!("{method} {}", pattern.unwrap_or(UNMATCHED_ROUTE))
+}
+
+/// The request-log middleware: method and route pattern, status, and time
+/// taken, e.g. `PUT /api/v1/files/{name} 200 3.141593ms`. No path, query,
+/// header, peer address or body. `match_pattern` looks the path up in the
+/// route table itself, so it holds here, before the router runs.
+fn request_logger() -> middleware::Logger {
+    middleware::Logger::new("%{route}xi %s %Dms").custom_request_replace("route", |req| {
+        request_log_label(req.method(), req.match_pattern().as_deref())
+    })
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use actix_web::http::Method;
+    use actix_web::test as atest;
+
+    #[test]
+    fn label_is_method_and_pattern() {
+        assert_eq!(
+            request_log_label(&Method::PUT, Some("/api/v1/files/{name}")),
+            "PUT /api/v1/files/{name}"
+        );
+        assert_eq!(
+            request_log_label(
+                &Method::DELETE,
+                Some("/api/v1/domains/{name}/members/{client}")
+            ),
+            "DELETE /api/v1/domains/{name}/members/{client}"
+        );
+        assert_eq!(request_log_label(&Method::GET, None), "GET <unmatched>");
+        let custom = Method::from_bytes(b"SECRET-NAME").unwrap();
+        assert_eq!(request_log_label(&custom, None), "OTHER <unmatched>");
+    }
+
+    /// The label as the logger computes it: from an App-level middleware,
+    /// before routing, the way `Logger` calls `custom_request_replace`.
+    async fn labels(requests: Vec<atest::TestRequest>) -> Vec<String> {
+        use actix_web::dev::Service as _;
+        use futures_util::future::FutureExt as _;
+        let app = atest::init_service(
+            App::new()
+                .wrap_fn(|req, srv| {
+                    let label = request_log_label(req.method(), req.match_pattern().as_deref());
+                    srv.call(req).map(move |res| {
+                        res.map(|mut r| {
+                            r.headers_mut().insert(
+                                actix_web::http::header::HeaderName::from_static("x-label"),
+                                actix_web::http::header::HeaderValue::from_str(&label).unwrap(),
+                            );
+                            r
+                        })
+                    })
+                })
+                .route("/api/v1/files/{name}", web::put().to(HttpResponse::Ok))
+                .route(
+                    "/api/v1/files/{name}/rotate",
+                    web::post().to(HttpResponse::Ok),
+                )
+                .route(
+                    "/api/v1/domains/{name}/members/{client}",
+                    web::delete().to(HttpResponse::Ok),
+                ),
+        )
+        .await;
+        let mut out = Vec::new();
+        for r in requests {
+            let res = atest::call_service(&app, r.to_request()).await;
+            out.push(
+                res.headers()
+                    .get("x-label")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        out
+    }
+
+    #[actix_web::test]
+    async fn label_never_carries_the_path_or_query() {
+        let got = labels(vec![
+            atest::TestRequest::put()
+                .uri("/api/v1/files/payroll.xlsx?domain=finance&key_component=S2V5SGFsZg%3D%3D"),
+            atest::TestRequest::post().uri("/api/v1/files/payroll.xlsx/rotate?domain=finance"),
+            atest::TestRequest::delete().uri("/api/v1/domains/finance/members/alice"),
+            atest::TestRequest::get().uri("/api/v1/files/payroll.xlsx/extra?domain=finance"),
+            atest::TestRequest::get().uri("/finance/payroll.xlsx"),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                "PUT /api/v1/files/{name}",
+                "POST /api/v1/files/{name}/rotate",
+                "DELETE /api/v1/domains/{name}/members/{client}",
+                "GET <unmatched>",
+                "GET <unmatched>",
+            ]
+        );
+        for label in &got {
+            for leak in ["payroll", "finance", "alice", "S2V5", "key_component", "?"] {
+                assert!(!label.contains(leak), "{label} carries {leak}");
+            }
+        }
+    }
+
+    /// Collects what actix-web's request logger writes.
+    struct Capture(std::sync::Mutex<Vec<String>>);
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.target() == "actix_web::middleware::logger"
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                self.0.lock().unwrap().push(r.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: Capture = Capture(std::sync::Mutex::new(Vec::new()));
+
+    #[actix_web::test]
+    async fn request_log_line_is_label_status_and_time() {
+        log::set_logger(&CAPTURE).expect("only this test installs a global logger");
+        log::set_max_level(log::LevelFilter::Info);
+        let app = atest::init_service(
+            App::new()
+                .wrap(request_logger())
+                .route("/api/v1/files/{name}", web::put().to(HttpResponse::Ok)),
+        )
+        .await;
+        let req = atest::TestRequest::put()
+            .uri("/api/v1/files/payroll-zq7.xlsx?domain=finance-zq7&key_component=S2V5SGFsZg%3D%3D")
+            .insert_header((KEY_COMPONENT_HEADER, "S2V5SGFsZg=="))
+            .insert_header(("authorization", "Bearer bbk_token-zq7"))
+            .to_request();
+        let res = atest::call_service(&app, req).await;
+        // The line is written once the body has gone out.
+        let _ = atest::read_body(res).await;
+        let lines = CAPTURE.0.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (label, rest) = lines[0]
+            .split_once(" 200 ")
+            .unwrap_or_else(|| panic!("unexpected line: {}", lines[0]));
+        assert_eq!(label, "PUT /api/v1/files/{name}");
+        let ms = rest.strip_suffix("ms").expect("time in ms");
+        assert!(ms.parse::<f64>().is_ok(), "{rest}");
+        for leak in ["zq7", "S2V5", "key_component", "Bearer"] {
+            assert!(!lines[0].contains(leak), "{} carries {leak}", lines[0]);
+        }
+    }
+}
+
 pub async fn run_server(
     state: AppState,
     bind_addr: &str,
@@ -7149,7 +7582,7 @@ pub async fn run_server(
             // Generous-ish payload limit so file uploads work; per-route guard
             // also enforces MAX_FILE_BYTES.
             .app_data(web::PayloadConfig::new(MAX_FILE_BYTES))
-            .wrap(middleware::Logger::default())
+            .wrap(request_logger())
             .wrap(middleware::Compress::default())
             // Coarse anti-DoS gate before anything else runs.
             .wrap_fn(move |req, srv| {

@@ -1575,7 +1575,9 @@ impl BlackbookClient {
         opts: &FilePutOpts<'_>,
     ) -> Result<FileSummary> {
         let url = format!("/api/v1/files/{}", urlencoding_simple(name));
-        // Flags + K-of-N ride as query params (the body is the raw file).
+        // Flags, the quorum and key ids ride as query params (the body is the
+        // raw file). Key material and client names go in headers, below: a
+        // URL ends up in logs, and the server refuses them there.
         let mut qs: Vec<(String, String)> = Vec::new();
         if self.domain != "default" {
             qs.push(("domain".into(), self.domain.clone()));
@@ -1604,20 +1606,11 @@ impl BlackbookClient {
         if let Some(k) = opts.quorum {
             qs.push(("quorum".into(), k.to_string()));
         }
-        if !opts.signatories.is_empty() {
-            qs.push(("signatories".into(), opts.signatories.join(",")));
-        }
         if opts.external {
             qs.push(("external".into(), "true".into()));
         }
-        if let Some(m) = &opts.external_meta {
-            qs.push(("meta".into(), m.clone()));
-        }
         if opts.resident {
             qs.push(("resident".into(), "true".into()));
-        }
-        if let Some(kc) = &opts.key_component {
-            qs.push(("key_component".into(), kc.clone()));
         }
         if opts.server_copy {
             qs.push(("server_copy".into(), "true".into()));
@@ -1631,6 +1624,18 @@ impl BlackbookClient {
         let mut rb = self.req(reqwest::Method::PUT, &url).query(&qs).body(body);
         if let Some(m) = opts.mime {
             rb = rb.header(reqwest::header::CONTENT_TYPE, m);
+        }
+        if !opts.signatories.is_empty() {
+            rb = rb.header(
+                crate::server::SIGNATORIES_HEADER,
+                sensitive_header(&crate::server::encode_signatories_header(&opts.signatories))?,
+            );
+        }
+        if let Some(m) = &opts.external_meta {
+            rb = rb.header(crate::server::EXTERNAL_META_HEADER, sensitive_header(m)?);
+        }
+        if let Some(kc) = &opts.key_component {
+            rb = rb.header(crate::server::KEY_COMPONENT_HEADER, sensitive_header(kc)?);
         }
         let resp = rb.send().await?;
         self.handle(resp).await
@@ -2149,6 +2154,36 @@ fn urlencoding_simple(s: &str) -> String {
         }
     }
     out
+}
+
+/// A request header value marked sensitive, for key material and names:
+/// `Debug` hides it, and HTTP/2 would never add it to its compression table.
+/// An invalid value is refused here rather than sent; the error doesn't echo
+/// it.
+fn sensitive_header(value: &str) -> Result<reqwest::header::HeaderValue> {
+    let mut v = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "an upload header value is not valid ASCII",
+        ))
+    })?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+#[cfg(test)]
+mod upload_header_tests {
+    use super::sensitive_header;
+
+    #[test]
+    fn sensitive_header_hides_its_value() {
+        let v = sensitive_header("S2V5SGFsZg==").unwrap();
+        assert!(v.is_sensitive());
+        assert_eq!(v.to_str().unwrap(), "S2V5SGFsZg==");
+        assert!(!format!("{v:?}").contains("S2V5"));
+        assert!(sensitive_header("caf\u{e9}").is_err());
+        assert!(sensitive_header("a\nb").is_err());
+    }
 }
 
 #[cfg(test)]
