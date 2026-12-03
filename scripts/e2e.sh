@@ -607,7 +607,7 @@ says "it refuses a second console hidden behind -P (the old blocklist bypass)" \
     'refused by the web console' webrun '-P x web -b 0.0.0.0:9999'
 webcode "and no second console started" 000 "http://127.0.0.1:9999/"
 says "it refuses the API server" 'refused by the web console' webrun '--profile=x server -b 0.0.0.0:8443'
-says "it refuses tunnels" 'refused by the web console' webrun 'tunnel accept'
+says "it refuses tunnels" 'refused by the web console' webrun 'tunnel accept --from bob --allow 127.0.0.1:8088'
 says "it refuses sync --auto" 'refused by the web console' webrun 'sync --auto on'
 says "it refuses login" 'refused by the web console' webrun 'login -'
 says "it refuses reading a file outside its directory" 'refused by the web console' \
