@@ -1132,8 +1132,11 @@ pub fn totp_accepted_step(
 pub enum MfaDenial {
     /// No code was sent.
     Missing,
-    /// The client has no verified authenticator. A pending one doesn't count.
+    /// The client has no authenticator at all.
     NotEnrolled,
+    /// The client's only authenticator is pending: staged by `mfa enroll`
+    /// (or by migration 3, from an unverified one) and never verified.
+    Unverified,
     /// The code is wrong, outside the window, or for a step already used.
     Rejected,
 }
@@ -1143,7 +1146,7 @@ impl MfaDenial {
     pub fn code(self) -> &'static str {
         match self {
             MfaDenial::Missing => "mfa_required",
-            MfaDenial::NotEnrolled => "mfa_not_enrolled",
+            MfaDenial::NotEnrolled | MfaDenial::Unverified => "mfa_not_enrolled",
             MfaDenial::Rejected => "mfa_failed",
         }
     }
@@ -1153,6 +1156,7 @@ impl MfaDenial {
         match self {
             MfaDenial::Missing => "missing MFA",
             MfaDenial::NotEnrolled => "MFA not enrolled",
+            MfaDenial::Unverified => "MFA not verified",
             MfaDenial::Rejected => "MFA verification failed",
         }
     }
@@ -1167,6 +1171,10 @@ impl MfaDenial {
             MfaDenial::NotEnrolled => format!(
                 "{what} requires MFA, and this client has no verified authenticator: \
                  run `bbk mfa enroll`, then `bbk mfa verify CODE`"
+            ),
+            MfaDenial::Unverified => format!(
+                "{what} requires MFA, and the authenticator this client enrolled isn't \
+                 verified yet: run `bbk mfa verify CODE` with a code from the app you added it to"
             ),
             MfaDenial::Rejected => "invalid or already-used TOTP code: each code is accepted \
                                     once, so wait for the next one"
@@ -1248,13 +1256,16 @@ pub async fn check_mfa(
     let Some(code) = code else {
         return Ok(Err(MfaDenial::Missing));
     };
-    let Some(TotpState {
-        active: Some(active),
-        last_step,
-        ..
-    }) = totp_state(db, client_id).await?
-    else {
+    let Some(state) = totp_state(db, client_id).await? else {
         return Ok(Err(MfaDenial::NotEnrolled));
+    };
+    let last_step = state.last_step;
+    let Some(active) = state.active else {
+        return Ok(Err(if state.pending.is_some() {
+            MfaDenial::Unverified
+        } else {
+            MfaDenial::NotEnrolled
+        }));
     };
     let Some(step) = accepted_step(&active, kek_bytes, code, last_step)? else {
         return Ok(Err(MfaDenial::Rejected));
@@ -1331,7 +1342,7 @@ pub async fn enroll_totp(
             match check_mfa(db, kek_bytes, client_id, code).await? {
                 Ok(()) => {}
                 // Reset since we looked: this code proves nothing now.
-                Err(MfaDenial::NotEnrolled) => {
+                Err(MfaDenial::NotEnrolled | MfaDenial::Unverified) => {
                     return Ok(EnrollOutcome::Denied(MfaDenial::Rejected));
                 }
                 Err(denial) => return Ok(EnrollOutcome::Denied(denial)),
@@ -1623,6 +1634,16 @@ mod totp_tests {
         assert!(MfaDenial::NotEnrolled
             .explain("this resource")
             .starts_with("this resource requires MFA"));
+        // A pending authenticator is verified with the app it was added to,
+        // not enrolled again (migration 3 made unverified secrets pending).
+        assert_eq!(MfaDenial::Unverified.code(), "mfa_not_enrolled");
+        let hint = MfaDenial::Unverified.explain("this resource");
+        assert!(hint.contains("`bbk mfa verify CODE`"));
+        assert!(!hint.contains("mfa enroll`"));
+        assert_ne!(
+            MfaDenial::Unverified.audit_message(),
+            MfaDenial::NotEnrolled.audit_message()
+        );
     }
 }
 

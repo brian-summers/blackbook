@@ -374,8 +374,9 @@ bbk --mfa 654321 get root-pat
 
 - **A code works once.** Once the server accepts a code, it refuses that code and any older one, so each read takes the next code from your app, and a code someone sees after you used it is no use to them.
 - **Only a verified authenticator counts.** A client that hasn't run `mfa verify` can't read anything that requires MFA. Enroll as soon as a client is created: until then, its certificate and token alone are enough to enroll an authenticator of their own.
-- **Replacing it takes the old one.** For a new phone, pass a current code from the old one: `bbk --mfa 123456 mfa enroll`, then `bbk mfa verify CODE` with a code from the new one within 15 minutes. The old one keeps working until then. Your certificate and token alone can't replace a verified authenticator, so neither can anyone, or any AI agent, that has only your profile.
-- **Lost it?** An admin clears it with `bbk client mfa-reset NAME`, and you enroll afresh. The reset is audited. Admins can't reset their own: another admin must, and an admin who has an authenticator passes a code from it with `--mfa`.
+- **Replacing it takes the old one.** For a new phone, pass a current code from the old one: `bbk --mfa 123456 mfa enroll`, then `bbk mfa verify CODE` with a code from the new one within 15 minutes. The old one keeps working until then. Your certificate and token alone can't replace a verified authenticator, so neither can anyone, or any AI agent, that has only your profile, as long as it isn't an admin's (next point).
+- **An admin credential is outside this protection.** A global admin can create clients, rotate other clients' credentials (receiving their new bundles) and grant itself reads. So someone holding an admin profile can get past MFA, and past K-of-N too, by acting as other clients. Enroll MFA on every admin: an admin with a verified authenticator must then pass a current code with `--mfa` for `client create`, `client rotate`, `client revoke` and `client mfa-reset`. An admin with no authenticator still runs them with its certificate and token alone. Never give an admin profile to an AI agent, or to a script that doesn't need it.
+- **Lost it?** An admin clears it with `bbk client mfa-reset NAME`, and you enroll afresh. The reset is audited. Admins can't reset their own: another admin must.
 
 **Require your teammates to approve (K-of-N).** Store a secret so that *K* out of a named set of people must approve before anyone can read it — a "two-person rule" for your most sensitive material:
 
@@ -602,7 +603,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `file rekey NAME [...]` | Change the client-side key on an external or resident file. |
 | `client create NAME [-r role] [-t days] [-o PATH]` | **Admin.** Provision a client; it auto-joins `default` and gets its own `~NAME` domain. |
 | `client rotate NAME` / `client ls` / `client revoke NAME` | **Admin.** Reissue credentials / list / revoke a client. |
-| `client mfa-reset NAME [-y]` | **Admin.** Clear another client's two-factor after it lost its authenticator, so it can enroll again. Audited; not for your own. |
+| `client mfa-reset NAME [-y]` | **Admin.** Clear another client's two-factor after it lost its authenticator, so it can enroll again. Audited; not for your own. An admin with a verified authenticator passes `--mfa CODE` to this and to `client create`, `rotate` and `revoke`. |
 | `domain create NAME` | **Admin.** Create a domain (a namespace *and* a group). |
 | `domain use [NAME] [--clear]` | Set/show/clear your default domain (self-service, no admin needed). |
 | `domain ls` / `members NAME` | List domains / a domain's members. |
