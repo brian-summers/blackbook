@@ -239,7 +239,7 @@ claude mcp add blackbook -e BBK_NETWORK=none -- bbk mcp --offline   # crypto too
 
 ### Good to know
 
-- **Tunnels** listen inside the container, so listen on all interfaces there and publish the port: `BBK_PUBLISH=127.0.0.1:5432:5432 bbk tunnel forward bob --listen 0.0.0.0:5432 --to 10.0.0.5:5432`. On the accepting side, the container dials the `--to` address.
+- **Tunnels** listen inside the container, so listen on all interfaces there and publish the port: `BBK_PUBLISH=127.0.0.1:5432:5432 bbk tunnel forward bob --listen 0.0.0.0:5432 --to 10.0.0.5:5432`. On the accepting side, the container dials the `--to` address if it matches an `--allow` entry. `127.0.0.1` there is the container itself, not the host.
 - **On Linux**, the container runs as uid 1000, so commands that write files (`-o`, `file get`) need the current directory to be writable by that uid.
 - **In PowerShell**, piping a string to a program appends a CRLF line ending, so use `--text` or a file when the exact bytes matter. If PowerShell refuses to run `bbk.ps1`, allow local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 - **To keep a bundle off the disk**, pipe it in. There's no terminal for a prompt then, so set `BLACKBOOK_PASSPHRASE` first: `docker exec blackbook-app cat /opt/blackbook/data/admin-bundle.json | bbk login -`. That login deletes the server's copy, leaving no copy anywhere.
@@ -461,17 +461,27 @@ Full tool list, security model, and Claude Desktop setup: **[MCP.md](MCP.md)**.
 
 <!-- --8<-- [start:tunnels] -->
 
-Blackbook can also act as a **trusted introducer** between two of its clients, opening an end-to-end-encrypted tunnel that the server relays but *cannot read*. It's like `ssh -L` port forwarding, but the two ends authenticate each other using the certificates Blackbook already issued them, and the server only ever sees encrypted frames.
+Blackbook can also act as a **trusted introducer** between two of its clients, opening an end-to-end-encrypted tunnel that the server relays as opaque frames. It's like `ssh -L` port forwarding, but the two ends authenticate each other using the certificates Blackbook already issued them, and the server only ever sees encrypted frames.
 
 ```powershell
-# On bob's machine (the side that can reach the target service):
-bbk -P bob tunnel accept --from alice
+# On bob's machine (the side that can reach the target service). Name who may
+# connect, and exactly what they may reach:
+bbk -P bob tunnel accept --from alice --allow 10.0.0.5:5432
 
 # On alice's machine — forward a local port to bob, who dials the target:
 bbk -P alice tunnel forward bob --listen 127.0.0.1:5432 --to 10.0.0.5:5432
 ```
 
 Anything hitting `127.0.0.1:5432` on alice's machine is encrypted end-to-end to bob, who connects onward to `10.0.0.5:5432`. Carries TCP or UDP, no VPN software or admin rights required.
+
+The accepting side decides what a tunnel can reach; the forwarding side only asks. Any client can *offer* bob a tunnel, so `tunnel accept` is strict:
+
+- **`--from PEER` is required.** bob takes only alice's offer, and drops the tunnel if the peer that proves its identity end to end is anyone else.
+- **`--allow HOST:PORT` is required, and exact.** Repeat it for each destination. bob dials a destination only if it equals an entry: the same port, and the same host name (in any case) or the same IP address. There are no wildcards and no port ranges; write IPv6 as `[2001:db8::5]:5432`. Anything else alice asks for is refused and logged on bob's side, alice is told why, and the tunnel stays up for the destinations bob did allow.
+- **Names are resolved once, and every address is checked.** For each connection, bob resolves an allowed host name once, refuses it if *any* address it resolves to is loopback, link-local, unspecified, multicast, broadcast or a cloud metadata service (`169.254.169.254` and its relatives), and connects to exactly the addresses it checked, so a DNS answer that changes between check and connect (DNS rebinding) gets nowhere. To expose a service on one of those addresses, allow its literal IP: `--allow 127.0.0.1:8080` works, `--allow localhost:8080` is refused when alice connects, because a name says nothing about where it will resolve.
+- **Revoking or rotating a client closes its tunnels**, and the server's audit log records each tunnel offer, attach and close.
+
+The end-to-end check trusts the server for one thing: the certificate fingerprint it vouches for each peer. The server also runs the CA, so a compromised server could issue its own certificate under alice's name and sit in the middle of the tunnel. Nothing pins a peer's identity independently of the server yet, so count on a tunnel to keep traffic from the network and from other clients, not from the Blackbook server itself.
 
 <!-- --8<-- [end:tunnels] -->
 
@@ -597,7 +607,9 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `audit [-n N]` / `audit -v` / `audit --archive [...]` | **Admin.** View the log / verify it, exiting non-zero if it was tampered with (the hash chain, the archive anchor, and the head checkpoint: catches edited, deleted or reordered entries, and truncation older than the last checkpoint, which is taken every minute and at each verify) / archive old entries. |
 | `cleanup` | **Admin.** Purge self-destructed (tombstoned) secrets and files in the current domain. |
 | `web [-b ADDR]` | Launch the local web console (default `127.0.0.1:8088`). |
-| `tunnel forward PEER ...` / `tunnel accept ...` / `tunnel ls` | Open / accept / list end-to-end-encrypted tunnels. |
+| `tunnel forward PEER -l ADDR -t HOST:PORT [-u]` | Offer PEER a tunnel and forward local connections (TCP, or UDP with `-u`) through it; PEER dials `-t`, if they allowed it. |
+| `tunnel accept -f PEER -a HOST:PORT [-a ...]` | Accept PEER's tunnel and dial only the destinations allowed with `-a/--allow` (exact host and port; no wildcards). Both flags are required. |
+| `tunnel ls` | List the tunnels you offered or were offered. |
 | `sync [--to CLIENT] [-y] [--dry-run]` | Everything your client does to keep in step with the server: publish its share identity, rotate the keys that are due on external items you sealed, then send keys to the clients who may read them and asked, if you trusted them. Asks first unless `-y`, including whether to trust a client it hasn't sent to; with `-y` their requests wait. |
 | `sync --watch [--every DUR]` / `sync --auto [on\|off] [--every DUR]` | Keep syncing until stopped / sync after your other commands, at most once per interval (default `1m`), or show the setting. Both act without asking, and send keys only to clients you trusted. |
 | `share ls` / `share reject ID` | List the rotations, passphrase changes and requests waiting on you / decline a request. |

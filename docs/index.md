@@ -122,7 +122,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    `ssh -L`-style port forwarding between two clients, relayed by a server that only ever sees ciphertext.
+    `ssh -L`-style port forwarding between two clients, relayed by the server as ciphertext, to the destinations the accepting side allows.
 
     [:octicons-arrow-right-24: Secure tunnels](guides/tunnels.md)
 

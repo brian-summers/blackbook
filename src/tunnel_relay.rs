@@ -7,8 +7,16 @@
 //! of their certificate (looked up from the DB by the authenticated identity).
 //! Each client then runs the authenticated handshake from [`crate::tunnel_crypto`]
 //! and verifies the peer's signature against that vouched fingerprint. The
-//! server never sees an ephemeral private key, so it cannot read or forge the
-//! E2E channel — it can only relay, drop, or refuse.
+//! server never sees an ephemeral private key, so while it vouches honestly it
+//! cannot read or forge the E2E channel — it can only relay, drop, or refuse.
+//! It also runs the CA, though, so a compromised server could vouch for a
+//! certificate it issued itself and sit in the middle: nothing pins a peer's
+//! identity independently of the server yet.
+//!
+//! The relay holds no policy on who may tunnel to whom: the accepting client
+//! names the one peer it accepts (`tunnel accept --from`) and the destinations
+//! it will dial (`--allow`). Revoking or rotating a client closes its tunnels
+//! ([`TunnelHub::close_for`]).
 //!
 //! Lifecycle:
 //!   1. Offerer `POST /api/v1/tunnels {target}` → server mints a tunnel id,
@@ -87,8 +95,17 @@ impl TunnelHub {
     pub async fn offer(&self, offerer_name: &str, offerer_fp: &str, target_name: &str) -> String {
         let id = Id::new(16).to_hex();
         let mut map = self.inner.lock().await;
-        // Opportunistic sweep of stale, never-completed offers.
-        map.retain(|_, t| t.answerer_name.is_some() || t.created.elapsed() < OFFER_TTL);
+        // Opportunistic sweep of stale, never-completed offers. An offerer
+        // still attached to one is told, so it stops waiting.
+        map.retain(|_, t| {
+            let keep = t.answerer_name.is_some() || t.created.elapsed() < OFFER_TTL;
+            if !keep {
+                if let Some(tx) = &t.to_offerer {
+                    let _ = tx.send(RelayMsg::PeerGone);
+                }
+            }
+            keep
+        });
         map.insert(
             id.clone(),
             Tunnel {
@@ -126,6 +143,32 @@ impl TunnelHub {
             })
             .collect()
     }
+
+    /// Drop every tunnel `client_name` is a party to, offered or attached,
+    /// and tell both ends' relay tasks to close their WebSockets. Called when
+    /// the client is revoked or its credentials are rotated, so a tunnel
+    /// authenticated with the old credentials doesn't outlive them. Returns
+    /// how many tunnels were closed.
+    pub async fn close_for(&self, client_name: &str) -> usize {
+        let mut map = self.inner.lock().await;
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, t)| {
+                t.offerer_name == client_name
+                    || t.target_name == client_name
+                    || t.answerer_name.as_deref() == Some(client_name)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            if let Some(t) = map.remove(id) {
+                for tx in [t.to_offerer, t.to_answerer].into_iter().flatten() {
+                    let _ = tx.send(RelayMsg::PeerGone);
+                }
+            }
+        }
+        ids.len()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,5 +185,55 @@ impl TunnelHub {
     pub async fn with_lock<R>(&self, f: impl FnOnce(&mut HashMap<String, Tunnel>) -> R) -> R {
         let mut map = self.inner.lock().await;
         f(&mut map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attach a fake WebSocket task to one side of a tunnel.
+    async fn attach(
+        hub: &TunnelHub,
+        id: &str,
+        offerer_side: bool,
+    ) -> mpsc::UnboundedReceiver<RelayMsg> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        hub.with_lock(|map| {
+            let t = map.get_mut(id).unwrap();
+            if offerer_side {
+                t.to_offerer = Some(tx);
+            } else {
+                t.answerer_name = Some(t.target_name.clone());
+                t.to_answerer = Some(tx);
+            }
+        })
+        .await;
+        rx
+    }
+
+    fn gone(rx: &mut mpsc::UnboundedReceiver<RelayMsg>) -> bool {
+        matches!(rx.try_recv(), Ok(RelayMsg::PeerGone))
+    }
+
+    #[tokio::test]
+    async fn close_for_drops_the_clients_tunnels_and_tells_both_ends() {
+        let hub = TunnelHub::new();
+        let ab = hub.offer("alice", "fp-a", "bob").await;
+        let ca = hub.offer("carol", "fp-c", "alice").await;
+        let cb = hub.offer("carol", "fp-c", "bob").await;
+        let mut ab_off = attach(&hub, &ab, true).await;
+        let mut ab_ans = attach(&hub, &ab, false).await;
+        let mut ca_off = attach(&hub, &ca, true).await;
+        let mut cb_off = attach(&hub, &cb, true).await;
+
+        // alice offered one tunnel and is the target of another.
+        assert_eq!(hub.close_for("alice").await, 2);
+        assert!(gone(&mut ab_off) && gone(&mut ab_ans) && gone(&mut ca_off));
+        assert!(hub.list_for("alice").await.is_empty());
+        // carol's tunnel to bob is untouched.
+        assert!(cb_off.try_recv().is_err());
+        assert_eq!(hub.list_for("bob").await.len(), 1);
+        assert_eq!(hub.close_for("nobody").await, 0);
     }
 }

@@ -3763,6 +3763,8 @@ pub async fn rotate_client_endpoint(
     .await
     {
         Ok(Some(new)) => {
+            // Tunnels authenticated with the old credentials end with them.
+            state.tunnels.close_for(&name).await;
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -3875,6 +3877,8 @@ pub async fn revoke_client_endpoint(
             format!("no active client named '{name}'"),
         ));
     }
+    // Its live tunnels were authenticated with the credentials just revoked.
+    state.tunnels.close_for(&name).await;
     let sharing = access_after(&state, &caller, Some(&scope), before).await?;
     audit(
         &state.db,
@@ -7142,7 +7146,7 @@ pub async fn offer_tunnel(
         "tunnel.offer",
         Some(&req.target),
         AuditStatus::Ok,
-        None,
+        Some(&format!("tunnel {id}")),
     )
     .await;
     Ok(HttpResponse::Created().json(serde_json::json!({ "tunnel_id": id, "target": req.target })))
@@ -7170,36 +7174,56 @@ pub async fn tunnel_ws(
     use crate::tunnel_relay::{RelayMsg, Vouch};
     use futures_util::StreamExt as _;
 
-    // Identify this caller's role within the tunnel and reject anyone who isn't
-    // one of the two authorized parties.
+    // Identify this caller's role within the tunnel, and the peer's name, and
+    // reject anyone who isn't one of the two authorized parties.
     let role = state
         .tunnels
         .with_lock(|map| {
             map.get(&tunnel_id).map(|t| {
                 if t.offerer_name == client.name {
-                    Some(true)
-                }
-                // offerer/initiator
-                else if t.target_name == client.name {
-                    Some(false)
-                }
-                // target/answerer
-                else {
+                    // offerer/initiator
+                    Some((true, t.target_name.clone()))
+                } else if t.target_name == client.name {
+                    // target/answerer
+                    Some((false, t.offerer_name.clone()))
+                } else {
                     None
                 }
             })
         })
         .await;
-    let is_initiator = match role {
+    let (is_initiator, peer_name) = match role {
         Some(Some(r)) => r,
         Some(None) => {
+            audit(
+                &state.db,
+                &state.audit_hmac_key,
+                &state.metadata_enc_key,
+                Some(&client.id),
+                "tunnel.attach",
+                None,
+                AuditStatus::Denied,
+                Some(&format!("not a party to tunnel {tunnel_id}")),
+            )
+            .await;
             return Ok(err(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "not a party to this tunnel",
-            ))
+            ));
         }
         None => return Ok(err(StatusCode::NOT_FOUND, "not_found", "no such tunnel")),
+    };
+
+    // The vouch carries this client's current certificate fingerprint. A
+    // client revoked since its request authenticated has none: refuse it
+    // rather than vouch an empty fingerprint.
+    let Some(my_fp) = client_fingerprint(&state, &client.name).await else {
+        return Ok(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "no active certificate for this client",
+        ));
     };
 
     let (resp, ws_session, mut msg_stream) = actix_ws::handle(&req, body)
@@ -7211,9 +7235,6 @@ pub async fn tunnel_ws(
     // Register our side and, if the peer is already attached, capture both
     // vouches + the peer's sender so we can wire the pair.
     let my_name = client.name.clone();
-    let my_fp = client_fingerprint(&state, &client.name)
-        .await
-        .unwrap_or_default();
     let tunnels = state.tunnels.clone();
     let tid = tunnel_id.clone();
 
@@ -7224,13 +7245,24 @@ pub async fn tunnel_ws(
     }
     let wiring = tunnels
         .with_lock(|map| {
+            // Gone since the role check: the peer left, or a party was revoked.
             let Some(t) = map.get_mut(&tid) else {
-                return Wiring {
-                    peer_tx: None,
-                    my_vouch: None,
-                    peer_vouch_and_tx: None,
-                };
+                return Err((StatusCode::NOT_FOUND, "not_found", "no such tunnel"));
             };
+            // One connection per side. A second attach would take over the
+            // first one's frames and re-run the introduction mid-session.
+            let taken = if is_initiator {
+                t.to_offerer.is_some()
+            } else {
+                t.to_answerer.is_some()
+            };
+            if taken {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "already attached to this tunnel",
+                ));
+            }
             if is_initiator {
                 t.offerer_name = my_name.clone();
                 t.offerer_fp = my_fp.clone();
@@ -7260,20 +7292,25 @@ pub async fn tunnel_ws(
                 } else {
                     (ans_v, off_v, t.to_offerer.clone().unwrap())
                 };
-                Wiring {
+                Ok(Wiring {
                     peer_tx: Some(peer_tx.clone()),
                     my_vouch: Some(my_vouch),
                     peer_vouch_and_tx: Some((peer_vouch, peer_tx)),
-                }
+                })
             } else {
-                Wiring {
+                Ok(Wiring {
                     peer_tx: None,
                     my_vouch: None,
                     peer_vouch_and_tx: None,
-                }
+                })
             }
         })
         .await;
+    let wiring = match wiring {
+        Ok(w) => w,
+        // Not upgraded: dropping the session and stream answers plain HTTP.
+        Err((code, kind, message)) => return Ok(err(code, kind, message)),
+    };
 
     // If we completed the pair, deliver both vouches now (mine into my own
     // queue, the peer's into theirs). If we're first, the second arrival does it.
@@ -7284,6 +7321,17 @@ pub async fn tunnel_ws(
     if let Some((v, ptx)) = wiring.peer_vouch_and_tx {
         let _ = ptx.send(RelayMsg::Vouch(v));
     }
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&client.id),
+        "tunnel.attach",
+        Some(&peer_name),
+        AuditStatus::Ok,
+        Some(&format!("tunnel {tunnel_id}")),
+    )
+    .await;
 
     // Outbound pump: RelayMsg → this WebSocket.
     let mut out = ws_session.clone();
@@ -7313,15 +7361,17 @@ pub async fn tunnel_ws(
     // lazily (the peer may attach after us) by re-reading the hub on first frame.
     let tunnels2 = state.tunnels.clone();
     let tid2 = tunnel_id.clone();
+    let state2 = state.clone();
+    let my_id = client.id.clone();
     actix_web::rt::spawn(async move {
         let mut peer_tx = peer_tx_for_frames;
         while let Some(Ok(msg)) = msg_stream.next().await {
             match msg {
                 actix_ws::Message::Binary(b) => {
                     if peer_tx.is_none() {
-                        peer_tx = tunnels2
+                        let lookup = tunnels2
                             .with_lock(|map| {
-                                map.get(&tid2).and_then(|t| {
+                                map.get(&tid2).map(|t| {
                                     if is_initiator {
                                         t.to_answerer.clone()
                                     } else {
@@ -7330,6 +7380,10 @@ pub async fn tunnel_ws(
                                 })
                             })
                             .await;
+                        // Gone from the hub (the peer left, or a party was
+                        // revoked or rotated): stop relaying.
+                        let Some(tx) = lookup else { break };
+                        peer_tx = tx;
                     }
                     if let Some(tx) = &peer_tx {
                         if tx.send(RelayMsg::Frame(b.to_vec())).is_err() {
@@ -7361,6 +7415,17 @@ pub async fn tunnel_ws(
         if let Some(tx) = peer {
             let _ = tx.send(RelayMsg::PeerGone);
         }
+        audit(
+            &state2.db,
+            &state2.audit_hmac_key,
+            &state2.metadata_enc_key,
+            Some(&my_id),
+            "tunnel.close",
+            Some(&peer_name),
+            AuditStatus::Ok,
+            Some(&format!("tunnel {tid2}")),
+        )
+        .await;
     });
 
     Ok(resp)
