@@ -16,8 +16,8 @@
 //!   * `--offline` lists ONLY the offline crypto tools (no network, ever).
 //!   * writes (`secret_put`/`secret_delete`) are hidden and refused unless
 //!     `--allow-write` is passed.
-//!   * `BLACKBOOK_NO_PROMPT=1` is forced so profile-unlock never blocks on an
-//!     interactive prompt (stdin is the protocol channel); online tools instead
+//!   * prompts are forbidden for the process (as `BLACKBOOK_NO_PROMPT=1` would)
+//!     so profile-unlock never blocks on an interactive prompt (stdin is the protocol channel); online tools instead
 //!     return a clear "run `bbk unlock`" error when the profile is locked.
 //!   * stdout carries ONLY protocol messages; all logging goes to stderr.
 
@@ -65,7 +65,7 @@ impl McpConfig {
 /// caller for per-request problems — those are reported in-band as JSON-RPC.
 pub async fn run(cfg: McpConfig) -> std::io::Result<()> {
     // Profile-unlock must never block on a console prompt: stdin is the wire.
-    std::env::set_var("BLACKBOOK_NO_PROMPT", "1");
+    crate::credstore::forbid_prompts();
 
     log::info!(
         "blackbook MCP server ready — online: {}, writes: {}",

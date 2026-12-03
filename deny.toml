@@ -33,6 +33,20 @@ ignore = [
     # the RFC 3339 strings the API returns and the TIMESTAMP round trip must
     # not change: migrate with tests that pin both. Look again before v0.5.0.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; migrate to time, see comment" },
+    # cookie 0.16 (via actix-web's default `cookies` feature): private-cookie
+    # nonces can repeat in processes that fork. Blackbook never forks a serving
+    # process and uses no cookies at all (auth is mTLS plus a bearer token), so
+    # no private cookie is ever sealed. actix-web 4 pins cookie 0.16, which has
+    # no fix. Remedy: build actix-web without the `cookies` feature, which
+    # drops the crate. Look again before v0.5.0.
+    { id = "RUSTSEC-2026-0594", reason = "cookie 0.16 via actix-web; no private cookies, no fork; see comment" },
+    # curve25519-dalek 4.1.3 (via ed25519-dalek 2 and x25519-dalek 2): wrong
+    # results from the AVX-512 backend. In 4.x that backend exists only when
+    # built with a nightly compiler; rust-toolchain.toml pins stable, so the
+    # serial/AVX2 backends are used and are unaffected. Fixed only in 5.x,
+    # which the 2.x dalek crates don't use. Remedy: move to the dalek 3.x
+    # crates on curve25519-dalek 5. Look again when they're stable.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend; nightly-only in 4.x, we build stable; see comment" },
 ]
 
 [licenses]

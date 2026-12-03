@@ -37,7 +37,8 @@ Additional guarantees:
   MFA and K-of-N where required. Give the agent a **least-privilege profile**
   (a dedicated client scoped to just the domains/patterns it needs) and its
   reach is bounded no matter what it's asked to do.
-- **No blocking prompts.** The server sets `BLACKBOOK_NO_PROMPT=1`, so a locked
+- **No blocking prompts.** The server forbids passphrase prompts, as
+  `BLACKBOOK_NO_PROMPT=1` does, so a locked
   profile makes online tools return a clear "run `bbk unlock`" error instead of
   hanging (stdin is the protocol channel, not a place to type a passphrase).
 - **stdout is protocol-only.** All logging goes to stderr.

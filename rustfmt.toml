@@ -1,0 +1,5 @@
+# The code keeps the 2021 rustfmt style after the move to edition 2024, so the
+# edition change is not also a whole-tree reformat. Adopting the 2024 style is
+# its own change: run `cargo fmt`, commit it alone, add it to
+# .git-blame-ignore-revs.
+style_edition = "2021"
