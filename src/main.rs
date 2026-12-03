@@ -110,6 +110,11 @@ enum Commands {
         /// Address to bind (loopback by default — it's a local convenience).
         #[arg(short, long, default_value = "127.0.0.1:8088")]
         bind: String,
+        /// The only directory the console's commands read and write files in
+        /// (default ~/bbk-web, created if missing). Refused if it is your home
+        /// directory, is in or holds ~/.bbk, or holds secrets/, .env, .git or .ssh.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
     },
 
     /// Run an MCP (Model Context Protocol) server on stdio so AI agents can use
@@ -4698,8 +4703,8 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             );
         }
 
-        Commands::Web { bind } => {
-            webui::run_web(&bind)
+        Commands::Web { bind, dir } => {
+            webui::run_web(&bind, dir)
                 .await
                 .map_err(|e| AppError::Config(e.to_string()))?;
         }

@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::any::TypeId;
 use std::ffi::OsStr;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
@@ -84,10 +85,17 @@ struct Console {
     hosts: Vec<String>,
     /// `http://host:port` values a request's Origin may carry.
     origins: Vec<String>,
-    /// Where commands run, as launched (handed to the child)...
+    /// Where commands run, as given (handed to the child)...
     workdir: PathBuf,
-    /// ...and resolved, for the path-confinement checks.
-    real_workdir: PathBuf,
+    /// ...and, resolved, the bounds every local path must stay within.
+    jail: Jail,
+}
+
+/// Where a command's local paths may lead: inside `root`, and never into
+/// one of the `deny` trees (`~/.bbk`, as written and as resolved).
+struct Jail {
+    root: PathBuf,
+    deny: Vec<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,7 +126,7 @@ impl Denied {
 }
 
 impl Console {
-    fn new(token: &str, hosts: Vec<String>, workdir: PathBuf, real_workdir: PathBuf) -> Self {
+    fn new(token: &str, hosts: Vec<String>, workdir: PathBuf, jail: Jail) -> Self {
         use rand::RngCore;
         let mut mac_key = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut mac_key);
@@ -130,7 +138,7 @@ impl Console {
             hosts,
             origins,
             workdir,
-            real_workdir,
+            jail,
         }
     }
 
@@ -264,8 +272,10 @@ async fn guard(
 /// The `host:port` values a request may name. Loopback by name and address
 /// always; the bound address too when the user bound a specific
 /// non-loopback one. A wildcard bind (`0.0.0.0`, `[::]`: the Docker wrapper)
-/// adds nothing, because a browser names the published loopback port.
-fn allowed_hosts(bind_host: &str, ports: &[u16]) -> Vec<String> {
+/// adds nothing, because a browser names the published loopback port. Each
+/// address actually bound is allowed as a literal too, since that's what the
+/// printed URL names.
+fn allowed_hosts(bind_host: &str, bound: &[SocketAddr]) -> Vec<String> {
     let bare = bind_bare(bind_host);
     let mut names: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "[::1]".into()];
     if !is_wildcard(&bare) && !is_loopback(&bare) {
@@ -276,19 +286,33 @@ fn allowed_hosts(bind_host: &str, ports: &[u16]) -> Vec<String> {
         });
     }
     let mut hosts = Vec::new();
-    for &port in ports {
+    let mut add = |name: &str, port: u16| {
+        let h = format!("{name}:{port}");
+        if !hosts.contains(&h) {
+            hosts.push(h);
+        }
+        // Browsers leave out the default port.
+        if port == 80 && !hosts.iter().any(|x| x == name) {
+            hosts.push(name.to_string());
+        }
+    };
+    for addr in bound {
         for n in &names {
-            let h = format!("{n}:{port}");
-            if !hosts.contains(&h) {
-                hosts.push(h);
-            }
-            // Browsers leave out the default port.
-            if port == 80 && !hosts.contains(n) {
-                hosts.push(n.clone());
-            }
+            add(n, addr.port());
+        }
+        if !addr.ip().is_unspecified() {
+            add(&ip_literal(addr.ip()), addr.port());
         }
     }
     hosts
+}
+
+/// An IP as it appears in a URL or Host header (`[…]` around IPv6).
+fn ip_literal(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    }
 }
 
 /// The host part of `--bind`, lowercase, without IPv6 brackets.
@@ -311,23 +335,41 @@ fn is_loopback(bare: &str) -> bool {
             .is_ok_and(|a| a.is_loopback())
 }
 
-/// The console's origin: the bound address, or loopback for a wildcard bind
-/// (which is how the Docker wrapper's published port is reached).
-fn console_origin(bind_host: &str, port: u16) -> String {
-    let bare = bind_bare(bind_host);
-    let host = if is_wildcard(&bare) {
+/// The console's origin, naming the literal IP it bound, never a name that
+/// could resolve to some other listener (another user's on `127.0.0.1`
+/// while the console holds `[::1]`, say). A wildcard bind prints `127.0.0.1`,
+/// which is how the Docker wrapper's published port is reached.
+fn console_origin(bind_host: &str, bound: SocketAddr) -> String {
+    let host = if is_wildcard(&bind_bare(bind_host)) || bound.ip().is_unspecified() {
         "127.0.0.1".to_string()
-    } else if bare.contains(':') {
-        format!("[{bare}]")
     } else {
-        bare
+        ip_literal(bound.ip())
     };
-    format!("http://{host}:{port}")
+    format!("http://{host}:{}", bound.port())
 }
 
 /// The address to open, the token in its fragment (browsers never send it).
-fn launch_url(bind_host: &str, port: u16, token: &str) -> String {
-    format!("{}/#token={token}", console_origin(bind_host, port))
+fn launch_url(bind_host: &str, bound: SocketAddr, token: &str) -> String {
+    format!("{}/#token={token}", console_origin(bind_host, bound))
+}
+
+/// Bind every address `bind` names, or none: a partial bind would leave the
+/// rest of the name (say `127.0.0.1` of `localhost`) to whoever holds it.
+fn bind_all(addrs: &[SocketAddr]) -> std::io::Result<Vec<std::net::TcpListener>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::other("the bind address names no address"));
+    }
+    addrs
+        .iter()
+        .map(|a| {
+            std::net::TcpListener::bind(a).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot bind {a}: {e} (the console binds every address it's given, or none)"),
+                )
+            })
+        })
+        .collect()
 }
 
 /// 256 bits from the OS CSPRNG, hex-encoded.
@@ -360,7 +402,7 @@ enum Vet {
 
 /// Parse `argv` with the CLI's own clap definition and decide on the parsed
 /// subcommand, never on a guess at which word is the subcommand.
-fn vet(argv: &[String], real_workdir: &Path) -> Vet {
+fn vet(argv: &[String], jail: &Jail) -> Vet {
     let mut cmd = crate::Cli::command();
     cmd.build();
     let words = std::iter::once("bbk".to_string()).chain(argv.iter().cloned());
@@ -380,7 +422,7 @@ fn vet(argv: &[String], real_workdir: &Path) -> Vet {
     if let Some(why) = refusal(&cli.command, &matches) {
         return Vet::Refuse(why.into());
     }
-    if let Err(e) = check_args(&cmd, &matches, &mut Vec::new(), real_workdir) {
+    if let Err(e) = check_args(&cmd, &matches, &mut Vec::new(), jail) {
         return Vet::Refuse(e);
     }
     Vet::Run(Vetted(argv.to_vec()))
@@ -575,7 +617,7 @@ fn check_args(
     cmd: &clap::Command,
     m: &ArgMatches,
     chain: &mut Vec<String>,
-    root: &Path,
+    jail: &Jail,
 ) -> Result<(), String> {
     let here = chain.join(" ");
     for arg in cmd.get_arguments() {
@@ -585,7 +627,7 @@ fn check_args(
         }
         for v in raw_values(m, arg.get_id().as_str())? {
             let checked = match kind {
-                ArgKind::LocalPath => confine_path(v, root),
+                ArgKind::LocalPath => confine_path(v, jail),
                 ArgKind::ProfileName => check_profile_name(v),
                 ArgKind::Other => Ok(()),
             };
@@ -595,7 +637,7 @@ fn check_args(
     for &(at, id, unless) in OUTPUT_DEFAULTS_TO {
         if at == here && raw_values(m, unless)?.is_empty() {
             for v in raw_values(m, id)? {
-                confine_path(v, root).map_err(|e| {
+                confine_path(v, jail).map_err(|e| {
                     format!("{e} (with no PATH, `{at}` writes to NAME; give a relative PATH)")
                 })?;
             }
@@ -606,7 +648,7 @@ fn check_args(
             .find_subcommand(name)
             .ok_or_else(|| format!("unknown subcommand `{name}`"))?;
         chain.push(name.to_string());
-        check_args(sub, sub_m, chain, root)?;
+        check_args(sub, sub_m, chain, jail)?;
     }
     Ok(())
 }
@@ -626,7 +668,7 @@ fn arg_label(arg: &clap::Arg) -> String {
 
 /// A local path the console lets a command read or write: relative to its
 /// working directory and staying inside it. `-` (stdin/stdout) is fine.
-fn confine_path(raw: &OsStr, real_workdir: &Path) -> Result<(), String> {
+fn confine_path(raw: &OsStr, jail: &Jail) -> Result<(), String> {
     let s = raw.to_str().ok_or("the path isn't valid UTF-8")?;
     if s == "-" {
         return Ok(());
@@ -635,10 +677,10 @@ fn confine_path(raw: &OsStr, real_workdir: &Path) -> Result<(), String> {
         format!(
             "`{s}` {why}. The console reads and writes files only under its working directory \
              ({}); give a relative path without `..`.",
-            shown_dir(real_workdir)
+            shown_dir(&jail.root)
         )
     })?;
-    within(s, real_workdir).map_err(|why| format!("`{s}` {why}"))
+    within(s, jail).map_err(|why| format!("`{s}` {why}"))
 }
 
 /// The checks that need no filesystem: no absolute, rooted, UNC or
@@ -699,11 +741,11 @@ fn is_windows_device(part: &str) -> bool {
 /// Best effort against links: the deepest part of the path that exists now
 /// must resolve inside the working directory. (A link swapped in after this
 /// check isn't caught; making one needs write access to the directory.)
-fn within(rel: &str, real_workdir: &Path) -> Result<(), String> {
+fn within(rel: &str, jail: &Jail) -> Result<(), String> {
     // Component by component, split the way this OS splits (a resolved
     // Windows path is in `\\?\` verbatim form, which doesn't split on `/`),
     // dropping the trailing dots and spaces Windows ignores.
-    let mut probe = real_workdir.to_path_buf();
+    let mut probe = jail.root.clone();
     for part in rel.split(std::path::is_separator) {
         let part = if cfg!(windows) {
             part.trim_end_matches(['.', ' '])
@@ -722,11 +764,83 @@ fn within(rel: &str, real_workdir: &Path) -> Result<(), String> {
     let real = probe
         .canonicalize()
         .map_err(|e| format!("can't be resolved ({e})"))?;
-    if real.starts_with(real_workdir) {
+    if jail.deny.iter().any(|d| real.starts_with(d)) {
+        Err("leads into ~/.bbk, which holds your credentials".into())
+    } else if real.starts_with(&jail.root) {
         Ok(())
     } else {
         Err("leads outside the console's working directory through a link".into())
     }
+}
+
+/// Files in a directory that mean it isn't one to hand a token holder: a
+/// home directory, a Blackbook checkout or deployment (`secrets/`, `.env`),
+/// a profile store, or a git repository (whose hooks run on the next git
+/// command).
+const UNSAFE_MARKERS: &[&str] = &[".bbk", "secrets", ".env", ".git", ".ssh"];
+
+/// Refuse a working directory that would put credentials or code-execution
+/// paths within reach of the console's commands: `home` itself, anything
+/// inside or above a `deny` tree (`~/.bbk`), or one holding an
+/// `UNSAFE_MARKERS` entry. `real` is resolved; `home` and `deny` as well.
+fn check_workdir(real: &Path, home: Option<&Path>, deny: &[PathBuf]) -> Result<(), String> {
+    let shown = shown_dir(real);
+    if home.is_some_and(|h| real == h) {
+        return Err(format!("{shown} is your home directory"));
+    }
+    if let Some(d) = deny
+        .iter()
+        .find(|d| real.starts_with(d) || d.starts_with(real))
+    {
+        return Err(format!("{shown} is inside or contains {}", shown_dir(d)));
+    }
+    if let Some(m) = UNSAFE_MARKERS
+        .iter()
+        .find(|m| real.join(m).symlink_metadata().is_ok())
+    {
+        return Err(format!("{shown} holds `{m}`"));
+    }
+    Ok(())
+}
+
+/// The console's file directory: `--dir`, else `~/bbk-web`. Created if
+/// missing (owner-only on Unix), resolved, then vetted by `check_workdir`.
+fn prepare_workdir(dir: Option<PathBuf>) -> std::io::Result<(PathBuf, Jail)> {
+    let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+    let dir = match dir {
+        Some(d) => d,
+        None => home
+            .as_ref()
+            .map(|h| h.join("bbk-web"))
+            .ok_or_else(|| std::io::Error::other("no home directory; pass --dir"))?,
+    };
+    if dir.symlink_metadata().is_err() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&dir)?;
+    }
+    let root = dir.canonicalize()?;
+    // ~/.bbk as written under the resolved home, and resolved too if it is a
+    // link elsewhere.
+    let mut deny = Vec::new();
+    if let Ok(bbk) = crate::client::Session::bbk_dir() {
+        if let Some(h) = &home {
+            deny.push(h.join(".bbk"));
+        }
+        if let Ok(real) = bbk.canonicalize() {
+            deny.push(real);
+        }
+        deny.push(bbk);
+    }
+    check_workdir(&root, home.as_deref(), &deny).map_err(|why| {
+        std::io::Error::other(format!(
+            "the console won't work in that directory: {why}. Pick an empty one with --dir \
+             (the default is ~/bbk-web)."
+        ))
+    })?;
+    Ok((dir, Jail { root, deny }))
 }
 
 /// The working directory as people write it (without Windows' `\\?\`).
@@ -800,7 +914,7 @@ async fn run_checked(
     profile_pass: Option<String>,
     external_pass: Option<String>,
 ) -> (bool, String, String) {
-    match vet(&argv, &console.real_workdir) {
+    match vet(&argv, &console.jail) {
         Vet::Run(v) => match spawn_bbk(console, v, profile_pass, external_pass).await {
             Ok(o) => (
                 o.status.success(),
@@ -1116,7 +1230,7 @@ async fn run(console: web::Data<Console>, req: web::Json<RunRequest>) -> HttpRes
             stderr: String::new(),
         });
     }
-    let vetted = match vet(&argv, &console.real_workdir) {
+    let vetted = match vet(&argv, &console.jail) {
         Vet::Run(v) => v,
         Vet::Reply {
             stdout,
@@ -1216,46 +1330,37 @@ async fn favicon() -> HttpResponse {
 /// Launch the web console. Plain HTTP, loopback by default. It drives the
 /// local CLI with the user's own profiles, so only a request that names the
 /// address it printed and carries this launch's token gets anywhere.
-pub async fn run_web(bind: &str) -> std::io::Result<()> {
+pub async fn run_web(bind: &str, dir: Option<PathBuf>) -> std::io::Result<()> {
     use std::net::ToSocketAddrs;
 
-    let workdir = std::env::current_dir()?;
-    let real_workdir = workdir.canonicalize()?;
+    // Not the current directory: that is often $HOME or a checkout, next to
+    // credentials. A dedicated one, vetted.
+    let (workdir, jail) = prepare_workdir(dir)?;
 
-    // Bind every address the name resolves to, as actix's own `bind` does,
-    // so the allowed hosts can name the ports actually bound.
-    let mut listeners = Vec::new();
-    let mut last_err = None;
-    for addr in bind.to_socket_addrs()? {
-        match std::net::TcpListener::bind(addr) {
-            Ok(l) => listeners.push(l),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    if listeners.is_empty() {
-        return Err(last_err.unwrap_or_else(|| std::io::Error::other("nothing to bind")));
-    }
-    let mut ports: Vec<u16> = Vec::new();
-    for l in &listeners {
-        let p = l.local_addr()?.port();
-        if !ports.contains(&p) {
-            ports.push(p);
-        }
-    }
+    // Every address the name resolves to, or fail.
+    let mut addrs: Vec<SocketAddr> = bind.to_socket_addrs()?.collect();
+    addrs.sort();
+    addrs.dedup();
+    let listeners = bind_all(&addrs)?;
+    let bound = listeners
+        .iter()
+        .map(|l| l.local_addr())
+        .collect::<std::io::Result<Vec<SocketAddr>>>()?;
     let bind_host = bind.rsplit_once(':').map_or(bind, |(h, _)| h);
 
     let token = mint_token();
     let console = web::Data::new(Console::new(
         &token,
-        allowed_hosts(bind_host, &ports),
+        allowed_hosts(bind_host, &bound),
         workdir,
-        real_workdir,
+        jail,
     ));
 
     // The log line names the address only, never the token.
     log::info!(
-        "Blackbook web console on {} (drives the local CLI)",
-        console_origin(bind_host, ports[0])
+        "Blackbook web console on {} (drives the local CLI), files in {}",
+        console_origin(bind_host, bound[0]),
+        shown_dir(&console.jail.root)
     );
     let bare = bind_bare(bind_host);
     if !is_wildcard(&bare) && !is_loopback(&bare) {
@@ -1268,8 +1373,9 @@ pub async fn run_web(bind: &str) -> std::io::Result<()> {
     println!(
         "\n  🕮  Blackbook web console → {}\n     \
          The part after # is this launch's key: open that exact address, and keep it to \
-         yourself.\n",
-        launch_url(bind_host, ports[0], &token)
+         yourself.\n     Commands read and write files only in {}\n",
+        launch_url(bind_host, bound[0], &token),
+        shown_dir(&console.jail.root)
     );
     drop(token);
 
@@ -1310,7 +1416,15 @@ mod tests {
     fn console(bind_host: &str) -> Console {
         let dir = std::env::temp_dir();
         let real = dir.canonicalize().unwrap();
-        Console::new(TOKEN, allowed_hosts(bind_host, &[8088]), dir, real)
+        Console::new(
+            TOKEN,
+            allowed_hosts(bind_host, &[sa(&format!("{bind_host}:8088"))]),
+            dir,
+            Jail {
+                root: real,
+                deny: vec![],
+            },
+        )
     }
 
     /// Through the real middleware and router, as the server runs them: an
@@ -1503,17 +1617,24 @@ mod tests {
     #[test]
     fn allowed_hosts_follow_the_bind_address() {
         // Wildcard (the Docker wrapper): loopback names only.
-        let wild = allowed_hosts("0.0.0.0", &[8088]);
+        let wild = allowed_hosts("0.0.0.0", &[sa("0.0.0.0:8088")]);
         assert!(wild.contains(&"127.0.0.1:8088".to_string()));
         assert!(!wild.iter().any(|h| h.starts_with("0.0.0.0")));
-        assert_eq!(wild, allowed_hosts("[::]", &[8088]));
+        assert_eq!(wild, allowed_hosts("[::]", &[sa("[::]:8088")]));
         // A deliberate non-loopback bind adds that address.
-        assert!(allowed_hosts("192.168.1.5", &[8088]).contains(&"192.168.1.5:8088".to_string()));
-        assert!(allowed_hosts("[fe80::1]", &[9000]).contains(&"[fe80::1]:9000".to_string()));
-        assert!(allowed_hosts("MyHost.lan", &[8088]).contains(&"myhost.lan:8088".to_string()));
+        assert!(allowed_hosts("192.168.1.5", &[sa("192.168.1.5:8088")])
+            .contains(&"192.168.1.5:8088".to_string()));
+        assert!(allowed_hosts("[fe80::1]", &[sa("[fe80::1]:9000")])
+            .contains(&"[fe80::1]:9000".to_string()));
+        assert!(allowed_hosts("MyHost.lan", &[sa("192.168.1.9:8088")])
+            .contains(&"myhost.lan:8088".to_string()));
         // Port 80: browsers omit it.
-        assert!(allowed_hosts("127.0.0.1", &[80]).contains(&"localhost".to_string()));
-        assert!(!allowed_hosts("127.0.0.1", &[8088]).contains(&"localhost".to_string()));
+        assert!(
+            allowed_hosts("127.0.0.1", &[sa("127.0.0.1:80")]).contains(&"localhost".to_string())
+        );
+        assert!(
+            !allowed_hosts("127.0.0.1", &[sa("127.0.0.1:8088")]).contains(&"localhost".to_string())
+        );
 
         let c = console("192.168.1.5");
         assert_eq!(
@@ -1534,16 +1655,103 @@ mod tests {
     }
 
     #[test]
-    fn launch_url_names_a_reachable_loopback_address() {
+    fn launch_url_names_the_literal_address_bound() {
         assert_eq!(
-            launch_url("0.0.0.0", 8088, "t"),
+            launch_url("0.0.0.0", sa("0.0.0.0:8088"), "t"),
             "http://127.0.0.1:8088/#token=t"
         );
-        assert_eq!(launch_url("[::1]", 8088, "t"), "http://[::1]:8088/#token=t");
         assert_eq!(
-            launch_url("localhost", 8088, "t"),
-            "http://localhost:8088/#token=t"
+            launch_url("[::1]", sa("[::1]:8088"), "t"),
+            "http://[::1]:8088/#token=t"
         );
+        // A name never: `localhost` could reach another user's listener.
+        assert_eq!(
+            launch_url("localhost", sa("127.0.0.1:8088"), "t"),
+            "http://127.0.0.1:8088/#token=t"
+        );
+        assert_eq!(
+            launch_url("localhost", sa("[::1]:8088"), "t"),
+            "http://[::1]:8088/#token=t"
+        );
+        // ...and that literal is a Host the console answers to.
+        assert!(allowed_hosts("myhost.lan", &[sa("192.168.1.9:8088")])
+            .contains(&"192.168.1.9:8088".to_string()));
+        assert!(allowed_hosts("localhost", &[sa("[::1]:8088")]).contains(&"[::1]:8088".to_string()));
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn binding_is_all_or_nothing() {
+        // Another listener (another user, say) already holds one address.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
+        let free = sa("127.0.0.1:0");
+        assert!(bind_all(&[free, taken]).is_err());
+        assert!(bind_all(&[taken]).is_err());
+        assert!(bind_all(&[]).is_err());
+        let ok = bind_all(&[free]).unwrap();
+        assert_eq!(ok.len(), 1);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bbk-webui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn an_unsafe_working_directory_is_refused() {
+        // A stand-in home with its ~/.bbk; the real ones are never touched.
+        let home = scratch("home");
+        let bbk = home.join(".bbk");
+        std::fs::create_dir_all(bbk.join("profiles")).unwrap();
+        let deny = vec![bbk.clone()];
+        let h = Some(home.as_path());
+        assert!(check_workdir(&home, h, &deny).is_err(), "home itself");
+        assert!(check_workdir(&bbk, h, &deny).is_err(), "~/.bbk");
+        assert!(
+            check_workdir(&bbk.join("profiles"), h, &deny).is_err(),
+            "inside ~/.bbk"
+        );
+        let parent = home.parent().unwrap().to_path_buf();
+        assert!(
+            check_workdir(&parent, None, &deny).is_err(),
+            "contains ~/.bbk"
+        );
+        for marker in UNSAFE_MARKERS {
+            let d = scratch(&format!("m{}", marker.trim_start_matches('.')));
+            std::fs::create_dir(d.join(marker)).unwrap();
+            assert!(check_workdir(&d, h, &deny).is_err(), "holds {marker}");
+        }
+        let env = scratch("dotenv");
+        std::fs::write(env.join(".env"), b"").unwrap();
+        assert!(check_workdir(&env, h, &deny).is_err(), "a .env file");
+        // A dedicated directory under home is fine.
+        let web = home.join("bbk-web");
+        std::fs::create_dir_all(&web).unwrap();
+        assert!(check_workdir(&web.canonicalize().unwrap(), h, &deny).is_ok());
+        assert!(check_workdir(&scratch("empty"), h, &deny).is_ok());
+    }
+
+    #[test]
+    fn paths_never_resolve_into_bbk() {
+        let root = scratch("deny");
+        // A jail whose own tree holds the denied directory (a link to it, in
+        // practice): even inside the root, ~/.bbk is out of reach.
+        std::fs::create_dir_all(root.join("dotbbk").join("profiles")).unwrap();
+        let j = Jail {
+            deny: vec![root.join("dotbbk")],
+            root: root.clone(),
+        };
+        assert!(confine_path(OsStr::new("dotbbk/profiles/admin.json"), &j).is_err());
+        assert!(confine_path(OsStr::new("dotbbk"), &j).is_err());
+        assert!(confine_path(OsStr::new("notes.txt"), &j).is_ok());
+        let argv = tokenize("file put dotbbk/profiles/admin.json").unwrap();
+        assert!(matches!(vet(&argv, &j), Vet::Refuse(_)));
     }
 
     #[test]
@@ -1651,8 +1859,15 @@ mod tests {
         d.canonicalize().unwrap()
     }
 
+    fn jail() -> Jail {
+        Jail {
+            root: workdir(),
+            deny: vec![],
+        }
+    }
+
     fn line(l: &str) -> Vet {
-        vet(&tokenize(l).unwrap(), &workdir())
+        vet(&tokenize(l).unwrap(), &jail())
     }
 
     fn runs(l: &str) -> bool {
@@ -1819,10 +2034,10 @@ mod tests {
         // The dashboard's own routes go through the same checks.
         let mut argv = ctx_args(Some("../../evil"), Some("d"));
         argv.extend(["ls".into(), "--json".into()]);
-        assert!(matches!(vet(&argv, &workdir()), Vet::Refuse(_)));
+        assert!(matches!(vet(&argv, &jail()), Vet::Refuse(_)));
         let mut argv = ctx_args(Some("alice"), Some("--help"));
         argv.extend(["get".into(), "--".into(), "--overwrite".into()]);
-        assert!(matches!(vet(&argv, &workdir()), Vet::Run(_)));
+        assert!(matches!(vet(&argv, &jail()), Vet::Run(_)));
     }
 
     #[test]
@@ -1855,15 +2070,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
+        let j = Jail {
+            root: root.clone(),
+            deny: vec![],
+        };
         std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
         std::os::unix::fs::symlink("/nonexistent-target", root.join("dangling")).unwrap();
         std::fs::create_dir(root.join("in")).unwrap();
         std::os::unix::fs::symlink(root.join("in"), root.join("inside")).unwrap();
-        assert!(confine_path(OsStr::new("out/passwd"), &root).is_err());
-        assert!(confine_path(OsStr::new("out"), &root).is_err());
-        assert!(confine_path(OsStr::new("dangling"), &root).is_err());
-        assert!(confine_path(OsStr::new("inside/x"), &root).is_ok());
-        assert!(confine_path(OsStr::new("new/dir/x"), &root).is_ok());
+        assert!(confine_path(OsStr::new("out/passwd"), &j).is_err());
+        assert!(confine_path(OsStr::new("out"), &j).is_err());
+        assert!(confine_path(OsStr::new("dangling"), &j).is_err());
+        assert!(confine_path(OsStr::new("inside/x"), &j).is_ok());
+        assert!(confine_path(OsStr::new("new/dir/x"), &j).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 

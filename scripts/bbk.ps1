@@ -23,6 +23,8 @@
 #                `none` for no network at all)
 #   BBK_SERVER   the local server's container name (default: blackbook-app)
 #   BBK_PUBLISH  extra ports to publish, space-separated (127.0.0.1:5432:5432)
+#   BBK_WEB_DIR  the directory `bbk web` commands read and write files in
+#                (default $HOME/bbk-web), mounted at /work instead of the current one
 #
 # https://brian-summers.github.io/blackbook/getting-started/docker-cli/
 
@@ -32,8 +34,7 @@ $image   = $env:BBK_IMAGE
 $network = $env:BBK_NETWORK
 
 $opts = @('--rm', '-i', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-          '-v', "${volume}:/home/blackbook/.bbk",
-          '-v', "$((Get-Location).ProviderPath):/work", '-w', '/work')
+          '-v', "${volume}:/home/blackbook/.bbk", '-w', '/work')
 
 # `-e NAME` forwards a variable only if it's set here, so values (passphrases
 # especially) never appear on a command line.
@@ -81,6 +82,20 @@ if ($sub -eq 'web') {
         $cmdArgs += '--bind', '0.0.0.0:8088'
         [Console]::Error.WriteLine('bbk: web console published on 127.0.0.1:8088 only; open the address it prints')
     }
+}
+
+# The current directory is mounted at /work, except for `bbk web`: whoever
+# holds its token can read and write files there, so it gets a directory of
+# its own instead of the one you happen to be in (a checkout, next to
+# secrets\, or your home). The console refuses a directory that holds
+# secrets/, .env, .git, .ssh or .bbk.
+if ($sub -eq 'web') {
+    $webDir = if ($env:BBK_WEB_DIR) { $env:BBK_WEB_DIR } else { Join-Path $HOME 'bbk-web' }
+    $webDir = (New-Item -ItemType Directory -Force -Path $webDir).FullName
+    $opts += '-v', "${webDir}:/work"
+    if (-not ($cmdArgs -match '^--dir')) { $cmdArgs += '--dir', '/work' }
+} else {
+    $opts += '-v', "$((Get-Location).ProviderPath):/work"
 }
 
 # A terminal only when you're at one: not for pipeline input or output, and
