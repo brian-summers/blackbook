@@ -42,7 +42,10 @@ Additional guarantees:
   current code from it. A client with no verified authenticator can enroll
   one with its certificate and token alone, so enroll and verify yours
   before you hand the profile to an agent. A code you give the agent is
-  accepted once, for one MFA check.
+  accepted once, for one MFA check. **None of this holds for an admin
+  profile:** a global admin can create clients, rotate other clients'
+  credentials and grant itself reads, so it can get past MFA and K-of-N by
+  acting as other clients. Never give an agent an admin profile.
 - **No blocking prompts.** The server forbids passphrase prompts, as
   `BLACKBOOK_NO_PROMPT=1` does, so a locked
   profile makes online tools return a clear "run `bbk unlock`" error instead of

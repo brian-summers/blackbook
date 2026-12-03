@@ -82,8 +82,8 @@ struct Cli {
     /// Provide a 6-digit TOTP code; sent as X-Blackbook-MFA on every request.
     /// Required when accessing a resource flagged `mfa_required`, to replace
     /// a verified authenticator (`mfa enroll`), and for an admin who has one
-    /// to run `client mfa-reset`. Each code is accepted once: one code passes
-    /// one MFA check.
+    /// to run `client create`, `rotate`, `revoke` or `mfa-reset`. Each code is
+    /// accepted once: one code passes one MFA check.
     #[arg(short = 'm', long, global = true)]
     mfa: Option<String>,
 

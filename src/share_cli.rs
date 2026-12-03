@@ -775,7 +775,7 @@ async fn rotate(session: &Session, mfa: Option<String>, due: &[&RotationView]) -
             Err(AppError::Client(m)) if m.contains("[mfa_not_enrolled]") => {
                 report.skipped.push(format!(
                     "{what}: reading it takes MFA, and you have no verified authenticator; \
-                     run `bbk mfa enroll`, then `bbk mfa verify CODE`"
+                     run `bbk mfa verify CODE` if you've enrolled one, else `bbk mfa enroll` first"
                 ));
             }
             Err(AppError::Client(m))

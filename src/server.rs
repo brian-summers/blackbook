@@ -3411,9 +3411,15 @@ pub async fn rotate_file(
 pub async fn create_client_endpoint(
     state: web::Data<AppState>,
     req: web::Json<CreateClientRequest>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
+        return Ok(resp);
+    }
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.create", Some(&req.name)).await?
+    {
         return Ok(resp);
     }
     if req.name.trim().is_empty() {
@@ -3475,12 +3481,18 @@ pub async fn rotate_client_endpoint(
     state: web::Data<AppState>,
     path: web::Path<String>,
     body: web::Json<RotateClientRequest>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
     let name = path.into_inner();
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.rotate", Some(&name)).await?
+    {
+        return Ok(resp);
+    }
     match auth::rotate_client(
         &state.db,
         &state.ca,
@@ -3554,12 +3566,18 @@ pub async fn list_clients_endpoint(
 pub async fn revoke_client_endpoint(
     state: web::Data<AppState>,
     path: web::Path<String>,
+    http_req: actix_web::HttpRequest,
     caller: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     if let Err(resp) = require_admin(&caller) {
         return Ok(resp);
     }
     let name = path.into_inner();
+    if let Some(resp) =
+        admin_step_up(&state, &caller, &http_req, "client.revoke", Some(&name)).await?
+    {
+        return Ok(resp);
+    }
     if name == caller.name {
         return Ok(err(
             StatusCode::BAD_REQUEST,
@@ -4383,6 +4401,44 @@ pub(crate) fn mfa_denied(denial: auth::MfaDenial, what: &str) -> HttpResponse {
     )
 }
 
+/// Step-up for an admin's credential operations (client create, rotate and
+/// revoke, MFA reset): an admin with a verified authenticator must send a
+/// valid code from it, which this uses up. An admin without one passes as
+/// before; requiring one is a deployment decision. Returns the refusal,
+/// audited under `action`, if any.
+async fn admin_step_up(
+    state: &AppState,
+    caller: &AuthenticatedClient,
+    http_req: &actix_web::HttpRequest,
+    action: &str,
+    resource: Option<&str>,
+) -> Result<Option<HttpResponse>> {
+    let enrolled = auth::totp_is_enrolled(&state.db, &caller.id)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    if !enrolled {
+        return Ok(None);
+    }
+    let Err(denial) = mfa_check(state, &caller.id, http_req).await? else {
+        return Ok(None);
+    };
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&caller.id),
+        action,
+        resource,
+        AuditStatus::Denied,
+        Some(denial.audit_message()),
+    )
+    .await;
+    Ok(Some(mfa_denied(
+        denial,
+        "you have an authenticator, so this admin operation",
+    )))
+}
+
 /// Stage a new TOTP secret for the caller. The provisioning URI is returned
 /// exactly once: the caller imports it into an authenticator app, then proves
 /// possession with /mfa/verify, which makes it the active secret. A caller
@@ -4526,18 +4582,8 @@ pub async fn mfa_reset_endpoint(
              replace their authenticator: another admin must do it",
         ));
     }
-    // Clearing a second factor is a step up: an admin who has one uses it.
-    let caller_enrolled = auth::totp_is_enrolled(&state.db, &caller.id)
-        .await
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    if caller_enrolled {
-        if let Err(denial) = mfa_check(&state, &caller.id, &http_req).await? {
-            refused(denial.audit_message()).await;
-            return Ok(mfa_denied(
-                denial,
-                "you have an authenticator, so resetting another client's MFA",
-            ));
-        }
+    if let Some(resp) = admin_step_up(&state, &caller, &http_req, "mfa.reset", Some(&name)).await? {
+        return Ok(resp);
     }
     let Some(had) = auth::reset_totp(&state.db, &target_id)
         .await
