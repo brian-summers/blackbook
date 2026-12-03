@@ -408,7 +408,7 @@ docker-compose logs blackbook
 
 `RUST_LOG` sets Blackbook's level, `info` by default; `warn` drops the request lines. Raising it to `debug` or `trace` raises only Blackbook's own logs: the HTTP, TLS and web-framework libraries never log above `info`, because at debug level they print URLs, headers and frames.
 
-> **Logs from a server older than 0.4.2 are sensitive.** Such a server logged each request line in full, so its logs hold item, key, client and domain names and, for every resident file uploaded to it, the server's half of the file's split key. Restrict and expire those logs (including copies in aggregators and backups), and rotate the resident files uploaded before the upgrade: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers).
+> **Logs from a server older than 0.5.0 are sensitive.** Such a server logged each request line in full, so its logs hold item, key, client and domain names and, for every resident file uploaded to it, the server's half of the file's split key. Restrict and expire those logs (including copies in aggregators and backups), and rotate the resident files uploaded before the upgrade: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers).
 
 Log storage:
 
@@ -560,13 +560,37 @@ services:
       - blackbook
 ```
 
+### Upgrading to 0.5.0
+
+0.5.0 fixes [vulnerabilities in every earlier version](https://brian-summers.github.io/blackbook/security/policy/#fixed-in-050), so upgrade soon. It changes how keys are stored on the data volume, and some commands now ask for more.
+
+**On the server**
+
+1. **Back up the data volume and the database, together.** That backup still holds the CA's private key in plaintext, and perhaps the first-run admin bundle: keep it as safe as the master key provider.
+2. **Stop every older server** before starting a new one. Don't run mixed versions, not even during a rolling update: an older server ignores the fixes.
+3. **Start the new version** and check `docker compose logs blackbook`. The first start seals `ca.key` and `server.key` and updates the database.
+4. **Check the audit log** with `bbk audit --verify`. It now exits with status 1 if the log doesn't verify; older versions of `bbk` exit 0 even then, so update any monitoring that runs it.
+5. **Treat the old server's logs as sensitive**, and upload resident files again: see [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers). `docker compose restart postgres` applies the new `config/postgres.conf`, which stops Postgres logging query parameters.
+
+*Rolling back* means stopping the new server, restoring that backup (volume and database together), and starting the old version. An older version started on an upgraded volume refuses to start; it doesn't generate a new CA.
+
+**On every machine that runs `bbk`**
+
+Update `bbk` along with the server. An older one can still read and store secrets, but the server refuses its tunnel acceptors and its resident, client-side-encrypted and K-of-N file uploads. After that:
+
+| If you use | What changes |
+|---|---|
+| **Two-factor** | An authenticator you added but never confirmed doesn't count any more. Confirm it with `bbk mfa verify CODE`, using the app you already have. Each code works once. Replacing an authenticator takes a code from the current one, or `bbk client mfa-reset NAME` from another admin. |
+| **K-of-N approvals** | Requests opened before the upgrade release nothing: run the read again and have it approved again. You can't approve your own read, or pre-approve yourself. |
+| **Shared external items** | Your client no longer sends keys to people you haven't confirmed, and earlier recipients need confirming once. Run `bbk sync` by hand, or `bbk share trust NAME FINGERPRINT`, after checking the fingerprint with them. Until then `--yes`, `--auto` and `--watch` leave their requests waiting. Admins need a read rule to be sent a key, like everyone else. |
+| **Tunnels** | `bbk tunnel accept` needs `--from PEER` and `--allow HOST:PORT`. |
+| **The web console** | Open the exact address `bbk web` prints. Its commands read and write files in `~/bbk-web`. |
+| **Your saved login** | Typing your passphrase unlocks one command. Run `bbk unlock` to stay unlocked, for up to 24 hours. |
+| **`bbk file get NAME`** | Without a path, it won't overwrite an existing file. |
+
 ### Updating
 
-**Upgrading to 0.4.2 or later is one-way for the data volume.** At its first start the new server seals `ca.key` and `server.key`, and removes the plaintext; older versions can't read the result. So:
-
-1. Back up the data volume and the database first. That backup still holds the plaintext private keys, and the first-run admin bundle if the admin had never logged in: keep it as safe as the master key provider.
-2. Stop every server running an older version before you start a new one. Don't run mixed versions against one volume, not even briefly in a rolling update.
-3. To roll back, stop the new server and restore that backup, the volume and the database together, then start the old version. An older version started on an upgraded volume refuses to start (the key files hold a tombstone); it never generates a new CA.
+Coming from 0.4.1 or older? Read [Upgrading to 0.5.0](#upgrading-to-050) first: it's one-way.
 
 **Update Blackbook Version**:
 ```bash
@@ -582,15 +606,6 @@ docker-compose up -d blackbook
 # Verify
 docker-compose logs blackbook
 ```
-
-**Upgrading from a server older than 0.4.2**: its logs contain names and resident-file key halves, so treat them as sensitive and rotate (re-upload) the resident files uploaded before the upgrade, as [Logs from older servers](https://brian-summers.github.io/blackbook/security/policy/#logs-from-older-servers) describes. Clients need the new `bbk` too: the server refuses a resident, client-side-encrypted or K-of-N file upload from an older one, which would put key material or names in the URL. `docker-compose restart postgres` applies the new `config/postgres.conf`, which stops Postgres logging query parameters.
-
-**Tunnel acceptors must upgrade too.** From this release the server refuses
-`bbk tunnel accept` from an older CLI (`client_outdated`), because that version
-takes any client's offer and dials any address the peer names. Update `bbk` on
-every machine that accepts tunnels, and add `--from PEER` and
-`--allow HOST:PORT` (exact destinations) to its `tunnel accept` command.
-`tunnel forward` keeps working from older versions.
 
 **Update PostgreSQL Version**:
 ```bash

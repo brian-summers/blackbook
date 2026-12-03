@@ -99,12 +99,36 @@ Blackbook's guarantees depend on the operator:
   once you've logged in.
 - **Bind to loopback** (the default) unless you intentionally front the service
   with a TLS-terminating proxy and firewall.
-- **Treat logs from servers older than 0.4.2 as sensitive**, and rotate the
+- **Treat logs from servers older than 0.5.0 as sensitive**, and rotate the
   resident files uploaded to them. See below.
+
+## Fixed in 0.5.0
+
+A source review in November 2026 found these in **0.4.1 and every earlier
+version**. 0.5.0 fixes them; there are no patches for older versions.
+[Upgrading to 0.5.0](https://brian-summers.github.io/blackbook/deployment/#upgrading-to-050)
+covers what the upgrade needs from you.
+
+| ID | Severity | What was wrong |
+|---|---|---|
+| BB-01 | Critical | **K-of-N approval could be bypassed by any single reader.** An approval for an item the reader had stored themselves also released a same-named, protected item in another domain. |
+| BB-02 | High | **Two-factor could be replaced without the old authenticator.** A client's certificate and token were enough to enroll a new one and pass every `--mfa-required` check. |
+| BB-03 | High | **The web console accepted commands from anyone who could reach it,** including a web page open in the same browser (DNS rebinding). |
+| BB-04 | High | **A secret's name could run script in the web console** of whoever listed it, and so run commands as them. |
+| BB-05 | High | **A malicious login bundle could write files anywhere** the user could, through the profile name. |
+| BB-06 | High | **A compromised server could collect the keys of `--external` items,** by naming a recipient the client had never met. |
+| BB-07 | High | **Server logs held item, client and domain names,** and the server's half of resident files' keys. |
+| BB-08 | High | **The audit log could be cut short or emptied** by someone with database access, and still verify. |
+| BB-09 | High | **The key that opens a saved profile was left on disk** after any passphrase prompt. |
+| BB-10 | High | **The data volume kept the first admin's credentials and the CA's private key** in plaintext. |
+| BB-11 | High | **`bbk tunnel accept` would connect anywhere the other side asked,** for any client. |
+
+The review also found lower-severity issues. Some are fixed in 0.5.0 as well;
+the rest will be listed here as they're fixed.
 
 ## Logs from older servers
 
-A Blackbook server older than 0.4.2 logged every request line in full,
+A Blackbook server older than 0.5.0 logged every request line in full,
 query string included. Its logs (`docker compose logs blackbook`, journald, or
 wherever your log driver ships them) therefore hold:
 
@@ -122,20 +146,16 @@ After upgrading:
    once you no longer need them.
 2. **Rotate every resident file uploaded before the upgrade**, with the
    upgraded `bbk`, on the machine that holds it:
-    1. Note the file's stash: the entry `<domain>/<name>` in
-       `~/.bbk/resident/index.json` names it.
-    2. Download it and upload it again under the same name:
-       `bbk file get NAME ./copy` and then
-       `bbk file put ./copy --name NAME --external-data --overwrite`. The
-       download counts as a read, and a `--no-overwrite` file has to be
-       removed (`bbk file rm`) and uploaded again instead.
-    3. Securely delete the old stash file noted in step 1, e.g.
-       `shred -u ~/.bbk/resident/<id>.bbkr`, and the plaintext copy.
+    `bbk file get NAME ./copy`, then
+    `bbk file put ./copy --name NAME --external-data --overwrite`, then delete
+    `./copy` securely. The download counts as a read, and a `--no-overwrite`
+    file has to be removed (`bbk file rm`) and uploaded again instead.
 
-    The upload mints a new split key, so the half in the old logs opens only
-    the old stash, which step 3 destroys. A `bbk` older than 0.4.2 can't
-    upload to the upgraded server: it gets an "update bbk" error instead of
-    sending a key half in a URL again.
+    The upload makes a new split key and destroys the local ciphertext it
+    replaces, so the half in the old logs opens nothing that's left. Copies of
+    `~/.bbk/resident` in backups still hold the old ciphertext. A `bbk` older
+    than 0.5.0 can't upload to the upgraded server: it gets an "update bbk"
+    error instead of sending a key half in a URL again.
 
 The upgraded server logs each request as its method, route pattern, status
 and duration, nothing more. Its other log lines name items by opaque id, and
