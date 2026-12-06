@@ -86,7 +86,7 @@ impl Id {
     /// Create a new random ID
     pub fn new(length: usize) -> Self {
         let mut rng = rand::thread_rng();
-        let raw = (0..length).map(|_| rng.gen()).collect();
+        let raw = (0..length).map(|_| rng.r#gen()).collect();
         Self {
             raw,
             encoding: IdEncoding::Hex,
@@ -182,7 +182,7 @@ impl AsymmetricKey {
         let mut rng = rand::thread_rng();
         let mut seed = [0u8; 32];
         for byte in &mut seed {
-            *byte = rng.gen();
+            *byte = rng.r#gen();
         }
 
         let signing_key = SigningKey::from_bytes(&seed);
@@ -259,7 +259,7 @@ impl BaseKey {
     /// Create from random bytes
     pub fn new(length: usize) -> Self {
         let mut rng = rand::thread_rng();
-        let key: Vec<u8> = (0..length).map(|_| rng.gen()).collect();
+        let key: Vec<u8> = (0..length).map(|_| rng.r#gen()).collect();
 
         Self {
             id: Id::new(32),
@@ -1041,6 +1041,17 @@ impl BlackbookKey {
         let bytes = self.index.handle_with_info(name.as_bytes())?;
         Ok(hex::encode(bytes))
     }
+
+    /// KEK that seals the server's TLS private keys (`ca.key`, `server.key`)
+    /// on the data volume. Derived on demand from `root` under its own domain
+    /// rather than stored as a field, so existing `master.bbkey` files need
+    /// no migration. It depends only on the master key, which `rekey-dek`
+    /// leaves unchanged (that re-wraps `master.bbkey` under a new DEK), so
+    /// sealed keys stay readable across a DEK rotation.
+    pub fn tls_key_seal_kek(&self) -> CryptoResult<Zeroizing<Vec<u8>>> {
+        let kek = SecondaryKey::scrypt(self.root.clone(), "tls/key-seal/v1", 32);
+        Ok(Zeroizing::new(kek.handle()?))
+    }
 }
 
 /// Password hashing utilities
@@ -1050,7 +1061,7 @@ pub mod crypto {
     /// Hash a password using Scrypt
     pub fn hash_password(password: &str) -> CryptoResult<String> {
         let mut rng = rand::thread_rng();
-        let salt: [u8; 32] = rng.gen();
+        let salt: [u8; 32] = rng.r#gen();
 
         let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, 32)
             .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;

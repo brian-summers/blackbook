@@ -173,8 +173,14 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       RUST_BACKTRACE: 1
 
-      # Persistence dir — master key, CA, server cert, admin bundle live here.
+      # Persistence dir — master key, CA, server cert (private keys sealed under
+      # the master key), and the admin bundle until the admin's first login.
       BLACKBOOK_DATA_DIR: /opt/blackbook/data
+
+      # Who must set up two-factor authentication before doing anything else:
+      # privileged (global admins, and admins of shared domains), admins,
+      # everyone, or none.
+      BLACKBOOK_REQUIRE_MFA: ${BLACKBOOK_REQUIRE_MFA:-privileged}
 
       # Comma-separated SAN list for the server cert. Add public hostnames
       # before first boot if clients will connect by something other than
@@ -207,8 +213,8 @@ services:
       - "127.0.0.1:8443:8443"
     
     volumes:
-      # Master key (wrapped), CA + server cert, admin bundle (Docker-managed
-      # volume — not on the drive).
+      # Master key (wrapped), CA + server cert (keys sealed), first-run admin
+      # bundle until the first login. Docker-managed volume — not on the drive.
       - blackbook_data:/opt/blackbook/data
       # Postgres CA (public) + the app's own client cert/key for mutual TLS.
       # The key is owned by the host operator (uid 1000) — the same uid the
@@ -316,6 +322,6 @@ volumes:
   blackbook_data:
     driver: local
     labels:
-      description: "Master key (wrapped), CA, server cert, and admin bundle for Blackbook"
+      description: "Master key (wrapped), CA and server cert (keys sealed) for Blackbook"
       security: "critical"
       backup: "true"

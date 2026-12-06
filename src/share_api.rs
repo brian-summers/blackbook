@@ -388,8 +388,11 @@ async fn can_read_now(
 }
 
 /// Whether the sealer may hand `recipient_id` the item's key: an active
-/// client, a member of the domain (or an admin), with a read rule for the item
-/// that hasn't expired or been used up. Unlike `acl_check`, it ignores the
+/// client, a member of the domain, with a read rule of its own (direct or
+/// through a group) for the item that hasn't expired or been used up. A role
+/// doesn't stand in for either: an admin or a domain admin gets a key only
+/// the same way, so the sealer's client never hands keys to someone just for
+/// their role. Unlike `acl_check`, it ignores the
 /// rule's start time, schedule and rate limit. Those decide when the
 /// recipient may read, which the collection and the read itself enforce, not
 /// whether the sealer may deliver now.
@@ -407,13 +410,19 @@ async fn receivable(
     names: &[&str],
 ) -> sqlx::Result<Vec<bool>> {
     let all = |v: bool| Ok(vec![v; names.len()]);
-    let Some(r) = client_by_id(state, recipient_id).await? else {
+    if client_by_id(state, recipient_id).await?.is_none() {
         return all(false);
-    };
-    if r.is_admin() || auth::domain_admin(&state.db, &r, domain_id).await? {
-        return all(true);
     }
-    if !auth::domain_member(&state.db, &r, domain_id).await? {
+    // Membership itself, not `auth::domain_member`, which passes any admin;
+    // and no role shortcut (see `may_receive`).
+    let member: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM blackbook_domain_members WHERE client_id = $1 AND domain_id = $2 LIMIT 1",
+    )
+    .bind(recipient_id)
+    .bind(domain_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if member.is_none() {
         return all(false);
     }
     let patterns: Vec<(Vec<u8>,)> = sqlx::query_as(
@@ -1402,6 +1411,31 @@ async fn recipient_gate(
             format!("not permitted to read '{}'", item.name),
         ));
     }
+    // A key goes only to a member with a read rule of its own for the item,
+    // whatever the caller's role (see `may_receive`).
+    let receives = may_receive(state, &client.id, &found)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    if !receives {
+        audit_share(
+            state,
+            client,
+            action,
+            Some(&item.name),
+            AuditStatus::Denied,
+            Some("no read rule of its own"),
+        )
+        .await;
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "no_read_rule",
+            format!(
+                "'{}' is encrypted client-side, and its key goes only to members with a read rule \
+                 for it; a role doesn't stand in for one",
+                item.name
+            ),
+        ));
+    }
     Ok((found, domain_name))
 }
 
@@ -1951,6 +1985,70 @@ pub struct RotationView {
     pub blocked: Option<String>,
 }
 
+/// Whether a K-of-N policy (`{"threshold_k": K, "signatories": [ids]}`) can
+/// never let `reader` read: approvals count only from signatories other than
+/// the requester, and only from active ones (`is_active`), and there are fewer
+/// than K of those. A policy that doesn't parse can't be met either. A
+/// rotation reads the item, so one under such a policy would wait forever.
+fn quorum_unmeetable(
+    policy: &serde_json::Value,
+    reader: &str,
+    is_active: impl Fn(&str) -> bool,
+) -> bool {
+    if policy.is_null() {
+        return false;
+    }
+    let k = policy
+        .get("threshold_k")
+        .and_then(serde_json::Value::as_i64);
+    let signatories = policy
+        .get("signatories")
+        .and_then(serde_json::Value::as_array);
+    let (Some(k), Some(signatories)) = (k, signatories) else {
+        return true;
+    };
+    let others: BTreeSet<&str> = signatories
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|s| *s != reader && is_active(s))
+        .collect();
+    i64::try_from(others.len()).unwrap_or(i64::MAX) < k
+}
+
+/// [`quorum_unmeetable`] for the item and its sealer, from the database.
+async fn quorum_blocks(state: &AppState, item: &Item, sealer: &str) -> sqlx::Result<bool> {
+    let sql = match item.kind {
+        ItemKind::Secret => "SELECT access_policy FROM blackbook_secrets WHERE resource_id = $1",
+        ItemKind::File => "SELECT access_policy FROM blackbook_pages WHERE id = $1",
+    };
+    let row: Option<(Option<sqlx::types::Json<serde_json::Value>>,)> = sqlx::query_as(sql)
+        .bind(&item.id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((Some(sqlx::types::Json(policy)),)) = row else {
+        return Ok(false);
+    };
+    let ids: Vec<String> = policy
+        .get("signatories")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let active: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM blackbook_clients
+         WHERE id = ANY($1) AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",
+    )
+    .bind(&ids)
+    .fetch_all(&state.db)
+    .await?;
+    let active: HashSet<String> = active.into_iter().map(|(id,)| id).collect();
+    Ok(quorum_unmeetable(&policy, sealer, |id| active.contains(id)))
+}
+
 /// `GET /api/v1/share/rotations`: the rotations due on items the caller
 /// sealed. First catches access lost since it was last checked (see
 /// [`sweep`]). A record whose item is gone, or has been stored again since, is
@@ -2037,6 +2135,16 @@ pub async fn list_rotations(
         .is_allowed()
         {
             Some("you may not update it, so you can't store it again".to_string())
+        } else if quorum_blocks(&state, &item, &client.id)
+            .await
+            .map_err(internal)?
+        {
+            Some(
+                "its K-of-N policy can never let you read it, since your own approval doesn't \
+                 count and it has fewer than K other active signatories, so it can't be rotated. \
+                 Store it again (--overwrite) with a policy you can meet (--quorum, --signatories)"
+                    .to_string(),
+            )
         } else {
             None
         };
@@ -2203,5 +2311,57 @@ mod tests {
         assert_eq!(envelope_seal(&env[..10]), None);
         assert_eq!(envelope_seal(&[]), None);
         assert_eq!(envelope_seal(&[3, 0]), None);
+    }
+
+    #[test]
+    fn a_rotation_is_blocked_by_a_quorum_the_sealer_can_never_meet() {
+        let all = |_: &str| true;
+        let policy = |k: i64, s: &[&str]| serde_json::json!({"threshold_k": k, "signatories": s});
+        // No policy: nothing to meet.
+        assert!(!quorum_unmeetable(&serde_json::Value::Null, "alice", all));
+        // alice isn't a signatory: bob and carol can approve 2-of-2.
+        assert!(!quorum_unmeetable(
+            &policy(2, &["bob", "carol"]),
+            "alice",
+            all
+        ));
+        // alice is one of the signatories, and her own approval doesn't count:
+        // 2-of-{alice, bob} leaves only bob.
+        assert!(quorum_unmeetable(
+            &policy(2, &["alice", "bob"]),
+            "alice",
+            all
+        ));
+        assert!(!quorum_unmeetable(
+            &policy(1, &["alice", "bob"]),
+            "alice",
+            all
+        ));
+        assert!(quorum_unmeetable(&policy(1, &["alice"]), "alice", all));
+        // A revoked or expired signatory can't approve.
+        let not_carol = |id: &str| id != "carol";
+        assert!(quorum_unmeetable(
+            &policy(2, &["bob", "carol"]),
+            "alice",
+            not_carol
+        ));
+        assert!(!quorum_unmeetable(
+            &policy(1, &["bob", "carol"]),
+            "alice",
+            not_carol
+        ));
+        // A signatory listed twice counts once.
+        assert!(quorum_unmeetable(&policy(2, &["bob", "bob"]), "alice", all));
+        // A policy that doesn't parse can't be met.
+        assert!(quorum_unmeetable(
+            &serde_json::json!({"signatories": ["bob"]}),
+            "alice",
+            all
+        ));
+        assert!(quorum_unmeetable(
+            &serde_json::json!({"threshold_k": 1}),
+            "alice",
+            all
+        ));
     }
 }

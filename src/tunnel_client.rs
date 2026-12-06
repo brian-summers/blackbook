@@ -11,9 +11,13 @@
 //!
 //! Inner frame kinds (the tunnel's own mux protocol, invisible to the server):
 //!   OPEN_TCP / OPEN_UDP : listener asks the peer to dial `payload` ("host:port")
-//!                         for the new `stream_id`.
+//!                         for the new `stream_id`. The target dials it only if
+//!                         its [`AllowList`] permits it, and only the addresses
+//!                         that policy checked.
 //!   DATA                : stream bytes (TCP) or one datagram (UDP).
-//!   CLOSE               : stream finished/aborted.
+//!   CLOSE               : stream finished/aborted. From the target, a
+//!                         non-empty payload says why it refused or couldn't
+//!                         dial; older peers send and ignore an empty one.
 //!
 //! The session-start `Vouch` is the one WebSocket *text* message; the ephemeral
 //! pubkey exchange and handshakes are binary; everything after is binary AEAD.
@@ -26,6 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::client::TunnelWs;
+use crate::tunnel_allow::{printable, AllowList, Dest};
 use crate::tunnel_crypto::{self, Role, Session};
 
 /// Server's peer introduction (mirrors `tunnel_relay::Vouch` on the wire).
@@ -55,6 +60,18 @@ pub enum Proto {
     Tcp,
     Udp,
 }
+
+impl std::fmt::Display for Proto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        })
+    }
+}
+
+/// Longest refusal reason a target sends, or a listener prints.
+const MAX_REASON: usize = 300;
 
 // --- inner mux frame kinds ---------------------------------------------------
 const KIND_OPEN_TCP: u8 = 1;
@@ -200,22 +217,25 @@ pub async fn run_listener(
         cmd_tx.clone(),
         streams.clone(),
     ));
-    let res = engine_loop(
-        ws, session, cmd_rx, cmd_tx, streams, /*is_target=*/ false,
-    )
-    .await;
+    let res = engine_loop(ws, session, cmd_rx, cmd_tx, streams, Side::Listener).await;
     acceptor.abort();
     res
 }
 
-/// Run as the **target** side: accept OPEN frames and dial locally. Blocks.
-pub async fn run_target(ws: TunnelWs, session: Session) -> Result<()> {
+/// Run as the **target** side: serve OPEN frames by dialling only what `allow`
+/// permits, refusing (and logging) everything else. Blocks.
+pub async fn run_target(ws: TunnelWs, session: Session, allow: AllowList) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
     let streams: SharedStreams = Default::default();
-    engine_loop(
-        ws, session, cmd_rx, cmd_tx, streams, /*is_target=*/ true,
-    )
-    .await
+    let side = Side::Target(std::sync::Arc::new(allow));
+    engine_loop(ws, session, cmd_rx, cmd_tx, streams, side).await
+}
+
+/// Which end of the tunnel the engine runs. Only a target honours OPEN
+/// frames, and only through its allow-list.
+enum Side {
+    Listener,
+    Target(std::sync::Arc<AllowList>),
 }
 
 type SharedStreams = std::sync::Arc<std::sync::Mutex<HashMap<u32, StreamInbound>>>;
@@ -227,8 +247,10 @@ async fn engine_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>,
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
     streams: SharedStreams,
-    is_target: bool,
+    side: Side,
 ) -> Result<()> {
+    // For log lines only; the server vouched it, but keep it terminal-safe.
+    let peer = printable(&session.peer_name, 64);
     let (mut sink, mut stream) = ws.split();
     loop {
         tokio::select! {
@@ -254,10 +276,13 @@ async fn engine_loop(
                 let inner = session.open(&msg).map_err(|e| TunnelError::Crypto(e.to_string()))?;
                 let Some((kind, sid, payload)) = inner_decode(&inner) else { continue };
                 match kind {
-                    KIND_OPEN_TCP | KIND_OPEN_UDP if is_target => {
-                        let addr = String::from_utf8_lossy(payload).to_string();
-                        let proto = if kind == KIND_OPEN_TCP { Proto::Tcp } else { Proto::Udp };
-                        spawn_target_stream(proto, sid, addr, cmd_tx.clone(), streams.clone());
+                    KIND_OPEN_TCP | KIND_OPEN_UDP => {
+                        if let Side::Target(allow) = &side {
+                            let raw = String::from_utf8_lossy(payload).into_owned();
+                            let proto = if kind == KIND_OPEN_TCP { Proto::Tcp } else { Proto::Udp };
+                            let open = TargetOpen { proto, sid, raw, peer: peer.clone() };
+                            spawn_target_stream(open, allow.clone(), cmd_tx.clone(), streams.clone());
+                        }
                     }
                     KIND_DATA => {
                         if let Some(tx) = streams.lock().unwrap().get(&sid) {
@@ -265,6 +290,10 @@ async fn engine_loop(
                         }
                     }
                     KIND_CLOSE => {
+                        if matches!(side, Side::Listener) && !payload.is_empty() {
+                            let why = printable(&String::from_utf8_lossy(payload), MAX_REASON);
+                            log::warn!("tunnel: '{peer}' closed a connection: {why}");
+                        }
                         if let Some(tx) = streams.lock().unwrap().remove(&sid) {
                             let _ = tx.send(StreamMsg::Close);
                         }
@@ -353,53 +382,106 @@ async fn udp_reply_pump(
 
 // --- target side -------------------------------------------------------------
 
-fn spawn_target_stream(
+/// One OPEN frame, as the target received it.
+struct TargetOpen {
     proto: Proto,
     sid: u32,
-    addr: String,
+    /// The destination as the peer sent it: untrusted, unparsed.
+    raw: String,
+    /// The authenticated peer, for the log.
+    peer: String,
+}
+
+fn spawn_target_stream(
+    open: TargetOpen,
+    allow: std::sync::Arc<AllowList>,
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
     streams: SharedStreams,
 ) {
     let (in_tx, in_rx) = mpsc::unbounded_channel::<StreamMsg>();
-    streams.lock().unwrap().insert(sid, in_tx);
-    match proto {
-        Proto::Tcp => {
-            tokio::spawn(async move {
-                match tokio::net::TcpStream::connect(&addr).await {
-                    Ok(sock) => {
-                        let _ = pump_tcp(sock, sid, cmd_tx, in_rx, streams).await;
-                    }
-                    Err(e) => {
-                        log::warn!("tunnel target: dial {addr} failed: {e}");
-                        let _ = cmd_tx.send(EngineCmd::Send(inner_encode(KIND_CLOSE, sid, &[])));
-                        streams.lock().unwrap().remove(&sid);
-                    }
+    streams.lock().unwrap().insert(open.sid, in_tx);
+    tokio::spawn(async move {
+        let TargetOpen {
+            proto,
+            sid,
+            raw,
+            peer,
+        } = open;
+        // The policy parses, matches, resolves once and checks every address;
+        // from here on only `addrs` is dialled, never the peer's string.
+        let (dest, addrs) = match allow.resolve(&raw).await {
+            Ok(ok) => ok,
+            Err(refusal) => {
+                log::warn!(
+                    "tunnel: refused to dial {proto} \"{}\" for '{peer}': {}",
+                    printable(&raw, 80),
+                    printable(&refusal.local(), MAX_REASON)
+                );
+                let why = format!("{proto}: {}", refusal.for_peer());
+                close_stream(sid, &why, &cmd_tx, &streams);
+                return;
+            }
+        };
+        match proto {
+            Proto::Tcp => match tokio::net::TcpStream::connect(&addrs[..]).await {
+                Ok(sock) => {
+                    let _ = pump_tcp(sock, sid, cmd_tx, in_rx, streams).await;
                 }
-            });
+                Err(e) => {
+                    log::warn!("tunnel target: dial tcp {dest} failed: {e}");
+                    let why = format!("tcp: the acceptor could not connect to {dest}");
+                    close_stream(sid, &why, &cmd_tx, &streams);
+                }
+            },
+            Proto::Udp => target_udp(sid, dest, addrs[0], cmd_tx, in_rx, streams).await,
         }
-        Proto::Udp => {
-            tokio::spawn(target_udp(sid, addr, cmd_tx, in_rx, streams));
-        }
-    }
+    });
 }
 
-/// Target-side UDP: one local socket per stream; send peer datagrams out, return replies.
+/// End a target stream: tell the peer why, and forget it.
+fn close_stream(
+    sid: u32,
+    why: &str,
+    cmd_tx: &mpsc::UnboundedSender<EngineCmd>,
+    streams: &SharedStreams,
+) {
+    let why = printable(why, MAX_REASON);
+    let _ = cmd_tx.send(EngineCmd::Send(inner_encode(
+        KIND_CLOSE,
+        sid,
+        why.as_bytes(),
+    )));
+    streams.lock().unwrap().remove(&sid);
+}
+
+/// Target-side UDP: one local socket per stream, connected to the checked
+/// address `addr`; send peer datagrams out, return replies.
 async fn target_udp(
     sid: u32,
-    addr: String,
+    dest: Dest,
+    addr: std::net::SocketAddr,
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
     mut in_rx: mpsc::UnboundedReceiver<StreamMsg>,
     streams: SharedStreams,
 ) {
-    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+    let local: std::net::SocketAddr = if addr.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = match tokio::net::UdpSocket::bind(local).await {
         Ok(s) => s,
         Err(e) => {
             log::warn!("tunnel target udp bind: {e}");
+            let why = format!("udp: the acceptor could not open a socket for {dest}");
+            close_stream(sid, &why, &cmd_tx, &streams);
             return;
         }
     };
-    if let Err(e) = sock.connect(&addr).await {
-        log::warn!("tunnel target udp connect {addr}: {e}");
+    if let Err(e) = sock.connect(addr).await {
+        log::warn!("tunnel target udp connect {dest}: {e}");
+        let why = format!("udp: the acceptor could not connect to {dest}");
+        close_stream(sid, &why, &cmd_tx, &streams);
         return;
     }
     let sock = std::sync::Arc::new(sock);

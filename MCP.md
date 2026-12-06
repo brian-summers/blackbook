@@ -37,7 +37,17 @@ Additional guarantees:
   MFA and K-of-N where required. Give the agent a **least-privilege profile**
   (a dedicated client scoped to just the domains/patterns it needs) and its
   reach is bounded no matter what it's asked to do.
-- **No blocking prompts.** The server sets `BLACKBOOK_NO_PROMPT=1`, so a locked
+- **MFA holds against the agent.** Holding the profile isn't enough to swap
+  in an authenticator of the agent's own: replacing a verified one takes a
+  current code from it. A client with no verified authenticator can enroll
+  one with its certificate and token alone, so enroll and verify yours
+  before you hand the profile to an agent. A code you give the agent is
+  accepted once, for one MFA check. **None of this holds for an admin
+  profile:** a global admin can create clients, rotate other clients'
+  credentials and grant itself reads, so it can get past MFA and K-of-N by
+  acting as other clients. Never give an agent an admin profile.
+- **No blocking prompts.** The server forbids passphrase prompts, as
+  `BLACKBOOK_NO_PROMPT=1` does, so a locked
   profile makes online tools return a clear "run `bbk unlock`" error instead of
   hanging (stdin is the protocol channel, not a place to type a passphrase).
 - **stdout is protocol-only.** All logging goes to stderr.
@@ -83,7 +93,8 @@ Additional guarantees:
 | `bbk_key_create` / `bbk_key_rotate` | `--allow-write` | Create / rotate a managed key. (Deleting keys is CLI-only.) |
 
 Every `bbk_key_*` tool takes `key` (the managed key name), and optionally
-`domain` and `mfa` (a TOTP code, for keys created with `--mfa-required`).
+`domain` and `mfa` (a TOTP code, for keys created with `--mfa-required`;
+each code is accepted once).
 Using a managed key needs `read` on its name, just like reading a secret.
 
 ## Running it
@@ -102,7 +113,10 @@ bbk -P agent mcp --allow-write
 
 Online tools read the profile's cached unlock key (from `bbk unlock`) or
 `$BLACKBOOK_PASSPHRASE`. If neither is present, online tools return an error
-telling you to unlock; offline tools keep working regardless.
+telling you to unlock; offline tools keep working regardless. Without
+`$BLACKBOOK_PASSPHRASE`, the server reads the cache on every call, so
+`bbk -P agent lock` stops it at once; and an unlock lasts at most 24 hours
+(`--ttl-minutes 1440`), after which you unlock again.
 
 ## Registering with Claude Code
 
