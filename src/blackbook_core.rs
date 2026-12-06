@@ -1041,6 +1041,17 @@ impl BlackbookKey {
         let bytes = self.index.handle_with_info(name.as_bytes())?;
         Ok(hex::encode(bytes))
     }
+
+    /// KEK that seals the server's TLS private keys (`ca.key`, `server.key`)
+    /// on the data volume. Derived on demand from `root` under its own domain
+    /// rather than stored as a field, so existing `master.bbkey` files need
+    /// no migration. It depends only on the master key, which `rekey-dek`
+    /// leaves unchanged (that re-wraps `master.bbkey` under a new DEK), so
+    /// sealed keys stay readable across a DEK rotation.
+    pub fn tls_key_seal_kek(&self) -> CryptoResult<Zeroizing<Vec<u8>>> {
+        let kek = SecondaryKey::scrypt(self.root.clone(), "tls/key-seal/v1", 32);
+        Ok(Zeroizing::new(kek.handle()?))
+    }
 }
 
 /// Password hashing utilities

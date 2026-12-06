@@ -61,9 +61,19 @@ In scope: the Blackbook server and CLI, the cryptographic envelopes, the
 authentication/authorization path (mTLS + token, ACLs, K-of-N, MFA), the
 tunnel handshake, and the Docker/Postgres hardening shipped in this repo.
 
+The web console (`bbk web`) is in scope too. It must serve nothing but its
+static page without the per-launch token it prints; it must answer only
+requests that name its loopback address (or the address it was explicitly
+bound to) and come from no foreign `Origin`; it must refuse the commands its
+allow-list excludes, any working directory that holds credentials, and any
+local path outside its working directory or into `~/.bbk`; it must bind every
+address it is given or none; and it must never render data from the server
+as HTML. A way around any of these is
+a vulnerability. README "The web console" lists exactly what it enforces.
+
 Out of scope: issues that require a pre-compromised host or root on the machine
-running the CLI (the web console and CLI run at the launching user's trust
-level by design); the operator losing or mishandling the master-key provider
+running the CLI (the CLI, and the web console for whoever holds its token,
+run at the launching user's trust level by design); the operator losing or mishandling the master-key provider
 (keyfile / passphrase); and self-inflicted misconfiguration such as binding the
 web console or API to a public interface without a proxy.
 
@@ -73,10 +83,82 @@ Blackbook's guarantees depend on the operator:
 
 - **Back up the master-key provider** (`secrets/master_keyfile` or the master
   passphrase) **separately from the data volume.** Losing it makes all data
-  unrecoverable; leaking it alongside a data-volume copy breaks at-rest secrecy.
+  unrecoverable, and the CA with it: the CA and server private keys rest on
+  the volume sealed under the master key. Leaking it alongside a data-volume
+  copy breaks at-rest secrecy, including the CA key, which can mint server
+  certificates every client trusts.
 - **Change every default password** in `.env` before first boot.
-- **Keep credential bundles secret** — `admin-bundle.json` and any
-  `client create -o …` output carry a live token and private key. They are
-  gitignored; keep them out of images and backups too.
+- **Log in as the admin soon after first boot.** Until that first login the
+  data volume holds the first-run `admin-bundle.json` (a live admin token and
+  private key), and so does any backup or copy of the volume taken in that
+  window. The server deletes it, overwriting it first, at the admin's first
+  authenticated request, and checks again at every start.
+- **Keep credential bundles secret** — your copy of `admin-bundle.json` and
+  any `client create -o …` output carry a live token and private key. They
+  are gitignored; keep them out of images and backups too, and delete them
+  once you've logged in.
 - **Bind to loopback** (the default) unless you intentionally front the service
   with a TLS-terminating proxy and firewall.
+- **Treat logs from servers older than 0.5.0 as sensitive**, and rotate the
+  resident files uploaded to them. See below.
+
+## Fixed in 0.5.0
+
+A source review in November 2026 found these in **0.4.1 and every earlier
+release**. 0.5.0 fixes them; there are no patches for older versions.
+[Upgrading to 0.5.0](https://brian-summers.github.io/blackbook/deployment/#upgrading-to-050)
+covers what the upgrade needs from you.
+
+| ID | Severity | What was wrong |
+|---|---|---|
+| BB-01 | Critical | **K-of-N approval could be bypassed by any single reader.** An approval for an item the reader had stored themselves also released a same-named, protected item in another domain. |
+| BB-02 | High | **Two-factor could be replaced without the old authenticator.** A client's certificate and token were enough to enroll a new one and pass every `--mfa-required` check. |
+| BB-03 | High | **The web console accepted commands from anyone who could reach it,** including a web page open in the same browser (DNS rebinding). |
+| BB-04 | High | **A secret's name could run script in the web console** of whoever listed it, and so run commands as them. |
+| BB-05 | High | **A malicious login bundle could write files anywhere** the user could, through the profile name. |
+| BB-07 | High | **Server logs held item, client and domain names,** and the server's half of resident files' keys. |
+| BB-08 | High | **The audit log could be cut short or emptied** by someone with database access, and still verify. |
+| BB-09 | High | **The key that opens a saved profile was left on disk** after any passphrase prompt. |
+| BB-10 | High | **The data volume kept the first admin's credentials and the CA's private key** in plaintext. |
+| BB-11 | High | **`bbk tunnel accept` would connect anywhere the other side asked,** for any client. |
+
+BB-06 was in sharing the keys of external items, which is new in 0.5.0; it was
+fixed before any release had it.
+
+The review also found lower-severity issues. Some are fixed in 0.5.0 as well;
+the rest will be listed here as they're fixed.
+
+## Logs from older servers
+
+A Blackbook server older than 0.5.0 logged every request line in full,
+query string included. Its logs (`docker compose logs blackbook`, journald, or
+wherever your log driver ships them) therefore hold:
+
+- the **names** of secrets, files, managed keys, clients and domains, which
+  the database itself stores only encrypted;
+- for every **resident file** (`--external-data` or `--external`) uploaded to
+  it, the server's half of the file's split key, in plaintext. Whoever has
+  that log line and the client's half can decrypt the file without passing any
+  of the server's checks: ACLs, MFA, K-of-N, revocation.
+
+After upgrading:
+
+1. **Treat the old logs as sensitive.** Restrict who can read them, including
+   copies in log aggregators, support bundles and backups, and delete them
+   once you no longer need them.
+2. **Rotate every resident file uploaded before the upgrade**, with the
+   upgraded `bbk`, on the machine that holds it:
+    `bbk file get NAME ./copy`, then
+    `bbk file put ./copy --name NAME --external-data --overwrite`, then delete
+    `./copy` securely. The download counts as a read, and a `--no-overwrite`
+    file has to be removed (`bbk file rm`) and uploaded again instead.
+
+    The upload makes a new split key and destroys the local ciphertext it
+    replaces, so the half in the old logs opens nothing that's left. Copies of
+    `~/.bbk/resident` in backups still hold the old ciphertext. A `bbk` older
+    than 0.5.0 can't upload to the upgraded server: it gets an "update bbk"
+    error instead of sending a key half in a URL again.
+
+The upgraded server logs each request as its method, route pattern, status
+and duration, nothing more. Its other log lines name items by opaque id, and
+no log line carries a token, key material or a request body.

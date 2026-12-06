@@ -32,7 +32,8 @@ use crate::auth::{self, acl_check, acl_record_use, audit, AuditStatus, Authentic
 use crate::blackbook_core::{aead_open_aad, aead_seal_aad, AclAction, Id};
 use crate::crypto_ops::{self, HashAlg, KeyType, TokenSigner, TokenVerifier};
 use crate::server::{
-    dec_str, enc_str, err, hmac_id, resolve_and_gate_domain, AppState, DomainQuery,
+    dec_str, enc_str, err, hmac_id, mfa_check, mfa_denied, resolve_and_gate_domain, AppState,
+    DomainQuery,
 };
 
 const MAX_KEY_NAME_LEN: usize = 200;
@@ -344,54 +345,20 @@ async fn mfa_gate(
     if !key.policy.mfa_required {
         return Ok(());
     }
-    let code = http_req
-        .headers()
-        .get("X-Blackbook-MFA")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let Some(code) = code else {
-        audit_key(
-            state,
-            client,
-            audit_action,
-            &key.name,
-            AuditStatus::Denied,
-            Some("missing MFA"),
-        )
-        .await;
-        return Err(err(
-            StatusCode::UNAUTHORIZED,
-            "mfa_required",
-            format!("key '{}' requires X-Blackbook-MFA <code>", key.name),
-        ));
-    };
-    let kek = Zeroizing::new(
-        state
-            .keys
-            .read()
-            .await
-            .mfa_secret_kek
-            .handle()
-            .map_err(internal)?,
-    );
-    let ok = auth::verify_totp(&state.db, &kek, &client.id, &code)
+    if let Err(denial) = mfa_check(state, &client.id, http_req)
         .await
-        .map_err(internal)?;
-    if !ok {
+        .map_err(internal)?
+    {
         audit_key(
             state,
             client,
             audit_action,
             &key.name,
             AuditStatus::Denied,
-            Some("MFA verification failed"),
+            Some(denial.audit_message()),
         )
         .await;
-        return Err(err(
-            StatusCode::UNAUTHORIZED,
-            "mfa_failed",
-            "invalid TOTP code",
-        ));
+        return Err(mfa_denied(denial, &format!("key '{}'", key.name)));
     }
     Ok(())
 }

@@ -58,7 +58,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    Every action is logged in a keyed hash chain, so deleting, editing, or reordering history is detectable with `bbk audit --verify`.
+    Every action is logged in a keyed hash chain with authenticated ends, so editing, deleting, reordering, or truncating history is detectable with `bbk audit --verify`, except for entries from the last minute.
 
 -   :lucide-file-lock:{ .lg .middle } **Read-only by default**
 
@@ -70,7 +70,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    Credentials on your own machine are encrypted under an Argon2id-derived key. A copied `~/.bbk` folder is inert without your passphrase.
+    Credentials on your own machine are encrypted under an Argon2id-derived key. A copied `~/.bbk` folder is inert without your passphrase, unless a profile was unlocked (`bbk unlock`, at most 24 hours) when it was copied.
 
 </div>
 
@@ -122,7 +122,7 @@ There's no "secure mode" to switch on, because there's no insecure mode to begin
 
     ---
 
-    `ssh -L`-style port forwarding between two clients, relayed by a server that only ever sees ciphertext.
+    `ssh -L`-style port forwarding between two clients, relayed by the server as ciphertext, to the destinations the accepting side allows.
 
     [:octicons-arrow-right-24: Secure tunnels](guides/tunnels.md)
 

@@ -1,5 +1,5 @@
 //! Tunnel crypto core — authenticated, end-to-end-encrypted channel between two
-//! blackbook clients, relayed (but never readable) by the server.
+//! blackbook clients, relayed by the server as opaque frames.
 //!
 //! # Threat model & guarantees
 //!
@@ -7,8 +7,9 @@
 //! server relays opaque frames between them. The server already authenticated
 //! both ends over mTLS, so it acts as a *trusted introducer*: it tells each
 //! peer the other's client name and the SHA3-256 fingerprint of their
-//! certificate. But the server must not be able to read or tamper with the
-//! tunnel. This module delivers that:
+//! certificate. The server should not be able to read or tamper with the
+//! tunnel. This module delivers that against a server that vouches honestly
+//! (see the limitation below):
 //!
 //! - **End-to-end confidentiality / integrity.** A fresh ephemeral X25519 key
 //!   pair per side; the shared secret runs through HKDF-SHA256 into two
@@ -20,10 +21,16 @@
 //!   transcript with the *private key of its existing client certificate*
 //!   (ECDSA P-256 — the real blackbook credential, which the server does not
 //!   hold). The peer verifies that signature against the certificate whose
-//!   fingerprint the server vouched. Because the server cannot forge that
-//!   signature, identity is cryptographic, not merely "the server says so" — a
-//!   malicious server can relay or drop, but cannot impersonate either party or
-//!   sit in the middle reading plaintext.
+//!   fingerprint the server vouched. The server cannot forge a signature under
+//!   a real client's certificate, so it can't relay a peer's handshake under a
+//!   false identity.
+//!
+//! **Limitation.** The fingerprint itself is the server's word, and the server
+//! runs the CA. A compromised server could issue its own certificate under a
+//! client's name, vouch for that fingerprint to each side, and sit in the
+//! middle. Nothing pins a peer's identity independently of the server yet
+//! (no trust-on-first-use pin, no short authentication string), so the tunnel
+//! is protected from the network and from other clients, not from the server.
 //!
 //! The transcript binds the protocol label, tunnel id, both client names, both
 //! cert fingerprints, and *both* ephemeral public keys, so a captured signature
