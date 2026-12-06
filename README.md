@@ -158,6 +158,8 @@ bbk login admin-bundle.json
 rm admin-bundle.json
 ```
 
+Because this account runs the server, login then has you add it to an authenticator app (Google Authenticator, Authy, 1Password…). Until that's done the server refuses everything else it asks for.
+
 You don't need to clean up the volume: the server deletes its own copy (overwrites it, then removes it) as soon as the admin first logs in, so the bundle doesn't stay on the volume or in its backups. After that, your copy is the only one, so log in wherever you need the admin before you delete it, or give other machines their own clients with `bbk client create`.
 
 You're ready:
@@ -378,8 +380,16 @@ bbk --mfa 654321 get root-pat
 - **A code works once.** Once the server accepts a code, it refuses that code and any older one, so each read takes the next code from your app, and a code someone sees after you used it is no use to them.
 - **Only a verified authenticator counts.** A client that hasn't run `mfa verify` can't read anything that requires MFA. Enroll as soon as a client is created: until then, its certificate and token alone are enough to enroll an authenticator of their own.
 - **Replacing it takes the old one.** For a new phone, pass a current code from the old one: `bbk --mfa 123456 mfa enroll`, then `bbk mfa verify CODE` with a code from the new one within 15 minutes. The old one keeps working until then. Your certificate and token alone can't replace a verified authenticator, so neither can anyone, or any AI agent, that has only your profile, as long as it isn't an admin's (next point).
-- **An admin credential is outside this protection.** A global admin can create clients, rotate other clients' credentials (receiving their new bundles) and grant itself reads. So someone holding an admin profile can get past MFA, and past K-of-N too, by acting as other clients. Enroll MFA on every admin: an admin with a verified authenticator must then pass a current code with `--mfa` for `client create`, `client rotate`, `client revoke` and `client mfa-reset`. An admin with no authenticator still runs them with its certificate and token alone. Never give an admin profile to an AI agent, or to a script that doesn't need it.
-- **Lost it?** An admin clears it with `bbk client mfa-reset NAME`, and you enroll afresh. The reset is audited. Admins can't reset their own: another admin must.
+- **An admin credential is outside this protection.** A global admin can create clients, rotate other clients' credentials (receiving their new bundles) and grant itself reads. So someone holding an admin profile can get past MFA, and past K-of-N too, by acting as other clients. That's why admins must have MFA: they pass a current code with `--mfa` for `client create`, `client rotate`, `client revoke` and `client mfa-reset`. An admin with no authenticator still runs them with its certificate and token alone. Never give an admin profile to an AI agent, or to a script that doesn't need it.
+- **Lost it?** An admin clears it with `bbk client mfa-reset NAME`, and you enroll afresh. The reset is audited. Admins can't reset their own: another admin must. If there's no other admin, whoever runs the server can: `docker compose exec blackbook bbk mfa-recover admin`.
+
+**Administrators must have it.** Anyone who administers the server, or a domain other than their own private one, has to set up two-factor before they can do anything else; `bbk login` walks them through it. `BLACKBOOK_REQUIRE_MFA` on the server changes who that covers (see [Configuration](https://brian-summers.github.io/blackbook/reference/configuration/)), and a global admin can add to it or make exceptions:
+
+```powershell
+bbk mfa require "@engineering"   # everyone in engineering must have it
+bbk mfa exempt deploy-bot        # a service account that can't; never a global admin
+bbk mfa rules                    # who must have it
+```
 
 **Require your teammates to approve (K-of-N).** Store a secret so that *K* out of a named set of people must approve before anyone can read it — a "two-person rule" for your most sensitive material:
 
@@ -616,6 +626,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `acl grant SUBJECT PATTERN [action flags] [bounds]` | **Admin or domain-admin.** Grant permission. `@name` = group. A read rule over external items asks their owners for the keys, and reports what it found. |
 | `acl ls` / `acl revoke ID` | List / revoke permission rules. Revoking a rule, a membership or a client reports the external items whose keys must now be rotated. |
 | `mfa enroll` / `mfa verify CODE` | Set up two-factor for yourself. Replacing a verified authenticator takes `--mfa` with a code from it. |
+| `mfa require SUBJECT` / `mfa exempt CLIENT` / `mfa clear SUBJECT` / `mfa rules` | **Admin.** Require two-factor of a client or `@group`, exempt one client, remove a rule, or list them. |
 | `approve REQUEST_ID` | Approve someone's K-of-N request. |
 | `requests [ID] [-v]` | See requests you can act on — who can approve and who already has. |
 | `grants add GRANTEE PATTERN [...]` / `grants ls` / `grants rm ID` | Pre-authorize a reader for a category of secrets / list / revoke. |
@@ -640,6 +651,7 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `crypto random` / `derive-key` / `password-hash` / `password-verify HASH` / `fingerprint` | Secure random bytes / passphrase KDFs / Argon2id password hashes / visual fingerprints. |
 | `server [-b ADDR]` / `health` | Run the server / ping the database. |
 | `rekey-dek` | **Admin/operator.** Rotate the master data-encryption key in one command. |
+| `mfa-recover NAME` | **Operator.** Clear a client's lost authenticator on the server itself, when no other admin can. |
 
 Store-time protection flags (for `put` and `file put`): `-o/--overwrite`, `-i/--no-overwrite`, `-M/--mfa-required`, `-d/--delete-on-read`, `--max-reads N`, `-r/--rotate-on-read`, `-p/--preserve-on-cleanup`, `-q/--quorum K -s/--signatories a,b,c`, and the client-side options `-e/--external-key`, `--external-passphrase P`, `-E/--external-data` (files), `--external`.
 
@@ -799,6 +811,7 @@ For the full cryptographic details, the persistence design, and the exact envelo
 | **`BLACKBOOK_MASTER_KEYFILE`** | one provider **required** | Path to a keyfile (kept off the data volume). A random data key is generated once and stored only *wrapped* under `SHA3-256(keyfile)`. |
 | **`BLACKBOOK_MASTER_PASSPHRASE`** / `…_FILE` | one provider **required**, ≥16 chars | Alternative: a passphrase. The data key is `Argon2id(passphrase, salt)`; only the salt is persisted. Prefer the `_FILE` form. |
 | `BLACKBOOK_NET_RATE_PER_SEC` / `BLACKBOOK_NET_BURST` | no | Per-client rate-limit tuning (`0` disables). Defaults: 100/s sustained, 200 burst. |
+| `BLACKBOOK_REQUIRE_MFA` | no | Who must set up two-factor before doing anything else: `privileged` (the default: global admins, and admins of any domain but their own), `admins` (global admins), `everyone`, or `none`. `bbk mfa require` and `bbk mfa exempt` add rules to it. |
 | `RUST_LOG` | no | Log filter, `info` when unset (use `info`/`warn`/`error` in production; `warn` turns off the request log). `bbk -L LEVEL` overrides it for that run. Libraries other than Blackbook itself never log above `info`. The logs hold no names, tokens, or key material; see "Metadata in logs" under [the layered defense](https://brian-summers.github.io/blackbook/security/architecture/#the-layered-defense). |
 
 > **The master data key is never stored raw.** The server requires exactly one provider (keyfile *or* passphrase) and **refuses to start** without one. Losing the provider, or the data volume, makes the data unrecoverable, and the CA too, since its private key is sealed under the master key — back the provider up **separately** from the volume.

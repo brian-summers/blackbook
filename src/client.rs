@@ -1077,6 +1077,9 @@ pub struct Whoami {
     pub auth_method: String,
     #[serde(default)]
     pub user_domain: Option<String>,
+    /// The server wants MFA set up before anything else.
+    #[serde(default)]
+    pub mfa_setup_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2043,6 +2046,26 @@ impl BlackbookClient {
         let resp = self
             .req(reqwest::Method::POST, "/api/v1/mfa/verify")
             .json(&body)
+            .send()
+            .await?;
+        self.handle(resp).await
+    }
+
+    /// Admin-only: require MFA of a client or group, exempt a client, or clear.
+    pub async fn mfa_set_rule(&self, rule: &crate::mfa_policy::SetRule) -> Result<()> {
+        let resp = self
+            .req(reqwest::Method::POST, "/api/v1/mfa/rules")
+            .json(rule)
+            .send()
+            .await?;
+        let _: serde_json::Value = self.handle(resp).await?;
+        Ok(())
+    }
+
+    /// Admin-only: who must have MFA: the server's baseline, and the rules.
+    pub async fn mfa_rules(&self) -> Result<serde_json::Value> {
+        let resp = self
+            .req(reqwest::Method::GET, "/api/v1/mfa/rules")
             .send()
             .await?;
         self.handle(resp).await
