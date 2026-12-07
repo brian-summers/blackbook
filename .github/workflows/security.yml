@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked check advisories
@@ -65,7 +65,7 @@ jobs:
           BBK_IMAGE: ${{ steps.pull.outputs.image }}
           BBK_SARIF: grype.sarif
       - if: always() && steps.pull.outputs.image != '' && hashFiles('grype.sarif') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: grype.sarif
           category: published-image
