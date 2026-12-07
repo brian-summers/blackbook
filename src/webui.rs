@@ -456,6 +456,8 @@ fn clap_reply(e: &clap::Error) -> Vet {
 ///   from any process using the profile;
 /// - `login`, `logout`, `passphrase`, `profile rm`: add, replace, re-seal or
 ///   delete the credentials the console itself runs on;
+/// - `reset`: deletes every profile on this machine, and all else bbk keeps
+///   here, beyond undoing;
 /// - `unlock`: caches the profile key for every process on this host (the
 ///   console sends the passphrase with each command instead);
 /// - `profile use`, `domain use NAME|--clear`: change which identity or
@@ -479,6 +481,10 @@ fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
         C::Health | C::RekeyDek | C::MfaRecover { .. } => Some("server maintenance isn't run from the console."),
         C::Login { .. } | C::Logout | C::Passphrase { .. } => Some(
             "the console doesn't change the credentials it runs on; run this in a terminal.",
+        ),
+        C::Reset { .. } => Some(
+            "`reset` deletes every profile on this machine, and can't be undone; run it in a \
+             terminal.",
         ),
         C::Unlock { .. } => Some(
             "`unlock` caches your profile key for every process on this machine. The console \
@@ -1910,6 +1916,9 @@ mod tests {
             "passphrase --old a --new b",
             "profile use admin",
             "profile rm admin -y",
+            "reset",
+            "reset --yes",
+            "-P alice reset -y",
             "domain use prod",
             "domain use --clear",
             "health",

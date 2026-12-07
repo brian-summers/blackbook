@@ -22,6 +22,7 @@ mod mfa_policy;
 mod net_ratelimit;
 pub mod persistence;
 mod presentation;
+mod reset;
 mod server;
 mod share_api;
 mod share_cli;
@@ -476,6 +477,24 @@ enum Commands {
     /// material has already been scrubbed) in the current domain. Secrets
     /// stored with `--preserve-on-cleanup` are kept. Admin only.
     Cleanup,
+    /// Delete everything bbk keeps on this machine, for every profile.
+    ///
+    /// Saved profiles, cached unlock keys, resident files, key stores, default
+    /// domains and sync settings, in ~/.bbk and $XDG_RUNTIME_DIR/bbk-agent, so
+    /// bbk is as it was before its first login: for a machine you're leaving or
+    /// no longer trust, or to start testing afresh. No profile is opened, so no
+    /// passphrase is needed. Files are overwritten before they're deleted;
+    /// links are deleted, not followed; anything else in ~/.bbk is left alone.
+    ///
+    /// It can't be undone. Resident files, and items sealed with a profile's
+    /// client master key, won't open again. Nothing changes on the server: an
+    /// admin can revoke the clients the profiles used. Stop `bbk web`, `bbk
+    /// mcp` and `bbk sync --watch` first, or they may write their files again.
+    Reset {
+        /// Don't ask first. Needed where there's no terminal to ask on.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5352,6 +5371,71 @@ async fn cmd_audit(
     Ok(())
 }
 
+/// `bbk reset`: delete everything bbk keeps on this machine, for every
+/// profile, so it behaves as a new install would (see [`reset`]). It can't be
+/// undone, so it shows what will go and asks for `reset` to be typed, unless
+/// `--yes`; with no terminal to ask on, it needs `--yes`.
+fn cmd_reset(yes: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let bbk = client::Session::bbk_dir()?;
+    if let Some(why) = reset::refusal(&bbk) {
+        return Err(AppError::Config(why));
+    }
+    let plan = reset::plan(&bbk, &credstore::agent_dirs());
+    if plan.is_empty() {
+        println!("Nothing to reset: bbk keeps nothing on this machine.");
+        return Ok(());
+    }
+    eprint!("{}", plan.describe());
+    if !yes {
+        if credstore::prompts_suppressed()
+            || !std::io::stdin().is_terminal()
+            || !std::io::stderr().is_terminal()
+        {
+            return Err(AppError::Config(
+                "nothing was deleted: there's no terminal to confirm on (or BLACKBOOK_NO_PROMPT \
+                 is set). Pass --yes to reset without asking."
+                    .into(),
+            ));
+        }
+        eprint!("\nType `reset` to delete all of it: ");
+        if read_stdin_line() != "reset" {
+            println!("Nothing was deleted.");
+            return Ok(());
+        }
+    }
+    let done = reset::execute(&plan);
+    let links = if done.links.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Deleted {} link(s), and nothing they pointed to.",
+            done.links.len()
+        )
+    };
+    if !done.failed.is_empty() {
+        let why: Vec<String> = done
+            .failed
+            .iter()
+            .map(|(p, e)| format!("{}: {e}", p.display()))
+            .collect();
+        return Err(AppError::Config(format!(
+            "deleted {} file(s), but not all of it.{links} Not deleted:\n  {}",
+            done.files,
+            why.join("\n  ")
+        )));
+    }
+    println!(
+        "Reset: deleted everything bbk kept on this machine ({} file(s), overwritten first).{links}",
+        done.files
+    );
+    println!(
+        "The server still accepts the clients these profiles used. If this machine may have \
+         been compromised, have an admin revoke them (`bbk client revoke NAME`)."
+    );
+    Ok(())
+}
+
 /// Insert the `default` domain if it doesn't already exist. Required at
 /// boot because secrets / files / ACL rows have a `NOT NULL` FK to
 /// `blackbook_domains(id)` and the API defaults the `?domain=` query param
@@ -5712,7 +5796,9 @@ fn sync_after(command: &Commands) -> SyncAfter {
         | Commands::Logout
         | Commands::Lock
         | Commands::Passphrase { .. }
-        | Commands::Profile(_) => SyncAfter::Never,
+        | Commands::Profile(_)
+        // Nothing is left to sync, and a sync would write files again.
+        | Commands::Reset { .. } => SyncAfter::Never,
         Commands::Unlock { .. } => SyncAfter::Always,
         Commands::Whoami
         | Commands::Put { .. }
@@ -6163,6 +6249,7 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             .await?
         }
         Commands::Cleanup => cmd_cleanup(effective_domain.clone()).await?,
+        Commands::Reset { yes } => cmd_reset(yes)?,
     }
 
     Ok(())
