@@ -632,6 +632,8 @@ says "it refuses the API server" 'refused by the web console' webrun '--profile=
 says "it refuses tunnels" 'refused by the web console' webrun 'tunnel accept --from bob --allow 127.0.0.1:8088'
 says "it refuses sync --auto" 'refused by the web console' webrun 'sync --auto on'
 says "it refuses login" 'refused by the web console' webrun 'login -'
+says "it refuses reset, which would delete the profile it runs on" 'refused by the web console' \
+    webrun 'reset --yes'
 says "it refuses reading a file outside its directory" 'refused by the web console' \
     webrun 'file put /etc/passwd'
 says "or writing one" 'refused by the web console' webrun 'crypto keygen -o ../web-k.json'
@@ -702,6 +704,29 @@ compose up -d --wait --wait-timeout 120 --no-build >/dev/null 2>&1
 same "the secret survives a server restart (master key unwrapped from the keyfile)" "$SECRET" bbk admin get e2e-db-password
 says "the audit log still verifies after a restart (the head checkpoint persisted)" \
     'audit chain OK .*checkpointed head' bbk admin audit --verify
+
+echo "== reset: everything bbk keeps on a machine (bob's, last)"
+refuse "reset won't run without a terminal to confirm on, unless --yes" 'Pass --yes' bbk bob reset
+says "so it deleted nothing" 'bob' bbk bob whoami
+# In one container, as /tmp doesn't outlive it: an unlocked profile, a
+# resident file, a file of bob's own in ~/.bbk, and a link from there to a
+# file elsewhere. Then the reset, and what's left.
+if OUT=$(bbk_sh bob 'b=/opt/blackbook/bin/bbk; set -e
+    printf resident > /tmp/r; $b file put /tmp/r --name reset-resident --external >/dev/null
+    $b unlock -t 5 >/dev/null
+    printf mine > "$HOME/.bbk/notes.txt"
+    printf elsewhere > /tmp/elsewhere; ln -s /tmp/elsewhere "$HOME/.bbk/profiles/link.json"
+    $b reset --yes
+    echo "left: $(ls -A "$HOME/.bbk") / $(cat /tmp/elsewhere)"' 2>&1); then
+    ok "bob resets his machine with --yes"
+else bad "bob resets his machine with --yes" "$OUT"; fi
+has() { if [[ $OUT =~ $2 ]]; then ok "$1"; else bad "$1" "$OUT"; fi; }
+has "it says first what it will delete" '1 profile: bob'
+has "including the cached unlock key and the resident file" '1 cached unlock key.*[0-9]+ resident files?,'
+has "and what it leaves, since bbk didn't make it" "Left alone, since bbk didn't make them: [^ ]*notes.txt"
+has "it deletes the link, and not the file it points to" 'Deleted 1 link.*left: notes.txt / elsewhere'
+refuse "afterwards bob isn't logged in" 'not logged in' bbk bob whoami
+says "and a second reset has nothing to do" 'Nothing to reset' bbk bob reset
 
 echo
 if [ "$failures" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $failures check(s) failed"; exit 1; fi

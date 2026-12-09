@@ -359,8 +359,8 @@ fn agent_dir() -> Result<PathBuf> {
 
 /// Every place an unlock cache may be: this process's, and `~/.bbk/agent`,
 /// used by older versions and by processes without a private runtime
-/// directory. `lock`, `logout` and the sweep cover them all.
-fn agent_dirs() -> Vec<PathBuf> {
+/// directory. `lock`, `logout`, `reset` and the sweep cover them all.
+pub(crate) fn agent_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = [runtime_agent_dir(), home_agent_dir().ok()]
         .into_iter()
         .flatten()
@@ -505,7 +505,7 @@ pub fn agent_clear(profile: &str) -> bool {
     let mut removed = false;
     for dir in agent_dirs() {
         let p = dir.join(name);
-        if p.exists() && secure_delete(&p).is_ok() {
+        if p.symlink_metadata().is_ok() && secure_delete_no_follow(&p).is_ok() {
             removed = true;
         }
     }
@@ -563,29 +563,87 @@ fn sweep_dir(dir: &Path, now: u64) -> usize {
 /// structured, and wear-levelled (SSD) filesystems may still retain the old
 /// blocks, so it complements — does not replace — full-disk encryption.
 pub fn secure_delete(path: &Path) -> std::io::Result<()> {
-    use rand::RngCore;
-    use std::io::{Seek, SeekFrom, Write};
     if let Ok(meta) = std::fs::metadata(path) {
         let len = meta.len();
         if len > 0 {
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
-                let mut remaining = len;
-                let mut buf = [0u8; 4096];
-                let _ = f.seek(SeekFrom::Start(0));
-                while remaining > 0 {
-                    rand::thread_rng().fill_bytes(&mut buf);
-                    let n = remaining.min(buf.len() as u64) as usize;
-                    if f.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                    remaining -= n as u64;
-                }
-                let _ = f.flush();
-                let _ = f.sync_all();
+                overwrite(&mut f, len);
             }
         }
     }
     std::fs::remove_file(path)
+}
+
+/// [`secure_delete`] that changes nothing but `path` itself. Only a regular
+/// file that has no other name is overwritten before it's deleted. A link is
+/// deleted without touching what it points to, and a file with other hard
+/// links is deleted but not overwritten, since that would change it under
+/// its other names too. For deleting what's in a directory a user may have
+/// put links in (`bbk reset`, the unlock cache).
+pub fn secure_delete_no_follow(path: &Path) -> std::io::Result<()> {
+    if let Ok(mut f) = open_sole_file(path) {
+        if let Ok(meta) = f.metadata() {
+            overwrite(&mut f, meta.len());
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+/// `path` opened for writing, if it's a regular file with no other names. It
+/// never follows a link: the open itself refuses one, so a link swapped in
+/// after a check can't redirect the write.
+fn open_sole_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Fail on a link instead of following it, and don't wait for a
+        // reader if it's a FIFO.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link (or junction) itself,
+        // not its target; the check below then turns it down.
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    #[cfg(unix)]
+    let sole = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.nlink() == 1
+    };
+    #[cfg(not(unix))]
+    let sole = true;
+    if meta.is_file() && sole {
+        Ok(f)
+    } else {
+        Err(std::io::Error::other(
+            "not a regular file with a single name",
+        ))
+    }
+}
+
+/// Write `len` random bytes over `f` from its start, and flush them to disk.
+fn overwrite(f: &mut std::fs::File, len: u64) {
+    use rand::RngCore;
+    use std::io::{Seek, SeekFrom, Write};
+    let mut remaining = len;
+    let mut buf = [0u8; 4096];
+    let _ = f.seek(SeekFrom::Start(0));
+    while remaining > 0 {
+        rand::thread_rng().fill_bytes(&mut buf);
+        let n = remaining.min(buf.len() as u64) as usize;
+        if f.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        remaining -= n as u64;
+    }
+    let _ = f.flush();
+    let _ = f.sync_all();
 }
 
 #[cfg(test)]
@@ -786,5 +844,44 @@ mod tests {
         assert!(path.exists());
         secure_delete(&path).unwrap();
         assert!(!path.exists(), "secure_delete must remove the file");
+    }
+
+    #[test]
+    fn secure_delete_no_follow_removes_a_plain_file() {
+        let d = scratch_dir("sdnf-plain");
+        let path = d.join("key");
+        std::fs::write(&path, b"a cached key").unwrap();
+        secure_delete_no_follow(&path).unwrap();
+        assert!(path.symlink_metadata().is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A link is deleted, and what it points to is neither overwritten nor
+    /// deleted; a file with another name is deleted here and left intact there.
+    #[cfg(unix)]
+    #[test]
+    fn secure_delete_no_follow_changes_nothing_but_the_path() {
+        let d = scratch_dir("sdnf-links");
+        let outside = d.join("outside");
+        std::fs::write(&outside, b"someone else's file").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        secure_delete_no_follow(&link).unwrap();
+        assert!(link.symlink_metadata().is_err(), "the link is gone");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"someone else's file");
+
+        let hard = d.join("hard");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        secure_delete_no_follow(&hard).unwrap();
+        assert!(hard.symlink_metadata().is_err(), "the second name is gone");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"someone else's file");
+
+        // A FIFO with no reader doesn't block it.
+        let fifo = d.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        secure_delete_no_follow(&fifo).unwrap();
+        assert!(fifo.symlink_metadata().is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
