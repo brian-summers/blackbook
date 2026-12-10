@@ -119,7 +119,10 @@ enum Commands {
     /// It prints the address to open, carrying a per-launch token; only
     /// requests with that token, naming that address, are served.
     Web {
-        /// Address to bind (loopback by default — it's a local convenience).
+        /// Address to bind. The console speaks plain HTTP, so only loopback
+        /// will do (127.0.0.1, ::1, localhost, or a name that resolves only to
+        /// loopback); inside a container, as the Docker wrapper runs it, also
+        /// 0.0.0.0. From another machine, forward the port over SSH.
         #[arg(short, long, default_value = "127.0.0.1:8088")]
         bind: String,
         /// The only directory the console's commands read and write files in
@@ -2523,6 +2526,17 @@ async fn cmd_login(
             "incomplete credential bundle — missing: {}. Use a bundle from \
              `client create` or the first-run admin-bundle.json.",
             missing.join(", ")
+        )));
+    }
+    // Only https://: the first request would carry the bundle's token.
+    if let Some(why) = client::server_url_problem(&session.server) {
+        let from = if server_explicit {
+            "-s"
+        } else {
+            "the bundle's server"
+        };
+        return Err(AppError::Config(format!(
+            "{from}: {why}. Give the server's https:// address with `-s https://HOST:PORT`."
         )));
     }
 
@@ -5975,6 +5989,11 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             // mapping and let $BLACKBOOK_PUBLIC_URL override.
             let public_url = std::env::var("BLACKBOOK_PUBLIC_URL")
                 .unwrap_or_else(|_| "https://127.0.0.1:8443".to_string());
+            // It goes into the first-run admin bundle, and `bbk login` takes
+            // only https://.
+            if let Some(why) = client::server_url_problem(&public_url) {
+                return Err(AppError::Config(format!("BLACKBOOK_PUBLIC_URL: {why}")));
+            }
             match auth::bootstrap_admin_if_needed(
                 &pool,
                 &ca_shared,

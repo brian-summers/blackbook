@@ -198,8 +198,10 @@ docker-compose logs blackbook
 # Test database connection
 docker-compose exec postgres psql -U blackbook_admin -d blackbook -c "SELECT version();"
 
-# Test application health (the /health endpoint is unauthenticated — no cert needed)
-curl --cacert ca.crt https://localhost:8443/health
+# Test application health (the /health endpoint is unauthenticated — no cert needed).
+# The server accepts only post-quantum key exchange, so curl must be built on
+# OpenSSL 3.5 or later; Windows' own curl.exe (Schannel) can't connect.
+curl --curves X25519MLKEM768 --cacert ca.crt https://localhost:8443/health
 ```
 
 ---
@@ -224,7 +226,7 @@ Expected variables:
 
 Key settings:
 
-- **Security**: SCRAM-SHA-256 password hashing, connection logging
+- **Security**: SCRAM-SHA-256 password hashing, TLS 1.3 only (key exchange P-256: PostgreSQL 16 can't do post-quantum), connection logging
 - **Logging**: connections, schema changes, errors and statements slower than 250 ms, never their parameter values (see [Audit Logging](#audit-logging))
 - **Performance**: Tuned for 1GB shared buffers
 - **WAL**: Write-Ahead Logging enabled for recovery
@@ -285,7 +287,7 @@ Creates:
 
 Both scripts carry their own OpenSSL config, so they work with any OpenSSL build, including Windows builds (such as the one bundled with Strawberry Perl) whose default `openssl.cnf` is missing. To serve other names, edit `subjectAltName` in the script.
 
-`bbk` offers only the post-quantum `X25519MLKEM768` key exchange, so a proxy that terminates TLS must support it (nginx or HAProxy built on OpenSSL 3.5 or later).
+The Blackbook server and `bbk` both accept only the post-quantum `X25519MLKEM768` key exchange, so a proxy in front of the server must support it on both sides, towards clients and towards the server (nginx or HAProxy built on OpenSSL 3.5 or later offer it by default). The same goes for a load balancer or monitor that opens TLS to the server itself, for instance to check `/health`; one that passes TCP through untouched needs nothing.
 
 A proxy that terminates TLS sees every request URL, and the URLs carry item, key, client and domain names (`/api/v1/files/{name}`, `?domain=`). Blackbook's own request log leaves them out; make the proxy's access log leave them out too, or turn it off. Key material never travels in a URL.
 

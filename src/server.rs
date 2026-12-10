@@ -7242,9 +7242,17 @@ pub async fn audit_archive_list(
 // TLS / mTLS bootstrap
 // ---------------------------------------------------------------------------
 
+/// The key exchange groups the API server accepts: the hybrid post-quantum
+/// X25519MLKEM768 (ML-KEM-768 with X25519) and nothing else, the one group
+/// `bbk` offers. A client that can't do it (OpenSSL older than 3.5, an older
+/// curl) fails the handshake. It doesn't settle for a classical exchange whose
+/// recorded traffic a quantum computer could later decrypt.
+pub const TLS_GROUPS: &str = "X25519MLKEM768";
+
 /// Build the OpenSSL acceptor for the API server.
 ///
 /// - Pins to TLS 1.3 (no SSLv3/TLS1.0/1.1/1.2 fallback).
+/// - Key exchange: [`TLS_GROUPS`], post-quantum only.
 /// - Takes the server cert, its private key and the CA cert from memory, as
 ///   persistence loaded and checked them (the key rests sealed under the
 ///   master key), so no file can be swapped between that check and this use.
@@ -7264,6 +7272,9 @@ fn build_ssl_acceptor(
         .set_min_proto_version(Some(SslVersion::TLS1_3))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     acceptor.set_options(SslOptions::NO_COMPRESSION | SslOptions::NO_RENEGOTIATION);
+    acceptor
+        .set_groups_list(TLS_GROUPS)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
     let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -8112,6 +8123,84 @@ pub async fn run_server(
     .bind_openssl(bind_addr, acceptor)?
     .run()
     .await
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::build_ssl_acceptor;
+    use rustls::crypto::{aws_lc_rs, SupportedKxGroup};
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    use std::sync::Arc;
+
+    /// What a TLS 1.3 handshake with the API server's acceptor came to, from
+    /// a client offering `groups`: the client's error or the group it
+    /// negotiated, and whether the server finished its side.
+    fn handshake(
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> (Result<Option<rustls::NamedGroup>, String>, bool) {
+        let ca = crate::tls::Ca::generate().unwrap();
+        let leaf = crate::tls::issue_server_cert(&ca, &["localhost".into()]).unwrap();
+        let acceptor = build_ssl_acceptor(&leaf.cert_pem, leaf.key_pem.as_bytes(), &ca.cert_pem)
+            .unwrap()
+            .build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            acceptor.accept(sock).is_ok()
+        });
+
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut conn =
+            rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        let client = conn
+            .complete_io(&mut sock)
+            .map_err(|e| e.to_string())
+            .map(|_| {
+                while conn.wants_write() {
+                    conn.write_tls(&mut sock).unwrap();
+                }
+                conn.negotiated_key_exchange_group().map(|g| g.name())
+            });
+        // The server finishes its side after the client's (an OpenSSL 1.3
+        // server then sends session tickets), so the socket stays open until it has.
+        let server_ok = srv.join().unwrap();
+        drop(sock);
+        (client, server_ok)
+    }
+
+    #[test]
+    fn api_server_negotiates_post_quantum() {
+        let (client, server_ok) = handshake(vec![aws_lc_rs::kx_group::X25519MLKEM768]);
+        assert_eq!(client, Ok(Some(rustls::NamedGroup::X25519MLKEM768)));
+        assert!(server_ok);
+    }
+
+    /// Classical key exchange is refused: X25519, P-256 and P-384 each alone.
+    #[test]
+    fn api_server_refuses_classical_key_exchange() {
+        for group in [
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::SECP256R1,
+            aws_lc_rs::kx_group::SECP384R1,
+        ] {
+            let (client, server_ok) = handshake(vec![group]);
+            assert!(client.is_err(), "{:?} was accepted", group.name());
+            assert!(!server_ok, "{:?}", group.name());
+        }
+    }
 }
 
 #[cfg(test)]

@@ -270,11 +270,11 @@ async fn guard(
 }
 
 /// The `host:port` values a request may name. Loopback by name and address
-/// always; the bound address too when the user bound a specific
-/// non-loopback one. A wildcard bind (`0.0.0.0`, `[::]`: the Docker wrapper)
-/// adds nothing, because a browser names the published loopback port. Each
-/// address actually bound is allowed as a literal too, since that's what the
-/// printed URL names.
+/// always; the name given to `--bind` too when it's a name of its own (which
+/// [`bind_problem`] lets through only if it resolves to loopback alone). A
+/// wildcard bind (`0.0.0.0`, `[::]`: the Docker wrapper) adds nothing, because
+/// a browser names the published loopback port. Each address actually bound
+/// is allowed as a literal too, since that's what the printed URL names.
 fn allowed_hosts(bind_host: &str, bound: &[SocketAddr]) -> Vec<String> {
     let bare = bind_bare(bind_host);
     let mut names: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "[::1]".into()];
@@ -333,6 +333,51 @@ fn is_loopback(bare: &str) -> bool {
         || bare
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|a| a.is_loopback())
+}
+
+/// Why the console won't listen on `addrs`, what `--bind`'s host resolved
+/// to, or `None` if it will.
+///
+/// It speaks plain HTTP, so it listens only where its traffic stays on this
+/// machine. On a network address the launch token, profile passphrases, and
+/// every command and its answer would cross the network unencrypted. So:
+/// - loopback addresses, given as such or as a name that resolves to nothing
+///   else;
+/// - every interface (`0.0.0.0`, `[::]`) only `in_container`. That is how the
+///   Docker wrapper runs it, with the port published on the host's loopback
+///   alone, and it still answers only requests that name a loopback address.
+fn bind_problem(bind_host: &str, addrs: &[SocketAddr], in_container: bool) -> Option<String> {
+    const FORWARD: &str = "To use the console from another machine, forward its port over SSH \
+                           (`ssh -L 8088:127.0.0.1:8088 HOST`) and open the address it prints.";
+    if is_wildcard(&bind_bare(bind_host)) {
+        return (!in_container).then(|| {
+            format!(
+                "the console speaks plain HTTP, so it listens on every interface only inside \
+                 a container, as the Docker wrapper runs it, where the port is published on \
+                 the host's loopback alone. Bind 127.0.0.1 instead. {FORWARD}"
+            )
+        });
+    }
+    let off: Vec<String> = addrs
+        .iter()
+        .filter(|a| !a.ip().is_loopback())
+        .map(|a| a.ip().to_string())
+        .collect();
+    (!off.is_empty()).then(|| {
+        format!(
+            "the console speaks plain HTTP, so it listens only on loopback (127.0.0.1, ::1, \
+             localhost), not on {}. {FORWARD}",
+            off.join(", ")
+        )
+    })
+}
+
+/// Whether this process runs in a container. Docker and Podman each leave a
+/// marker file at the root.
+fn in_container() -> bool {
+    cfg!(target_os = "linux")
+        && (std::path::Path::new("/.dockerenv").exists()
+            || std::path::Path::new("/run/.containerenv").exists())
 }
 
 /// The console's origin, naming the literal IP it bound, never a name that
@@ -1333,26 +1378,35 @@ async fn favicon() -> HttpResponse {
     HttpResponse::NoContent().finish()
 }
 
-/// Launch the web console. Plain HTTP, loopback by default. It drives the
-/// local CLI with the user's own profiles, so only a request that names the
-/// address it printed and carries this launch's token gets anywhere.
+/// Launch the web console. Plain HTTP, on loopback only (see
+/// [`bind_problem`]). It drives the local CLI with the user's own profiles,
+/// so only a request that names the address it printed and carries this
+/// launch's token gets anywhere.
 pub async fn run_web(bind: &str, dir: Option<PathBuf>) -> std::io::Result<()> {
     use std::net::ToSocketAddrs;
+
+    // Every address the name resolves to, or fail. All of them must keep the
+    // console's traffic on this machine.
+    let mut addrs: Vec<SocketAddr> = bind.to_socket_addrs()?.collect();
+    addrs.sort();
+    addrs.dedup();
+    let bind_host = bind.rsplit_once(':').map_or(bind, |(h, _)| h);
+    if let Some(why) = bind_problem(bind_host, &addrs, in_container()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("--bind {bind}: {why}"),
+        ));
+    }
 
     // Not the current directory: that is often $HOME or a checkout, next to
     // credentials. A dedicated one, vetted.
     let (workdir, jail) = prepare_workdir(dir)?;
 
-    // Every address the name resolves to, or fail.
-    let mut addrs: Vec<SocketAddr> = bind.to_socket_addrs()?.collect();
-    addrs.sort();
-    addrs.dedup();
     let listeners = bind_all(&addrs)?;
     let bound = listeners
         .iter()
         .map(|l| l.local_addr())
         .collect::<std::io::Result<Vec<SocketAddr>>>()?;
-    let bind_host = bind.rsplit_once(':').map_or(bind, |(h, _)| h);
 
     let token = mint_token();
     let console = web::Data::new(Console::new(
@@ -1368,13 +1422,6 @@ pub async fn run_web(bind: &str, dir: Option<PathBuf>) -> std::io::Result<()> {
         console_origin(bind_host, bound[0]),
         shown_dir(&console.jail.root)
     );
-    let bare = bind_bare(bind_host);
-    if !is_wildcard(&bare) && !is_loopback(&bare) {
-        eprintln!(
-            "warning: the console is plain HTTP; on {bind} its token and your passphrases \
-             cross the network unencrypted."
-        );
-    }
     // The token goes to this terminal and nowhere else.
     println!(
         "\n  🕮  Blackbook web console → {}\n     \
@@ -1627,12 +1674,11 @@ mod tests {
         assert!(wild.contains(&"127.0.0.1:8088".to_string()));
         assert!(!wild.iter().any(|h| h.starts_with("0.0.0.0")));
         assert_eq!(wild, allowed_hosts("[::]", &[sa("[::]:8088")]));
-        // A deliberate non-loopback bind adds that address.
-        assert!(allowed_hosts("192.168.1.5", &[sa("192.168.1.5:8088")])
-            .contains(&"192.168.1.5:8088".to_string()));
-        assert!(allowed_hosts("[fe80::1]", &[sa("[fe80::1]:9000")])
-            .contains(&"[fe80::1]:9000".to_string()));
-        assert!(allowed_hosts("MyHost.lan", &[sa("192.168.1.9:8088")])
+        // Another loopback address adds that address; a name of its own
+        // (one that resolves to loopback alone) adds that name.
+        assert!(allowed_hosts("127.0.0.2", &[sa("127.0.0.2:9000")])
+            .contains(&"127.0.0.2:9000".to_string()));
+        assert!(allowed_hosts("MyHost.lan", &[sa("127.0.1.1:8088")])
             .contains(&"myhost.lan:8088".to_string()));
         // Port 80: browsers omit it.
         assert!(
@@ -1642,22 +1688,59 @@ mod tests {
             !allowed_hosts("127.0.0.1", &[sa("127.0.0.1:8088")]).contains(&"localhost".to_string())
         );
 
-        let c = console("192.168.1.5");
+        let c = console("127.0.0.2");
         assert_eq!(
-            post_run(&c, &[("host", "192.168.1.5:8088"), (TOKEN_HEADER, TOKEN)]),
+            post_run(&c, &[("host", "127.0.0.2:8088"), (TOKEN_HEADER, TOKEN)]),
             Ok(())
         );
         assert_eq!(
             post_run(
                 &c,
                 &[
-                    ("host", "192.168.1.5:8088"),
-                    ("origin", "http://192.168.1.5:8088"),
+                    ("host", "127.0.0.2:8088"),
+                    ("origin", "http://127.0.0.2:8088"),
                     (TOKEN_HEADER, TOKEN)
                 ]
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn binds_only_where_its_traffic_stays_on_this_machine() {
+        // Loopback, by address or by a name that resolves to nothing else.
+        for (host, addrs) in [
+            ("127.0.0.1", vec![sa("127.0.0.1:8088")]),
+            ("[::1]", vec![sa("[::1]:8088")]),
+            ("localhost", vec![sa("127.0.0.1:8088"), sa("[::1]:8088")]),
+            ("myhost", vec![sa("127.0.1.1:8088")]),
+        ] {
+            for in_container in [false, true] {
+                assert_eq!(bind_problem(host, &addrs, in_container), None, "{host}");
+            }
+        }
+        // A network address, or a name that reaches one, never, container or not.
+        for (host, addrs) in [
+            ("192.168.1.5", vec![sa("192.168.1.5:8088")]),
+            ("[fe80::1]", vec![sa("[fe80::1]:8088")]),
+            ("myhost", vec![sa("127.0.1.1:8088"), sa("10.0.0.7:8088")]),
+        ] {
+            for in_container in [false, true] {
+                let why = bind_problem(host, &addrs, in_container).expect(host);
+                assert!(
+                    why.contains("plain HTTP")
+                        && why.contains("ssh -L")
+                        && !why.contains("127.0.1.1"),
+                    "{why}"
+                );
+            }
+        }
+        // Every interface: only inside a container, as the Docker wrapper runs it.
+        for (host, addr) in [("0.0.0.0", "0.0.0.0:8088"), ("[::]", "[::]:8088")] {
+            assert_eq!(bind_problem(host, &[sa(addr)], true), None, "{host}");
+            let why = bind_problem(host, &[sa(addr)], false).expect(host);
+            assert!(why.contains("container"), "{why}");
+        }
     }
 
     #[test]
@@ -1680,8 +1763,8 @@ mod tests {
             "http://[::1]:8088/#token=t"
         );
         // ...and that literal is a Host the console answers to.
-        assert!(allowed_hosts("myhost.lan", &[sa("192.168.1.9:8088")])
-            .contains(&"192.168.1.9:8088".to_string()));
+        assert!(allowed_hosts("myhost.lan", &[sa("127.0.1.1:8088")])
+            .contains(&"127.0.1.1:8088".to_string()));
         assert!(allowed_hosts("localhost", &[sa("[::1]:8088")]).contains(&"[::1]:8088".to_string()));
     }
 
