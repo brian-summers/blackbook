@@ -529,7 +529,7 @@ printf '%b' "$(bundle_field cert_pem)" |
 printf '%b' "$(bundle_field key_pem)" |
     dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.key'
 LEGACY_KC=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE
-legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519:P-256 \
+legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519MLKEM768 \
     --cacert /ca/ca.crt --cert /ca/admin.crt --key /ca/admin.key -H "Authorization: Bearer $TOKEN" \
     -X PUT --data-binary x \
     "https://blackbook:8443/api/v1/files/$LOGTAG-legacy?resident=true&key_component=$LEGACY_KC%3D" 2>&1) || true
