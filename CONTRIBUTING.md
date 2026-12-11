@@ -140,7 +140,8 @@ GitHub Actions are pinned to full commit SHAs and base images to digests;
 ## Releasing
 
 Releases are cut by pushing a tag; `.github/workflows/release.yml` does the rest.
-Only repository admins can create, move or delete `v*` tags.
+Only repository admins can create, move or delete `v*` tags. Security patch
+releases cut themselves: see [Security patches](#security-patches).
 
 1. In a pull request, set `version` in `Cargo.toml` to the new version (no
    `v`) and run `cargo check` so `Cargo.lock` follows. Merge it.
@@ -185,7 +186,8 @@ Repository settings this relies on (configured for brian-summers/blackbook; a
 fork needs its own):
 
 - **Rulesets:** `main` (see Pull requests) and `release tags`, which lets
-  only admins create, move or delete `v*` tags.
+  only admins (and the security patch App, below) create, move or delete `v*`
+  tags.
 - **Environments → `release`:** deployable only from `v*` tags, with a
   required reviewer.
 - **Docker Hub (optional):** create an access token at hub.docker.com with
@@ -209,6 +211,65 @@ fork needs its own):
   an API token can't publish it.
 - **After the first release:** the GHCR package starts private. Make it
   public under the package's settings, so users can pull without logging in.
+
+### Security patches
+
+The nightly Security workflow (`.github/workflows/security.yml`) checks
+`main`'s `Cargo.lock` against RustSec's advisories, and the published image for
+high or critical CVEs that have a fix. When either check fails, its `patch` job
+releases the fix with nobody involved (`scripts/autopatch.sh`):
+
+1. **An advisory:** `cargo update -p` on the crates it names, to their newest
+   semver-compatible versions; a full `cargo update` if that doesn't clear it.
+   **An image CVE:** nothing to change. The Dockerfile upgrades Debian's
+   packages on every build, so a new build has the fix.
+2. It raises the patch version and opens the pull request *Security patch
+   vX.Y.Z* from `autopatch/security`, set to merge itself. CI gates it like any
+   other pull request; its image scan checks that the new image is clean.
+3. When it merges, `.github/workflows/patch-release.yml` tags it `vX.Y.Z`, and
+   `release.yml` releases it as above.
+
+While a night still fails, the job refreshes that same pull request rather than
+opening another, and it waits while a release is running. Instead of a pull
+request, it opens an issue, *Security patch needs a person*, when:
+
+- `cargo update` can't clear an advisory: the fix needs a major upgrade, or
+  there isn't one yet;
+- the last release didn't finish;
+- its pull request failed CI;
+- `main` is held.
+
+**A patch release ships all of `main`**, not only the fix. When `main` has
+work that mustn't go out in a patch (a breaking change, an unfinished
+feature), hold it: set `version` in `Cargo.toml` to the next release's in that
+pull request, and don't tag it until it's ready. While `main`'s version is
+untagged, the job still lands lockfile fixes on `main`, but releases nothing
+and opens the issue instead.
+
+Setup (once). Until `AUTOPATCH_CLIENT_ID` is set, the jobs are skipped and a
+failing night just fails.
+
+1. Create a GitHub App: *Settings → Developer settings → GitHub Apps → New
+   GitHub App*. Any name (such as `blackbook-autopatch`), no webhook,
+   installable only on this account. Repository permissions: *Contents*,
+   *Pull requests* and *Issues*, read and write; *Actions*, *Checks* and
+   *Commit statuses*, read-only. Generate a private key.
+2. Install the App on this repository only.
+3. *Settings → Environments → New environment* `autopatch`: deployment
+   branches `main` only, no reviewers. Then store the App's client ID (on the
+   App's settings page) and its key, and delete the downloaded key file:
+
+   ```bash
+   gh variable set AUTOPATCH_CLIENT_ID --body <client ID>
+   gh secret set AUTOPATCH_PRIVATE_KEY --env autopatch < blackbook-autopatch.private-key.pem
+   ```
+
+4. *Settings → Rules → Rulesets → `release tags`*: add the App to the bypass
+   list, so that it can create the tag.
+5. With the `release` environment's required reviewer in place, every release,
+   patches included, waits for that approval. For releases with nobody
+   involved, remove the reviewer; then only a `v*` tag, which only admins and
+   the App can create, starts one.
 
 ## Reporting bugs & requesting features
 

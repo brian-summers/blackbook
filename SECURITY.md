@@ -29,6 +29,10 @@ who wish to be named.
 This project is pre-1.0. Security fixes land on `main` and the latest tagged
 release. Pin to a tag and watch releases for advisories.
 
+A new advisory against a dependency, or a CVE with a fix in the image's OS
+packages, is found by a nightly check and released as a patch version
+automatically (see "Security patches" in CONTRIBUTING.md).
+
 | Version | Supported |
 |---------|-----------|
 | `main` / latest tag | ✅ |
