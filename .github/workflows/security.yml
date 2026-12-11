@@ -1,10 +1,15 @@
 name: Security
 
 # Nightly checks for problems that appear without anyone pushing: a new RustSec
-# advisory against a crate already in Cargo.lock, or a new CVE in the published
-# image's OS packages. A failure here means "cut a patch release": update the
-# crate or the base-image digest, merge, tag. Image findings also appear under
-# Security → Code scanning.
+# advisory against a crate already in Cargo.lock, or a new CVE with a fix in the
+# published image's OS packages. Image findings also appear under Security →
+# Code scanning.
+#
+# Either one means "cut a patch release", and the patch job does that: it fixes
+# what it can (scripts/autopatch.sh) and opens a pull request that merges itself
+# once CI passes; patch-release.yml tags the merge and release.yml releases it.
+# What it can't fix, it hands to a person in an issue. Setup (once): see
+# "Security patches" in CONTRIBUTING.md; until then the patch job is skipped.
 
 on:
   schedule:
@@ -35,6 +40,8 @@ jobs:
   image:
     name: published image (Grype)
     runs-on: ubuntu-24.04
+    outputs:
+      fixable: ${{ steps.verdict.outputs.fixable }}
     permissions:
       contents: read
       packages: read # pull the published image
@@ -59,13 +66,66 @@ jobs:
           fi
       - id: scan
         if: steps.pull.outputs.image != ''
-        run: bash scripts/check.sh scan
+        shell: bash # -o pipefail: the scan's result, not tee's
+        run: bash scripts/check.sh scan 2>&1 | tee "$RUNNER_TEMP/grype.log"
         env:
           CI: "true"
           BBK_IMAGE: ${{ steps.pull.outputs.image }}
           BBK_SARIF: grype.sarif
+      - id: verdict
+        name: is it a CVE that a release fixes?
+        if: failure() && steps.scan.outcome == 'failure'
+        run: |
+          # Grype's words when it fails on a CVE at or above --fail-on, and
+          # check.sh scans with --only-fixed, so Debian has a fix. A scan that
+          # failed for another reason (no vulnerability database, say) isn't
+          # something a release fixes.
+          if grep -q 'discovered vulnerabilities at or above the severity threshold' "$RUNNER_TEMP/grype.log"; then
+            echo "fixable=true" >> "$GITHUB_OUTPUT"
+          fi
       - if: always() && steps.pull.outputs.image != '' && hashFiles('grype.sarif') != ''
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           sarif_file: grype.sarif
           category: published-image
+
+  patch:
+    name: patch release
+    needs: [advisories, image]
+    # On main only, once the App is set up, and only for a failure that a release
+    # fixes.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.AUTOPATCH_CLIENT_ID != '' &&
+      (needs.advisories.result == 'failure' || needs.image.outputs.fixable == 'true')
+    runs-on: ubuntu-24.04
+    environment: autopatch # holds the App's private key; deployable from main only
+    permissions:
+      contents: read # everything it writes, it writes with the App's token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-deny@0.20.2
+      # Not GITHUB_TOKEN: a pull request opened with it doesn't start CI, so it
+      # could never pass the checks main requires.
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOPATCH_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: read # has the last release finished?
+          permission-checks: read # did the open pull request fail CI?
+          permission-statuses: read
+      - name: fix, then open the pull request (or an issue)
+        run: bash scripts/autopatch.sh patch
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ADVISORIES: ${{ needs.advisories.result }}
+          IMAGE: ${{ needs.image.outputs.fixable }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

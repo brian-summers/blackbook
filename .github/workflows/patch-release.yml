@@ -1,0 +1,44 @@
+name: Patch release
+
+# Tags a security patch once its pull request has merged, which starts
+# release.yml. Those pull requests come from security.yml's patch job (see
+# scripts/autopatch.sh). Any other change to the version on main is tagged by
+# hand: see "Releasing" in CONTRIBUTING.md.
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+permissions: {}
+
+concurrency:
+  group: patch-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: tag the merged security patch
+    if: vars.AUTOPATCH_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    environment: autopatch # holds the App's private key; deployable from main only
+    permissions:
+      contents: read # the tag is created with the App's token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the version before this push, to see whether it changed
+      # Not GITHUB_TOKEN: a tag pushed with it doesn't start release.yml. Only
+      # admins and the App may create v* tags (the "release tags" ruleset).
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOPATCH_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
+      - run: bash scripts/autopatch.sh tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_BOT: ${{ steps.app.outputs.app-slug }}[bot]
