@@ -14,7 +14,8 @@
 #
 # Every bbk call below goes through the CLI's TLS client, which offers only the
 # post-quantum X25519MLKEM768 key exchange, so each one that succeeds also shows
-# that the server negotiated it.
+# that the server negotiated it. The server accepts nothing else, which the
+# curl checks show from the other side.
 set -euo pipefail
 
 IMAGE=${1:-blackbook:check}
@@ -65,13 +66,19 @@ says_both() {
 # lacks NAME WHAT CMD...: CMD succeeds, and its output doesn't match the regex WHAT.
 lacks() { local name=$1 what=$2 out; shift 2; if out=$("$@" 2>&1) && ! [[ $out =~ $what ]]; then ok "$name"; else bad "$name" "$out"; fi; }
 # status NAME WANT PATH [CURL-ARGS...]: the HTTP status is one of WANT (a
-# regex). curl runs in a container on the stack's network and offers only
-# classical key exchange, standing in for any non-bbk TLS client.
+# regex). curl runs in a container on the stack's network, standing in for any
+# TLS client other than bbk. It offers X25519MLKEM768, as such a client must.
 status() {
     local name=$1 want=$2 path=$3 code; shift 3
     code=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s -o /dev/null \
-        -w '%{http_code}' --curves X25519:P-256 --cacert /ca/ca.crt "$@" "https://blackbook:8443$path" || true)
+        -w '%{http_code}' --curves X25519MLKEM768 --cacert /ca/ca.crt "$@" "https://blackbook:8443$path" || true)
     if [[ $code =~ ^($want)$ ]]; then ok "$name ($code)"; else bad "$name (got HTTP $code)"; fi
+}
+# classical GROUP: curl asks for /health offering only the classical key
+# exchange GROUP.
+classical() {
+    dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -sS -o /dev/null \
+        --curves "$1" --cacert /ca/ca.crt https://blackbook:8443/health
 }
 
 # The image's CLI on the stack's network. Each identity has its own home
@@ -149,8 +156,11 @@ compose exec -T blackbook cat /opt/blackbook/data/ca.crt |
 TOKEN=$(printf '%s' "$ADMIN_BUNDLE" | grep -oE 'bbk_[A-Za-z0-9_-]{43}' | head -n 1)
 echo "  up: postgres and blackbook healthy"
 
-echo "== server, seen from a classical TLS client (curl)"
-status "health check answers over the pinned CA" 200 /health
+echo "== server, seen from a TLS client other than bbk (curl)"
+status "health check answers over the pinned CA, with post-quantum key exchange" 200 /health
+for group in X25519 P-256 P-384; do
+    refuse "a client offering only $group gets no connection" 'handshake failure|\(35\)' classical "$group"
+done
 status "API refuses a request with no credentials" '401|403' /api/v1/whoami
 status "API refuses a valid token without its client certificate" '401|403' /api/v1/whoami \
     -H "Authorization: Bearer $TOKEN"
@@ -519,7 +529,7 @@ printf '%b' "$(bundle_field cert_pem)" |
 printf '%b' "$(bundle_field key_pem)" |
     dock run --rm -i -v "$PROJECT-ca:/ca" "$BUSYBOX" sh -c 'cat > /ca/admin.key'
 LEGACY_KC=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE
-legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519:P-256 \
+legacy=$(dock run --rm --network "$NET" -v "$PROJECT-ca:/ca:ro" "$CURL" -s --curves X25519MLKEM768 \
     --cacert /ca/ca.crt --cert /ca/admin.crt --key /ca/admin.key -H "Authorization: Bearer $TOKEN" \
     -X PUT --data-binary x \
     "https://blackbook:8443/api/v1/files/$LOGTAG-legacy?resident=true&key_component=$LEGACY_KC%3D" 2>&1) || true
@@ -582,6 +592,8 @@ refuse "the console won't take your home directory as its file directory" 'home 
     bbk alice web --bind 127.0.0.1:0 --dir /home/blackbook
 refuse "nor one that holds secrets/" 'holds `secrets`' \
     bbk_sh alice 'mkdir -p /tmp/web-co/secrets && exec /opt/blackbook/bin/bbk web --bind 127.0.0.1:0 --dir /tmp/web-co'
+refuse "the console, plain HTTP, won't listen on a network address" 'plain HTTP.*loopback' \
+    bbk alice web --bind 192.0.2.10:0
 dock run -d --name "$PROJECT-webui" "${A[@]}" "$IMAGE" web --bind 0.0.0.0:8088 --dir /tmp/bbk-web >/dev/null
 WEBTOK=""
 for _ in $(seq 30); do

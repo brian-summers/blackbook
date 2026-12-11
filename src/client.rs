@@ -234,6 +234,35 @@ pub fn same_server(a: &str, b: &str) -> bool {
     }
 }
 
+/// Why `url` can't be a Blackbook server's address, or `None` if it can.
+///
+/// Only an `https://` URL with a host will do. Every request carries the
+/// client's bearer token, and an MFA code when one is given. A request to an
+/// `http://` URL would hand both to anyone on the network before the server,
+/// which speaks only TLS, turned it away. A user name, password, query or
+/// fragment has no meaning to Blackbook and is refused rather than sent.
+pub fn server_url_problem(url: &str) -> Option<String> {
+    let parsed = match reqwest::Url::parse(url.trim()) {
+        Ok(u) => u,
+        Err(e) => return Some(format!("{url:?} isn't a URL ({e})")),
+    };
+    if parsed.scheme() != "https" {
+        return Some(format!(
+            "{url:?} isn't an https:// URL; a Blackbook server speaks only HTTPS"
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Some(format!("{url:?} names no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some(format!("{url:?} carries a user name or password"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Some(format!("{url:?} has a query or fragment"));
+    }
+    None
+}
+
 /// Whether two CA PEMs hold the same certificates, whatever their line endings
 /// or order. A PEM that doesn't parse, or holds none, matches nothing.
 pub fn same_ca(a: &str, b: &str) -> bool {
@@ -514,6 +543,10 @@ pub enum ClientError {
 
     #[error("tls config: {0}")]
     TlsConfig(String),
+
+    /// A server URL that fails [`server_url_problem`].
+    #[error("{0}")]
+    BadServerUrl(String),
 
     #[error("{0}")]
     Cred(#[from] crate::credstore::CredError),
@@ -1501,6 +1534,13 @@ impl BlackbookClient {
                     .into(),
             )
         })?;
+        // `login` refuses anything but https://, so only a profile saved by an
+        // older bbk can hold another URL.
+        if let Some(why) = server_url_problem(&session.server) {
+            return Err(ClientError::BadServerUrl(format!(
+                "this profile's server {why}. Run `bbk login` again with `-s https://HOST:PORT`"
+            )));
+        }
         let tls = tls_config(
             ca_pem,
             session.cert_pem.as_deref(),
@@ -1509,6 +1549,14 @@ impl BlackbookClient {
         let http = reqwest::ClientBuilder::new()
             .timeout(std::time::Duration::from_secs(60))
             .use_preconfigured_tls(tls)
+            // On top of the check above, reqwest itself refuses to send any
+            // request, the tunnel's WebSocket upgrade included, to a URL that
+            // isn't https://.
+            .https_only(true)
+            // A Blackbook server never redirects. Following a redirect would
+            // send the X-Blackbook-MFA header wherever it pointed, since
+            // reqwest strips only Authorization and cookies.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let alias = std::env::var(LOOPBACK_SERVER_ENV).ok();
         Ok(Self {
@@ -2738,7 +2786,9 @@ mod upload_header_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{redirect_loopback, tls_config, BlackbookClient, Session};
+    use super::{
+        redirect_loopback, server_url_problem, tls_config, BlackbookClient, ClientError, Session,
+    };
     use crate::tls::{issue_client_cert, issue_server_cert, Ca, CertBundle};
     use rustls::crypto::{aws_lc_rs, SupportedKxGroup};
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -2941,6 +2991,101 @@ mod tests {
         assert!(BlackbookClient::from_session(&session).is_err());
         session.ca_pem = Some(ca.cert_pem.clone());
         assert!(BlackbookClient::from_session(&session).is_ok());
+    }
+
+    #[test]
+    fn server_urls_must_be_https() {
+        for ok in [
+            "https://127.0.0.1:8443",
+            "https://bb.example:8443/",
+            "https://[::1]:8443",
+            "HTTPS://Host:8443",
+            " https://bb.example ",
+        ] {
+            assert_eq!(server_url_problem(ok), None, "{ok}");
+        }
+        for (bad, why) in [
+            ("http://127.0.0.1:8443", "https://"),
+            ("ws://bb.example:8443", "https://"),
+            ("localhost:8443", "https://"),
+            ("127.0.0.1:8443", "isn't a URL"),
+            ("", "isn't a URL"),
+            ("https://alice:pw@bb.example:8443", "user name or password"),
+            ("https://alice@bb.example:8443", "user name or password"),
+            ("https://bb.example:8443/?domain=x", "query or fragment"),
+            ("https://bb.example:8443/#x", "query or fragment"),
+        ] {
+            let problem = server_url_problem(bad).unwrap_or_default();
+            assert!(problem.contains(why), "{bad:?}: {problem:?}");
+        }
+    }
+
+    /// A profile saved with a plain-HTTP URL by an older bbk sends nothing.
+    #[test]
+    fn profile_with_plain_http_server_is_refused() {
+        let ca = Ca::generate().unwrap();
+        let alice = issue_client_cert(&ca, "alice", 1).unwrap();
+        let session = Session {
+            server: "http://127.0.0.1:8443".into(),
+            token: Some("t".into()),
+            cert_pem: Some(alice.cert_pem.clone()),
+            key_pem: Some(alice.key_pem.clone()),
+            ca_pem: Some(ca.cert_pem.clone()),
+            cmk: None,
+        };
+        let err = BlackbookClient::from_session(&session)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            err.contains("https://") && err.contains("bbk login"),
+            "{err}"
+        );
+    }
+
+    /// A Blackbook server never redirects, so the client doesn't follow one:
+    /// the caller gets the 302 itself, and nothing goes where it points.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use std::io::{Read, Write};
+        let ca = Ca::generate().unwrap();
+        let alice = issue_client_cert(&ca, "alice", 1).unwrap();
+        let s = server(&ca, aws_lc_rs::ALL_KX_GROUPS.to_vec());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(s, sock);
+            let mut req = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut byte).unwrap();
+                req.push(byte[0]);
+            }
+            tls.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/elsewhere\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            tls.flush().unwrap();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        });
+        let session = Session {
+            server: format!("https://localhost:{port}"),
+            token: Some("t".into()),
+            cert_pem: Some(alice.cert_pem.clone()),
+            key_pem: Some(alice.key_pem.clone()),
+            ca_pem: Some(ca.cert_pem.clone()),
+            cmk: None,
+        };
+        let err = BlackbookClient::from_session(&session)
+            .unwrap()
+            .health()
+            .await
+            .unwrap_err();
+        srv.join().unwrap();
+        assert!(matches!(err, ClientError::Api { status: 302, .. }), "{err}");
     }
 
     #[test]
