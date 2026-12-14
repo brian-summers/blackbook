@@ -110,7 +110,8 @@ echo "== stack: $IMAGE as compose project $PROJECT (port $PORT, subnet $SUBNET)"
 mkdir -p "$WORK/config" "$WORK/scripts" "$WORK/secrets"
 cp "$ROOT/docker-compose.yml" "$WORK/"
 cp "$ROOT/config/postgres.conf" "$ROOT/config/pg_hba.conf" "$WORK/config/"
-cp "$ROOT/scripts/01-blackbook-roles.sh" "$ROOT/scripts/postgres-entrypoint.sh" \
+cp "$ROOT/scripts/01-blackbook-roles.sh" "$ROOT/scripts/02-blackbook-audit-owner.sh" \
+   "$ROOT/scripts/postgres-entrypoint.sh" \
    "$ROOT/scripts/generate-postgres-certs.sh" "$WORK/scripts/"
 # The shipped pg_hba.conf admits only the compose subnet; move it to the test subnet.
 sed "s#172\.25\.0\.0/16#$SUBNET#" "$ROOT/config/pg_hba.conf" > "$WORK/config/pg_hba.conf"
@@ -487,8 +488,21 @@ expect "ca.crt stays public plaintext" \
     compose exec -T blackbook grep -q "BEGIN CERTIFICATE" /opt/blackbook/data/ca.crt
 
 echo "== audit tamper evidence"
-# Only the CLI: whether tampering through Postgres is caught is for the unit
-# tests of the checks; here the legitimate paths must still work end to end.
+# The legitimate paths first. Tampering that has to be noticed comes at the
+# very end, since verification fails from then on.
+# db SQL: run it as the database's superuser. dbapp SQL: as the server's role.
+db() { compose exec -T postgres psql -U "${DB_ADMIN_USER:-blackbook_admin}" -d blackbook -v ON_ERROR_STOP=1 -qAtc "$1"; }
+dbapp() { db "SET ROLE blackbook_app; $1"; }
+same "the audit tables have an owner of their own" "blackbook_audit_owner" \
+    db "SELECT DISTINCT tableowner FROM pg_tables WHERE tablename LIKE 'blackbook_audit%'"
+refuse "the server's role can't delete audit entries" 'permission denied' dbapp "DELETE FROM blackbook_audit"
+refuse "or change them" 'permission denied' dbapp "UPDATE blackbook_audit SET action = 'x'"
+refuse "or truncate the log" 'permission denied' dbapp "TRUNCATE blackbook_audit"
+refuse "or switch off the append-only trigger" 'must be owner' \
+    dbapp "ALTER TABLE blackbook_audit DISABLE TRIGGER ALL"
+refuse "or prune the newest entry" 'never deletes the newest' dbapp "SELECT blackbook_audit_prune(
+    (SELECT coalesce(max(archived_through_id), 0) FROM blackbook_audit_anchors),
+    (SELECT max(id) FROM blackbook_audit), 1, 'x', 'x', 'x')"
 says "audit --verify checks the head checkpoint the server wrote at startup" \
     'audit chain OK .*checkpointed head \(row id [0-9]+\) is intact' bbk admin audit --verify
 out=$(bbk admin audit --archive --keep-last 3 --prune 2>&1) || true
@@ -742,6 +756,16 @@ has "and what it leaves, since bbk didn't make it" "Left alone, since bbk didn't
 has "it deletes the link, and not the file it points to" 'Deleted 1 link.*left: notes.txt / elsewhere'
 refuse "afterwards bob isn't logged in" 'not logged in' bbk bob whoami
 says "and a second reset has nothing to do" 'Nothing to reset' bbk bob reset
+
+echo "== audit entries deleted by the database's superuser"
+expect "the superuser deletes the newest entries behind the trigger's back" db "BEGIN;
+    ALTER TABLE blackbook_audit DISABLE TRIGGER ALL;
+    DELETE FROM blackbook_audit WHERE id > (SELECT max(id) - 2 FROM blackbook_audit);
+    ALTER TABLE blackbook_audit ENABLE ALWAYS TRIGGER blackbook_audit_append_only; COMMIT"
+refuse "audit --verify notices" 'audit chain BROKEN' bbk admin audit --verify
+expect "the server restarts" compose restart blackbook
+expect "and is healthy again" compose up -d --wait blackbook
+refuse "audit --verify still fails" 'audit chain BROKEN' bbk admin audit --verify
 
 echo
 if [ "$failures" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $failures check(s) failed"; exit 1; fi

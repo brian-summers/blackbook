@@ -143,6 +143,7 @@ These are fixed on `main` and in the first release after 0.5.1.
 
 | ID | Severity | What was still wrong |
 |---|---|---|
+| BB-08 | High | **The server's database role could still delete audit entries.** The server noticed while it ran, but forgot what it had found when it restarted, and `bbk audit --verify` then passed again; entries from the minute before a crash could go without a trace. The role can now only append, findings are kept until someone deals with them, and the checkpoint follows each entry within seconds. **An existing database needs [one command](https://brian-summers.github.io/blackbook/deployment/#audit-log-integrity)** for the first part. |
 | BB-09 | High | **An unlocked profile's key was still in a plain file** on Windows, on macOS, in the Docker wrapper's volume and on Linux without a private `$XDG_RUNTIME_DIR`. It stayed there past its expiry until `bbk` next ran, so a backup or a stolen disk could hold it. It's now kept in memory, or sealed ([details](https://brian-summers.github.io/blackbook/security/architecture/)). `bbk` deletes what older versions left when it next starts, but a backup of `~/.bbk` made with one may hold a key. If such a backup may have leaked, treat the profile in it as exposed: have an admin run `client rotate` for it, then log in with `--replace` and store its `--external` items again. |
 
 ## Logs from older servers

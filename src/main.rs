@@ -900,6 +900,29 @@ struct Database {
     pool: Pool<Postgres>,
 }
 
+/// The audit log's table. scripts/02-blackbook-audit-owner.sh has the same.
+const AUDIT_TABLE: &str = "CREATE TABLE IF NOT EXISTS blackbook_audit (
+    id           BIGSERIAL PRIMARY KEY,
+    ts           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    client_id    TEXT,
+    action       VARCHAR(32) NOT NULL,
+    status       VARCHAR(16) NOT NULL,
+    resource_enc BYTEA,
+    message_enc  BYTEA,
+    prev_hash    CHAR(64),
+    row_hash     CHAR(64) NOT NULL
+)";
+
+/// Where the live audit chain starts after each prune, before migration 4 adds
+/// the MAC. scripts/02-blackbook-audit-owner.sh has the same.
+const AUDIT_ANCHORS_TABLE: &str = "CREATE TABLE IF NOT EXISTS blackbook_audit_anchors (
+    id                  BIGSERIAL PRIMARY KEY,
+    archived_through_id BIGINT NOT NULL,
+    final_row_hash      CHAR(64) NOT NULL,
+    archive_file        TEXT NOT NULL,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)";
+
 impl Database {
     async fn new(database_url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
@@ -1087,59 +1110,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Audit log: encrypted resource + message; hash chain (prev_hash,
-        // row_hash) binds every row to the previous one over PLAINTEXT
-        // content, so tampering with either ciphertext or the chain itself
-        // is detectable by `audit --verify`.
-        sqlx::query(
-            r#"CREATE TABLE IF NOT EXISTS blackbook_audit (
-                id           BIGSERIAL PRIMARY KEY,
-                ts           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                client_id    TEXT,
-                action       VARCHAR(32) NOT NULL,
-                status       VARCHAR(16) NOT NULL,
-                resource_enc BYTEA,
-                message_enc  BYTEA,
-                prev_hash    CHAR(64),
-                row_hash     CHAR(64) NOT NULL
-            )"#,
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_blackbook_audit_ts ON blackbook_audit(ts DESC)",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_blackbook_audit_id ON blackbook_audit(id)")
-            .execute(&self.pool)
-            .await?;
-        // Chain anchors: when old audit rows are archived-and-pruned, the
-        // `row_hash` of the last pruned row is recorded here so live-chain
-        // verification resumes from it instead of genesis (otherwise the first
-        // surviving row's prev_hash would look "broken"). The latest anchor
-        // (highest archived_through_id) is the current chain start.
-        sqlx::query(
-            r#"CREATE TABLE IF NOT EXISTS blackbook_audit_anchors (
-                id                  BIGSERIAL PRIMARY KEY,
-                archived_through_id BIGINT NOT NULL,
-                final_row_hash      CHAR(64) NOT NULL,
-                archive_file        TEXT NOT NULL,
-                created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )"#,
-        )
-        .execute(&self.pool)
-        .await?;
-        // Anchors carry a MAC, and a trigger keeps both audit tables
-        // append-only outside the prune (audit_integrity.rs). The trigger is
-        // reinstalled on every start, which re-arms one that was dropped.
-        self.migrate_once(
-            4,
-            "audit integrity: anchor MAC",
-            "ALTER TABLE blackbook_audit_anchors ADD COLUMN IF NOT EXISTS mac CHAR(64)",
-        )
-        .await?;
-        audit_integrity::install_guard(&self.pool).await?;
+        self.initialize_audit().await?;
 
         // File blobs: encrypted on disk under per-file DEK. The row's
         // friendly name/MIME/size are AEAD ciphertext; the integrity hash is
@@ -1426,6 +1397,53 @@ impl Database {
         }
 
         log::info!("Database schema initialized successfully");
+        Ok(())
+    }
+
+    /// The audit tables, their indexes and the guard.
+    async fn initialize_audit(&self) -> Result<()> {
+        const ANCHOR_MAC: (i32, &str) = (4, "audit integrity: anchor MAC");
+        // With an owner of their own, the tables came complete from
+        // scripts/02-blackbook-audit-owner.sh, and this role can't alter them.
+        if !audit_integrity::app_owns_tables(&self.pool).await? {
+            self.migrate_once(ANCHOR_MAC.0, ANCHOR_MAC.1, "").await?;
+            log::info!("audit: the tables have an owner of their own; this server can only append");
+            return Ok(());
+        }
+        log::warn!(
+            "audit: the role this server uses owns the audit tables, so whoever gets hold of it \
+             can delete entries. Run scripts/02-blackbook-audit-owner.sh once to prevent that \
+             (DEPLOYMENT.md, \"Audit Log Integrity\")."
+        );
+        // Audit log: encrypted resource + message; hash chain (prev_hash,
+        // row_hash) binds every row to the previous one over PLAINTEXT
+        // content, so tampering with either ciphertext or the chain itself
+        // is detectable by `audit --verify`.
+        sqlx::query(AUDIT_TABLE).execute(&self.pool).await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_blackbook_audit_ts ON blackbook_audit(ts DESC)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_blackbook_audit_id ON blackbook_audit(id)")
+            .execute(&self.pool)
+            .await?;
+        // Chain anchors: when old audit rows are archived-and-pruned, the
+        // `row_hash` of the last pruned row is recorded here so live-chain
+        // verification resumes from it instead of genesis (otherwise the first
+        // surviving row's prev_hash would look "broken"). The latest anchor
+        // (highest archived_through_id) is the current chain start.
+        sqlx::query(AUDIT_ANCHORS_TABLE).execute(&self.pool).await?;
+        // Anchors carry a MAC, and a trigger keeps both audit tables
+        // append-only outside the prune (audit_integrity.rs). The trigger is
+        // reinstalled on every start, which re-arms one that was dropped.
+        self.migrate_once(
+            ANCHOR_MAC.0,
+            ANCHOR_MAC.1,
+            "ALTER TABLE blackbook_audit_anchors ADD COLUMN IF NOT EXISTS mac CHAR(64)",
+        )
+        .await?;
+        audit_integrity::install_guard(&self.pool).await?;
         Ok(())
     }
 
