@@ -23,11 +23,17 @@ impl Home {
     /// A home directory holding the profile `alice`. Its path is short: the
     /// path of a socket in it may only be about 100 bytes.
     fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // Tests start together, and some clocks tick only every microsecond:
+        // the time alone doesn't tell two homes apart.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let home = Path::new("/tmp").join(format!("bbk-t{}-{nanos:x}", std::process::id()));
+        let home = Path::new("/tmp").join(format!("bbk-t{}-{n}-{nanos:x}", std::process::id()));
+        std::fs::create_dir(&home).expect("a home of its own");
         std::fs::create_dir_all(home.join(".bbk/profiles")).unwrap();
         std::fs::write(home.join(".bbk/profiles/alice.json"), PROFILE).unwrap();
         Home(home)
