@@ -33,6 +33,8 @@ mod tunnel_allow;
 mod tunnel_client;
 mod tunnel_crypto;
 mod tunnel_relay;
+#[cfg(unix)]
+mod unlock_agent;
 mod webui;
 
 #[derive(Debug, Error)]
@@ -208,9 +210,8 @@ enum Commands {
     /// later commands don't ask for the passphrase. Only `unlock` and `login`
     /// cache it: a command that asks for the passphrase doesn't. The
     /// passphrase comes from $BLACKBOOK_PASSPHRASE or an interactive prompt.
-    /// While unlocked, the key is in $XDG_RUNTIME_DIR/bbk-agent (when that is
-    /// a private directory, as on most Linux systems) or else ~/.bbk/agent;
-    /// on Unix only you can read it. `lock` clears it.
+    /// The key never goes to disk as it is: it's kept in memory, or on
+    /// Windows encrypted under your Windows logon. `lock` clears it.
     Unlock {
         /// Minutes to keep the profile unlocked: 1 to 1440 (24 hours).
         #[arg(short = 't', long, default_value_t = 15)]
@@ -252,6 +253,19 @@ enum Commands {
         /// The words typed so far (the full command line, argv-style).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         words: Vec<String>,
+    },
+
+    /// Internal: hold an unlocked profile's key in memory. `unlock` and
+    /// `login` start it, where they have nowhere better to keep the key.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    #[command(name = "__unlock-agent")]
+    UnlockAgent {
+        #[arg(long)]
+        socket: PathBuf,
+        /// Unix seconds.
+        #[arg(long)]
+        expires_at: u64,
     },
 
     /// Store a new secret. Returns 409 if a secret with this name already
@@ -5418,6 +5432,8 @@ fn cmd_reset(yes: bool) -> Result<()> {
             return Ok(());
         }
     }
+    // The processes that hold unlocked keys in memory, where there are any.
+    credstore::agent_stop_all();
     let done = reset::execute(&plan);
     let links = if done.links.is_empty() {
         String::new()
@@ -5813,6 +5829,8 @@ fn sync_after(command: &Commands) -> SyncAfter {
         | Commands::Profile(_)
         // Nothing is left to sync, and a sync would write files again.
         | Commands::Reset { .. } => SyncAfter::Never,
+        #[cfg(unix)]
+        Commands::UnlockAgent { .. } => SyncAfter::Never,
         Commands::Unlock { .. } => SyncAfter::Always,
         Commands::Whoami
         | Commands::Put { .. }
@@ -6144,6 +6162,11 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
         Commands::Passphrase { old, new } => cmd_passphrase(old, new).await?,
         Commands::Completions { shell } => cmd_completions(&shell)?,
         Commands::Complete { words } => cmd_complete(&words),
+        #[cfg(unix)]
+        Commands::UnlockAgent { socket, expires_at } => {
+            no_core_dumps();
+            unlock_agent::run(&socket, expires_at).await?;
+        }
         Commands::Profile(cmd) => cmd_profile(cmd).await?,
         Commands::Whoami => cmd_whoami().await?,
         Commands::Put {

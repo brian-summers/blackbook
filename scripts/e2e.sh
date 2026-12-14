@@ -569,7 +569,10 @@ expect "a command that asks for the passphrase caches no key" bbk_sh alice \
     '/opt/blackbook/bin/bbk whoami >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
 same "unlock caches it in a 0700 directory, in a 0600 file" "700 600" bbk_sh alice \
     '/opt/blackbook/bin/bbk unlock -t 5 >/dev/null && echo $(stat -c %a "$HOME/.bbk/agent" "$HOME/.bbk/agent/alice")'
-expect "an expired cached key is swept at the next start" bbk_sh alice \
+expect "the key in it is sealed, and opens the profile in the next container" bbk_sh alice \
+    'grep -q "\"sealed\"" "$HOME/.bbk/agent/alice" && ! grep -q "\"kek\"" "$HOME/.bbk/agent/alice" &&
+     env -u BLACKBOOK_PASSPHRASE BLACKBOOK_NO_PROMPT=1 /opt/blackbook/bin/bbk whoami'
+expect "a key an older bbk stored in the open is swept at the next start" bbk_sh alice \
     'printf "{\"kek\":\"AAAA\",\"expires_at\":1}" > "$HOME/.bbk/agent/alice" &&
      /opt/blackbook/bin/bbk profile ls >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
 expect "admin stores a file named like a dotfile" bbk_sh admin \

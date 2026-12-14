@@ -136,6 +136,15 @@ fixed before any release had it.
 The review also found lower-severity issues. Some are fixed in 0.5.0 as well;
 the rest will be listed here as they're fixed.
 
+## Fixed after 0.5.1
+
+Going back over the 0.5.0 fixes in December 2026 found that some left a gap.
+These are fixed on `main` and in the first release after 0.5.1.
+
+| ID | Severity | What was still wrong |
+|---|---|---|
+| BB-09 | High | **An unlocked profile's key was still in a plain file** on Windows, on macOS, in the Docker wrapper's volume and on Linux without a private `$XDG_RUNTIME_DIR`. It stayed there past its expiry until `bbk` next ran, so a backup or a stolen disk could hold it. It's now kept in memory, or sealed ([details](https://brian-summers.github.io/blackbook/security/architecture/)). `bbk` deletes what older versions left when it next starts, but a backup of `~/.bbk` made with one may hold a key. If such a backup may have leaked, treat the profile in it as exposed: have an admin run `client rotate` for it, then log in with `--replace` and store its `--external` items again. |
+
 ## Logs from older servers
 
 A Blackbook server older than 0.5.0 logged every request line in full,
