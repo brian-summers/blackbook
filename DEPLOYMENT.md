@@ -266,10 +266,33 @@ The certificates (`ca.crt`, `server.crt`) are public and stored as plain PEM. Th
 
 At every start the server also checks that `ca.crt` is a single certificate for the CA's key, and that `server.crt` is the server key's certificate, signed by that CA, and refuses to start if not. It generates a CA only on an empty volume: with `ca.crt` present and no key, it refuses rather than replace the CA every client trusts.
 
+The server certificate is valid for a year. The server issues itself a new one, from the same CA, when it starts with less than half of that left. Clients don't notice, since they trust the CA and not the certificate; but restart the server at least every six months, as updates will.
+
 To retrieve the CA certificate for use by the CLI:
 ```bash
 docker cp blackbook-app:/opt/blackbook/data/ca.crt .
 ```
+
+### Replacing the CA
+
+Whoever has the CA's private key can pose as the server to every client, and collect what they send. Replace the CA if a copy of the key may have leaked. The likely one is **a backup of the data volume from Blackbook 0.4.1 or older**, which kept the key in plaintext; upgrading sealed the key, but didn't change it, so those backups stay dangerous until you do this. A backup made since then counts too if the master key provider leaked with it.
+
+Everyone who uses the server needs a new bundle, so pick a time:
+
+1. **Replace it**, where the server runs. This prints the new bundle of the admin `admin` (or `--admin NAME`) and keeps no copy; the fingerprint and the next steps go to the terminal:
+   ```bash
+   docker compose exec -T blackbook /opt/blackbook/bin/bbk rotate-ca --yes > admin-bundle.json
+   docker compose restart blackbook
+   ```
+2. **Log in as the admin** with the new bundle and the new CA's fingerprint:
+   ```bash
+   bbk login admin-bundle.json --new-ca FINGERPRINT
+   ```
+3. **Issue everyone else's**: `bbk client rotate NAME -o NAME.json` for each (with `--mfa CODE`). Send each person the bundle, and the fingerprint some other way, such as by phone. They log in the same way. Their profile keeps its URL and its client master key, so their client-side-encrypted items still open.
+
+`--new-ca` is there so that a forged bundle can't do this: without the right fingerprint, `bbk` refuses to move a profile to another CA. Issuing every bundle again isn't only a formality, either. Someone who had the key may have seen the tokens clients sent.
+
+Until the server restarts, it goes on with the old CA. If `rotate-ca` is interrupted, run it again: it either hasn't changed anything, or finishes what it began and starts over.
 
 ### Optional: reverse-proxy certificates
 
@@ -581,7 +604,7 @@ services:
 
 **On the server**
 
-1. **Back up the data volume and the database, together.** That backup still holds the CA's private key in plaintext, and perhaps the first-run admin bundle: keep it as safe as the master key provider.
+1. **Back up the data volume and the database, together.** That backup still holds the CA's private key in plaintext, and perhaps the first-run admin bundle: keep it as safe as the master key provider. The same goes for every earlier backup of the volume. If one may have got out, [replace the CA](#replacing-the-ca) after upgrading.
 2. **Stop every older server** before starting a new one. Don't run mixed versions, not even during a rolling update: an older server ignores the fixes.
 3. **Start the new version** and check `docker compose logs blackbook`. The first start seals `ca.key` and `server.key` and updates the database.
 4. **Check the audit log** with `bbk audit --verify`. It now exits with status 1 if the log doesn't verify; older versions of `bbk` exit 0 even then, so update any monitoring that runs it.

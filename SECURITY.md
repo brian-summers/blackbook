@@ -94,7 +94,7 @@ Blackbook's guarantees depend on the operator:
   unrecoverable, and the CA with it: the CA and server private keys rest on
   the volume sealed under the master key. Leaking it alongside a data-volume
   copy breaks at-rest secrecy, including the CA key, which can mint server
-  certificates every client trusts.
+  certificates every client trusts. If that happens, replace the CA too (`bbk rotate-ca`).
 - **Change every default password** in `.env` before first boot.
 - **Log in as the admin soon after first boot.** Until that first login the
   data volume holds the first-run `admin-bundle.json` (a live admin token and
@@ -145,6 +145,7 @@ These are fixed on `main` and in the first release after 0.5.1.
 |---|---|---|
 | BB-08 | High | **The server's database role could still delete audit entries.** The server noticed while it ran, but forgot what it had found when it restarted, and `bbk audit --verify` then passed again; entries from the minute before a crash could go without a trace. The role can now only append, findings are kept until someone deals with them, and the checkpoint follows each entry within seconds. **An existing database needs [one command](https://brian-summers.github.io/blackbook/deployment/#audit-log-integrity)** for the first part. |
 | BB-09 | High | **An unlocked profile's key was still in a plain file** on Windows, on macOS, in the Docker wrapper's volume and on Linux without a private `$XDG_RUNTIME_DIR`. It stayed there past its expiry until `bbk` next ran, so a backup or a stolen disk could hold it. It's now kept in memory, or sealed ([details](https://brian-summers.github.io/blackbook/security/architecture/)). `bbk` deletes what older versions left when it next starts, but a backup of `~/.bbk` made with one may hold a key. If such a backup may have leaked, treat the profile in it as exposed: have an admin run `client rotate` for it, then log in with `--replace` and store its `--external` items again. |
+| BB-10 | High | **The CA's private key couldn't be replaced.** 0.5.0 sealed it on the data volume, but backups of the volume made with 0.4.1 or older still hold it in plaintext, and whoever has it can pose as the server to every client. `bbk rotate-ca` now replaces it. **If such a backup may have leaked, [run it](https://brian-summers.github.io/blackbook/deployment/#replacing-the-ca).** |
 
 ## Logs from older servers
 

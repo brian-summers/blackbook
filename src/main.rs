@@ -158,6 +158,26 @@ enum Commands {
     /// adopt a *new* keyfile, generate it, run this, then restart.
     RekeyDek,
 
+    /// Replace the server's certificate authority, when a copy of its private
+    /// key may be in the wrong hands: one from a backup of a data volume that
+    /// Blackbook 0.4.1 or older wrote, say, which kept it in plaintext. Whoever
+    /// has it can pose as the server to every client.
+    ///
+    /// Every certificate so far stops working. This issues an admin's new
+    /// bundle, to stdout and nowhere else; restart the server, log in with it,
+    /// and issue everyone else's with `client rotate`. Server-side
+    /// maintenance: run it where the server runs, with the server's own
+    /// environment (`docker compose exec -T blackbook bbk rotate-ca --yes
+    /// > admin-bundle.json`). If it's interrupted, run it again.
+    RotateCa {
+        /// The admin to issue a new bundle to.
+        #[arg(long, default_value = "admin")]
+        admin: String,
+        /// Don't ask. Needed where there's no terminal.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
     /// Clear a client's MFA from the server itself, when its authenticator is
     /// lost and there's no other admin to run `client mfa-reset`. Server-side
     /// maintenance: run it where the server runs, with the server's own
@@ -183,8 +203,9 @@ enum Commands {
     /// `client rotate`, say): it takes the profile's passphrase and keeps its
     /// client master key. It is refused if the bundle's CA or identity (its
     /// certificate's name) differs from the profile's, unless you pass
-    /// --replace. With the same CA, the profile keeps its own server URL
-    /// even if the bundle names another; `-s` moves it.
+    /// --replace, or --new-ca for a CA the server's admin replaced. The
+    /// profile keeps its own server URL even if the bundle names another;
+    /// `-s` moves it.
     ///
     /// The profile is then active, and unlocked for 15 minutes.
     Login {
@@ -194,6 +215,13 @@ enum Commands {
         /// admin bundle's default `127.0.0.1` isn't how you reach the host).
         #[arg(short = 's', long)]
         server: Option<String>,
+        /// The server's CA was replaced (`rotate-ca`): move the existing
+        /// profile to the bundle's CA, if it has this fingerprint, and keep
+        /// the client master key. Get the fingerprint from the admin some
+        /// other way than the bundle: whoever sends a forged bundle would
+        /// send a fingerprint to match.
+        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "replace")]
+        new_ca: Option<String>,
         /// Start an existing profile of the same name over, even though it's
         /// pinned to another server or CA, or you can't open it. The old
         /// profile file is renamed to `<name>.json.replaced-<time>`, not
@@ -2292,18 +2320,25 @@ enum PriorProfile {
     Replaced,
 }
 
+/// What the user passed to `login` about an existing profile's pins.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pins {
+    /// `--replace`: start the profile over.
+    replace: bool,
+    /// `-s`: move it to this URL.
+    server_explicit: bool,
+    /// `--new-ca`: its server has a new CA, and the bundle's has the
+    /// fingerprint the user was given for it.
+    ca_vouched_for: bool,
+}
+
 /// Look at the profile `profile` before a login saves `new` over it. A
 /// re-login has to open it (with its passphrase) and match its CA and
 /// identity (see [`check_relogin`]); otherwise it's refused unless `replace`.
 /// A new profile's name must pass the strict rule, and not differ only in
 /// case from an existing one. On disk nothing is changed here; `new.server`
 /// may be set back to the profile's pinned URL.
-fn prior_profile(
-    profile: &str,
-    new: &mut client::Session,
-    replace: bool,
-    server_explicit: bool,
-) -> Result<PriorProfile> {
+fn prior_profile(profile: &str, new: &mut client::Session, pins: Pins) -> Result<PriorProfile> {
     // `Alice` and `alice` are one file on Windows and macOS: logging in as
     // one would open (or overwrite) the other, under a name its key store's
     // binding doesn't match.
@@ -2320,7 +2355,7 @@ fn prior_profile(
         })?;
         return Ok(PriorProfile::New);
     };
-    if replace {
+    if pins.replace {
         return Ok(PriorProfile::Replaced);
     }
     let start_over = format!(
@@ -2357,7 +2392,7 @@ fn prior_profile(
             None,
         ),
     };
-    for note in check_relogin(profile, &old, new, server_explicit)
+    for note in check_relogin(profile, &old, new, pins)
         .map_err(|e| AppError::Config(format!("{e} If you trust this bundle, {start_over}.")))?
     {
         eprintln!("note: {note}");
@@ -2372,11 +2407,12 @@ fn prior_profile(
 /// over to the bundle `new`. Returns notes to show, or why it's refused.
 ///
 /// - The CA must be the same: it is what the connection is verified against,
-///   so it pins the server. A legacy profile that pinned no CA has only its
+///   so it pins the server. Or the user vouches for the new one
+///   (`ca_vouched_for`). A legacy profile that pinned no CA has only its
 ///   URL to go by, which then has to match.
 /// - The identity must be the same: the client certificates' Common Name, the
 ///   client's name, which `client rotate` keeps.
-/// - With the same CA, a different URL is only another way to reach the same
+/// - A different URL is then only another way to reach the same
 ///   server (`client create` and `client rotate` write the admin's URL into
 ///   the bundle). The profile keeps its pinned URL, unless `-s` was given
 ///   (`server_explicit`), which moves it to that URL.
@@ -2384,17 +2420,22 @@ fn check_relogin(
     profile: &str,
     old: &client::Session,
     new: &mut client::Session,
-    server_explicit: bool,
+    pins: Pins,
 ) -> std::result::Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let same_url = client::same_server(&old.server, &new.server);
     match (old.ca_pem.as_deref(), new.ca_pem.as_deref()) {
         (Some(old_ca), Some(new_ca)) if client::same_ca(old_ca, new_ca) => {}
+        (Some(_), Some(_)) if pins.ca_vouched_for => notes.push(format!(
+            "profile '{profile}' is pinned to the server's new CA from now on."
+        )),
         (Some(_), _) => {
             return Err(format!(
                 "profile '{profile}' is pinned to the CA of {}, but this bundle has a \
                  different CA. Logging in over it would carry the profile's client master key \
-                 to another server, so it is refused.",
+                 to another server, so it is refused. If the server's admin tells you its CA \
+                 was replaced, ask them for the new one's fingerprint (not by the way the \
+                 bundle came) and pass --new-ca FINGERPRINT.",
                 old.server
             ));
         }
@@ -2424,15 +2465,15 @@ fn check_relogin(
         ));
     }
     if !same_url {
-        if server_explicit {
+        if pins.server_explicit {
             notes.push(format!(
-                "profile '{profile}' moves from {} to {:?} (same CA).",
+                "profile '{profile}' moves from {} to {:?}.",
                 old.server, new.server
             ));
         } else {
             notes.push(format!(
-                "this bundle names the server {:?}; profile '{profile}' keeps its own URL, {}, \
-                 which has the same CA (pass -s URL to change it).",
+                "this bundle names the server {:?}; profile '{profile}' keeps its own URL, {} \
+                 (pass -s URL to change it).",
                 new.server, old.server
             ));
             new.server = old.server.clone();
@@ -2467,11 +2508,14 @@ mod relogin_tests {
 
         // Same CA and identity, the same URL: a plain re-login.
         let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
-        assert_eq!(check_relogin("alice", &old, &mut new, false), Ok(vec![]));
+        assert_eq!(
+            check_relogin("alice", &old, &mut new, Pins::default()),
+            Ok(vec![])
+        );
 
         // The admin's URL in a rotated bundle: the profile keeps its own.
         let mut new = session("https://127.0.0.1:8443", Some(&ca.cert_pem), &alice_rotated);
-        let notes = check_relogin("alice", &old, &mut new, false).unwrap();
+        let notes = check_relogin("alice", &old, &mut new, Pins::default()).unwrap();
         assert_eq!(new.server, pinned);
         assert!(notes[0].contains("keeps its own URL"), "{notes:?}");
         // ...unless -s names a URL on purpose.
@@ -2480,26 +2524,51 @@ mod relogin_tests {
             Some(&ca.cert_pem),
             &alice_rotated,
         );
-        check_relogin("alice", &old, &mut new, true).unwrap();
+        check_relogin(
+            "alice",
+            &old,
+            &mut new,
+            Pins {
+                server_explicit: true,
+                ..Pins::default()
+            },
+        )
+        .unwrap();
         assert_eq!(new.server, "https://bb.example:8443");
 
         // Another CA, whatever the URL: refused.
         for url in [pinned, "https://evil:8443"] {
             let mut new = session(url, Some(&other_ca.cert_pem), &alice_rotated);
-            let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+            let err = check_relogin("alice", &old, &mut new, Pins::default()).unwrap_err();
             assert!(err.contains("different CA"), "{err}");
         }
+        // Unless the user vouches for it, as after `rotate-ca`. The URL stays.
+        let vouched = Pins {
+            ca_vouched_for: true,
+            ..Pins::default()
+        };
+        let reissued = tls::issue_client_cert(&other_ca, "alice", 1)
+            .unwrap()
+            .cert_pem;
+        let mut new = session("https://b:8443", Some(&other_ca.cert_pem), &reissued);
+        let notes = check_relogin("alice", &old, &mut new, vouched).unwrap();
+        assert!(notes[0].contains("new CA"), "{notes:?}");
+        assert_eq!(new.server, pinned);
+        // Which vouches for nothing else: not another identity.
+        let mut new = session(pinned, Some(&other_ca.cert_pem), &bob);
+        assert!(check_relogin("alice", &old, &mut new, vouched).is_err());
+
         // Another identity under the same CA: refused.
         let mut new = session(pinned, Some(&ca.cert_pem), &bob);
-        let err = check_relogin("alice", &old, &mut new, false).unwrap_err();
+        let err = check_relogin("alice", &old, &mut new, Pins::default()).unwrap_err();
         assert!(err.contains("another identity"), "{err}");
 
         // A legacy profile with no CA has only its URL to go by.
         let legacy = session(pinned, None, &alice);
         let mut new = session("https://evil:8443", Some(&ca.cert_pem), &alice_rotated);
-        assert!(check_relogin("alice", &legacy, &mut new, false).is_err());
+        assert!(check_relogin("alice", &legacy, &mut new, Pins::default()).is_err());
         let mut new = session(pinned, Some(&ca.cert_pem), &alice_rotated);
-        let notes = check_relogin("alice", &legacy, &mut new, false).unwrap();
+        let notes = check_relogin("alice", &legacy, &mut new, Pins::default()).unwrap();
         assert!(notes[0].contains("pinned no CA"), "{notes:?}");
     }
 }
@@ -2508,6 +2577,7 @@ async fn cmd_login(
     bundle: String,
     server_override: Option<String>,
     profile_override: Option<String>,
+    new_ca: Option<String>,
     replace: bool,
 ) -> Result<()> {
     let raw = if bundle == "-" {
@@ -2572,6 +2642,27 @@ async fn cmd_login(
         )));
     }
 
+    // What the user was told the new CA is, against what the bundle holds.
+    if let Some(told) = new_ca.as_deref() {
+        let told = share_crypto::parse_fingerprint(told).ok_or_else(|| {
+            AppError::Config("--new-ca takes the CA's SHA-256 fingerprint, 64 hex digits".into())
+        })?;
+        let has = tls::ca_fingerprint(session.ca_pem.as_deref().unwrap_or_default())
+            .map_err(|e| AppError::Config(format!("the bundle's CA: {e}")))?;
+        if told != has {
+            return Err(AppError::Config(
+                "the bundle's CA doesn't have that fingerprint, so this may not be a bundle for \
+                 your server. Not logging in. Check the fingerprint with the server's admin."
+                    .into(),
+            ));
+        }
+    }
+    let pins = Pins {
+        replace,
+        server_explicit,
+        ca_vouched_for: new_ca.is_some(),
+    };
+
     // The profile is looked at before the bundle's server is contacted, when
     // its name is known: from `-P`, or else the existing profile named like
     // the bundle's certificate (the client's name, which `whoami` should
@@ -2589,7 +2680,7 @@ async fn cmd_login(
     let mut prior = None;
     if let Some(p) = early.as_deref() {
         client::check_profile_name(p)?;
-        prior = Some(prior_profile(p, &mut session, replace, server_explicit)?);
+        prior = Some(prior_profile(p, &mut session, pins)?);
     }
 
     let bb = client::BlackbookClient::from_session(&session)?;
@@ -2626,7 +2717,7 @@ async fn cmd_login(
     // a fresh CMK there would orphan all prior CMK-sealed external data.
     let prior = match prior {
         Some(p) => p,
-        None => prior_profile(&profile, &mut session, replace, server_explicit)?,
+        None => prior_profile(&profile, &mut session, pins)?,
     };
     let choose = || {
         credstore::resolve_passphrase(None, "Choose a passphrase to protect this profile: ", true)
@@ -2767,6 +2858,9 @@ async fn cmd_profile(cmd: ProfileCmd) -> Result<()> {
                     "profile '{profile}': {} (whoami failed: {e})",
                     session.server
                 ),
+            }
+            if let Some(Ok(fp)) = session.ca_pem.as_deref().map(tls::ca_fingerprint) {
+                println!("server CA: {fp} (SHA-256)");
             }
         }
         ProfileCmd::Rm { name, yes } => {
@@ -3341,64 +3435,200 @@ async fn set_up_mfa(bb: &client::BlackbookClient) -> Result<bool> {
     Ok(false)
 }
 
+/// The server's keys and database, opened by its operator where it runs, for
+/// the maintenance commands that work without it.
+struct Maintenance {
+    paths: persistence::DataPaths,
+    pool: Pool<Postgres>,
+    tls_kek: Zeroizing<Vec<u8>>,
+    index_key: Vec<u8>,
+    metadata_key: Vec<u8>,
+    audit_key: Vec<u8>,
+}
+
+impl Maintenance {
+    async fn open(db_url: &str) -> Result<Self> {
+        let config =
+            |what: &str, e: &dyn std::fmt::Display| AppError::Config(format!("{what}: {e}"));
+        let data_dir = std::env::var("BLACKBOOK_DATA_DIR")
+            .unwrap_or_else(|_| "/opt/blackbook/data".to_string());
+        let paths = persistence::DataPaths::under(&data_dir);
+        // Loading would create a master key on an empty volume: never here.
+        if !paths.master_key.exists() {
+            return Err(AppError::Config(format!(
+                "no master key in {data_dir}: run this where the server runs"
+            )));
+        }
+        let provider =
+            persistence::DekProvider::from_env().map_err(|e| config("master key", &e))?;
+        let dek = persistence::resolve_dek(&paths, &provider).map_err(|e| config("DEK", &e))?;
+        let (keys, _) =
+            persistence::load_or_init_master(&paths, &dek).map_err(|e| config("master", &e))?;
+        Ok(Self {
+            tls_kek: keys
+                .tls_key_seal_kek()
+                .map_err(|e| config("TLS key-seal key", &e))?,
+            index_key: keys.index.handle().map_err(|e| config("index key", &e))?,
+            metadata_key: keys
+                .index
+                .handle_with_info(b"metadata-enc/v1")
+                .map_err(|e| config("metadata key", &e))?,
+            audit_key: keys.hmac.handle().map_err(|e| config("audit key", &e))?,
+            pool: PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect(db_url)
+                .await?,
+            paths,
+        })
+    }
+
+    /// Record what the operator did. There's no client to name.
+    async fn audit(&self, action: &str, resource: &str, message: &str) {
+        auth::audit(
+            &self.pool,
+            &self.audit_key,
+            &self.metadata_key,
+            None,
+            action,
+            Some(resource),
+            auth::AuditStatus::Ok,
+            Some(message),
+        )
+        .await;
+    }
+}
+
 /// `bbk mfa-recover`: clear a client's MFA straight in the database, on the
 /// server. It takes the master key provider and the database credentials, so
 /// whoever can run it already controls the server.
 async fn cmd_mfa_recover(db_url: &str, name: &str) -> Result<()> {
-    let config = |what: &str, e: &dyn std::fmt::Display| AppError::Config(format!("{what}: {e}"));
-    let data_dir =
-        std::env::var("BLACKBOOK_DATA_DIR").unwrap_or_else(|_| "/opt/blackbook/data".to_string());
-    let paths = persistence::DataPaths::under(&data_dir);
-    // Loading would create a master key on an empty volume: never here.
-    if !paths.master_key.exists() {
-        return Err(AppError::Config(format!(
-            "no master key in {data_dir}: run this where the server runs"
-        )));
-    }
-    let provider = persistence::DekProvider::from_env().map_err(|e| config("master key", &e))?;
-    let dek = persistence::resolve_dek(&paths, &provider).map_err(|e| config("DEK", &e))?;
-    let (keys, _) =
-        persistence::load_or_init_master(&paths, &dek).map_err(|e| config("master", &e))?;
-    let index = keys.index.handle().map_err(|e| config("index key", &e))?;
-    let metadata = keys
-        .index
-        .handle_with_info(b"metadata-enc/v1")
-        .map_err(|e| config("metadata key", &e))?;
-    let audit_key = keys.hmac.handle().map_err(|e| config("audit key", &e))?;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(db_url)
-        .await?;
+    let m = Maintenance::open(db_url).await?;
     let id: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
     )
-    .bind(server::client_name_id_hex(&index, name))
-    .fetch_optional(&pool)
+    .bind(server::client_name_id_hex(&m.index_key, name))
+    .fetch_optional(&m.pool)
     .await?;
     let Some((id,)) = id else {
         return Err(AppError::Config(format!("no active client named '{name}'")));
     };
-    let had = auth::reset_totp(&pool, &id)
+    let had = auth::reset_totp(&m.pool, &id)
         .await
-        .map_err(|e| config("reset", &e))?;
-    auth::audit(
-        &pool,
-        &audit_key,
-        &metadata,
-        None,
-        "mfa.recover",
-        Some(name),
-        auth::AuditStatus::Ok,
-        Some("cleared on the server by its operator"),
-    )
-    .await;
+        .map_err(|e| AppError::Config(format!("reset: {e}")))?;
+    m.audit("mfa.recover", name, "cleared on the server by its operator")
+        .await;
     println!(
         "{} '{name}' can set up a new authenticator now: `bbk mfa enroll`.",
         if had == Some(true) {
             "Cleared the authenticator."
         } else {
             "There was no verified authenticator to clear."
+        }
+    );
+    Ok(())
+}
+
+/// `bbk rotate-ca`: a new CA, and a bundle from it for the admin `name`, on
+/// stdout. Everything else it says goes to stderr.
+async fn cmd_rotate_ca(db_url: &str, name: &str, yes: bool) -> Result<()> {
+    use std::io::{IsTerminal as _, Write as _};
+    let public_url = std::env::var("BLACKBOOK_PUBLIC_URL")
+        .unwrap_or_else(|_| "https://127.0.0.1:8443".to_string());
+    if let Some(why) = client::server_url_problem(&public_url) {
+        return Err(AppError::Config(format!("BLACKBOOK_PUBLIC_URL: {why}")));
+    }
+    let m = Maintenance::open(db_url).await?;
+    if !m.paths.ca_cert.exists() {
+        return Err(AppError::Config(
+            "there's no CA here yet: the server makes one when it first starts".into(),
+        ));
+    }
+    // Looked at before anything changes: without an admin, nobody could issue
+    // the others their bundles.
+    let clients: Vec<(String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT name_id, name_enc, role FROM blackbook_clients WHERE revoked_at IS NULL
+         ORDER BY created_at",
+    )
+    .fetch_all(&m.pool)
+    .await?;
+    let name_id = server::client_name_id_hex(&m.index_key, name);
+    if !clients
+        .iter()
+        .any(|(id, _, role)| *id == name_id && role == "admin")
+    {
+        return Err(AppError::Config(format!(
+            "there's no active admin named '{name}': name one with --admin. Nothing was changed."
+        )));
+    }
+    let others: Vec<String> = clients
+        .iter()
+        .filter(|(id, _, _)| *id != name_id)
+        .filter_map(|(_, n, _)| server::dec_str(&m.metadata_key, n).ok())
+        .collect();
+    eprintln!(
+        "This replaces the server's CA. Every client's certificate stops working once the \
+         server restarts, and each of them needs a new bundle: '{name}' gets one now, the \
+         {} other(s) from '{name}'.",
+        others.len()
+    );
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(AppError::Config(
+                "nothing was changed: pass --yes, as there's no terminal to ask on".into(),
+            ));
+        }
+        eprint!("Type `replace` to go on: ");
+        std::io::stderr().flush()?;
+        if read_stdin_line() != "replace" {
+            eprintln!("Nothing was changed.");
+            return Ok(());
+        }
+    }
+
+    let ca = persistence::replace_ca(&m.paths, &m.tls_kek)
+        .map_err(|e| AppError::Config(format!("replacing the CA: {e}")))?;
+    let ca: tls::SharedCa = Arc::new(ca);
+    let again = |e: &dyn std::fmt::Display| {
+        AppError::Config(format!(
+            "the CA was replaced, but '{name}' has no new bundle yet ({e}). Run this again."
+        ))
+    };
+    let new = auth::rotate_client(&m.pool, &ca, &m.index_key, name, None)
+        .await
+        .map_err(|e| again(&e))?
+        .ok_or_else(|| again(&"no such client"))?;
+    let fingerprint = tls::ca_fingerprint(&ca.cert_pem).map_err(|e| again(&e))?;
+    m.audit(
+        "ca.rotate",
+        name,
+        &format!("replaced on the server by its operator; the new CA is {fingerprint}"),
+    )
+    .await;
+    let bundle = serde_json::json!({
+        "server": public_url,
+        "token": new.token,
+        "cert_pem": new.cert_pem,
+        "key_pem": new.key_pem,
+        "ca_pem": ca.cert_pem,
+        "name": new.name,
+        "role": new.role,
+        "expires_at": new.expires_at,
+    });
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
+    std::io::stdout().flush()?;
+
+    eprintln!("\nThe CA was replaced. Its fingerprint (SHA-256):\n  {fingerprint}\n");
+    eprintln!("The JSON on stdout is the new bundle of '{name}', and the only copy. Next:");
+    eprintln!("  1. Restart the server. Until then it goes on with the old CA.");
+    eprintln!("  2. Log in: bbk login BUNDLE --new-ca {fingerprint}");
+    eprintln!(
+        "  3. For each other client, run `bbk client rotate NAME -o FILE`, and give them the \
+         bundle and, some other way, the fingerprint. They log in as in step 2.{}",
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!("\n     Now: {}.", others.join(", "))
         }
     );
     Ok(())
@@ -5835,6 +6065,7 @@ fn sync_after(command: &Commands) -> SyncAfter {
         | Commands::Health
         | Commands::RekeyDek
         | Commands::MfaRecover { .. }
+        | Commands::RotateCa { .. }
         | Commands::Completions { .. }
         | Commands::Complete { .. }
         | Commands::Tunnel(_)
@@ -5940,6 +6171,12 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
                 .database_url
                 .ok_or_else(|| AppError::Config("DATABASE_URL not provided".into()))?;
             cmd_mfa_recover(&db_url, &name).await?;
+        }
+        Commands::RotateCa { admin, yes } => {
+            let db_url = cli
+                .database_url
+                .ok_or_else(|| AppError::Config("DATABASE_URL not provided".into()))?;
+            cmd_rotate_ca(&db_url, &admin, yes).await?;
         }
         Commands::Server { bind } => {
             // Lock the process down before any key material is loaded into RAM.
@@ -6172,8 +6409,9 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
         Commands::Login {
             bundle,
             server,
+            new_ca,
             replace,
-        } => cmd_login(bundle, server, cli.profile.clone(), replace).await?,
+        } => cmd_login(bundle, server, cli.profile.clone(), new_ca, replace).await?,
         Commands::Logout => cmd_logout().await?,
         Commands::Unlock { ttl_minutes } => cmd_unlock(ttl_minutes).await?,
         Commands::Lock => cmd_lock().await?,

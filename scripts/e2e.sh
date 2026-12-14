@@ -757,6 +757,32 @@ has "it deletes the link, and not the file it points to" 'Deleted 1 link.*left: 
 refuse "afterwards bob isn't logged in" 'not logged in' bbk bob whoami
 says "and a second reset has nothing to do" 'Nothing to reset' bbk bob reset
 
+echo "== replacing the server's CA"
+rotate_ca() { compose exec -T blackbook /opt/blackbook/bin/bbk rotate-ca "$@"; }
+expect "alice seals an item under her own client master key" bbk alice put ca-ext "$SECRET" --external-key
+refuse "rotate-ca asks first, so without a terminal it needs --yes" 'nothing was changed' rotate_ca
+refuse "it won't leave the server without an admin" 'no active admin' rotate_ca --yes --admin alice
+expect "neither changed anything" bbk alice whoami
+NEWADMIN=$(rotate_ca --yes 2>"$WORK/rotate-ca.txt") || true
+CAFP=$(grep -oE '^ +[0-9a-f]{64}$' "$WORK/rotate-ca.txt" | tr -d ' ' || true)
+if [ -n "$NEWADMIN" ] && [ "${#CAFP}" -eq 64 ]; then ok "with it, it prints the admin's new bundle and the CA's fingerprint"
+else bad "with it, it prints the admin's new bundle and the CA's fingerprint" "$(cat "$WORK/rotate-ca.txt")"; fi
+expect "the server restarts with the new CA" compose restart blackbook
+expect "and is healthy" compose up -d --wait --wait-timeout 120 --no-build blackbook
+refuse "alice, pinned to the old CA, doesn't accept the server" 'invalid peer certificate' bbk alice whoami
+refuse "the new bundle alone doesn't move a profile to the new CA" 'has a different CA' \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443
+refuse "nor does it with another fingerprint" "doesn't have that fingerprint" \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443 --new-ca "$(printf '0%.0s' $(seq 64))"
+says_both "with the right one the admin is back, with the same client master key" \
+    "pinned to the server's new CA" 'Carried the existing client master key' \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443 --new-ca "$CAFP"
+fresh; NEWALICE=$(bbk admin --mfa "$CODE" client rotate alice 2>/dev/null) || true
+says "and issues alice's bundle, which moves her too" "pinned to the server's new CA" \
+    relogin alice "$NEWALICE" --server https://blackbook:8443 --new-ca "$CAFP"
+reads "her item still opens" "$SECRET" bbk alice get ca-ext
+says "the replacement is in the audit log" 'ca\.rotate' bbk admin audit
+
 echo "== audit entries deleted by the database's superuser"
 expect "the superuser deletes the newest entries behind the trigger's back" db "BEGIN;
     ALTER TABLE blackbook_audit DISABLE TRIGGER ALL;
