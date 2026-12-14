@@ -7,7 +7,7 @@
 # Stage 1: build. The Rust version matches rust-toolchain.toml (CI checks), and
 # the builder and runtime are both Debian trixie, so the binary links against
 # the glibc the runtime has.
-FROM rust:1.100.1-trixie@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539 AS builder
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 
 # A failure anywhere in a pipeline fails the step.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
