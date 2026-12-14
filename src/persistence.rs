@@ -542,8 +542,11 @@ pub fn load_or_init_master(paths: &DataPaths, dek: &[u8; DEK_LEN]) -> Result<(Bl
 /// `ca.key` from an older version is sealed on the way through (see
 /// [`load_sealed_key`]). Fails closed rather than replace a CA the clients
 /// already trust: `ca.crt` without a usable key, a key without `ca.crt`, or a
-/// pair that doesn't match, are all errors.
+/// pair that doesn't match, are all errors. Only [`replace_ca`] replaces it.
 pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
+    if finish_ca_replacement(paths)? {
+        log::warn!("finished replacing the CA, which had been interrupted");
+    }
     let staged = staged_cert_path(&paths.ca_cert);
     let key = load_sealed_key(&paths.ca_key, kek)?;
     // A generation interrupted after the key was stored: finish it (the pair
@@ -589,6 +592,77 @@ pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
     }
 }
 
+/// What [`replace_ca`] leaves at `ca.replacing` while the new CA's files, all
+/// written by then, take the old ones' places.
+fn ca_replacing_marker(paths: &DataPaths) -> PathBuf {
+    paths.dir.join("ca.replacing")
+}
+
+/// Where a replacement for `path` waits for the marker.
+fn next_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".next");
+    PathBuf::from(p)
+}
+
+/// Generate a new CA and put it in the old one's place, for when the old key
+/// may be known to someone. Every certificate the old CA signed is worthless
+/// with it: the server issues itself a new one when it next starts, and every
+/// client needs a new bundle.
+///
+/// The new files are written beside the old ones first, then a marker, and
+/// only then do they take their places. Interrupted before the marker, nothing
+/// has changed; after it, the next start finishes the job.
+pub fn replace_ca(paths: &DataPaths, kek: &[u8]) -> Result<Ca> {
+    finish_ca_replacement(paths)?;
+    let ca = Ca::generate()?;
+    let name = key_file_name(&paths.ca_key)?;
+    let sealed = next_path(&sealed_key_path(&paths.ca_key));
+    let blob = seal_key_pem(ca.key_pem.as_bytes(), kek, name)?;
+    write_atomic(&sealed, &blob, 0o600)?;
+    let cert = next_path(&paths.ca_cert);
+    write_atomic(&cert, ca.cert_pem.as_bytes(), 0o644)?;
+    // What was written is what will be loaded.
+    let key = unseal_key_pem(&fs::read(&sealed)?, kek, name)?;
+    check_ca_pair(&fs::read_to_string(&cert)?, &key)?;
+    write_atomic(&ca_replacing_marker(paths), b"", 0o600)?;
+    finish_ca_replacement(paths)?;
+    Ok(ca)
+}
+
+/// Finish a [`replace_ca`] that got as far as its marker, or clear away one
+/// that didn't. Returns whether there was one to finish.
+fn finish_ca_replacement(paths: &DataPaths) -> Result<bool> {
+    let marker = ca_replacing_marker(paths);
+    let sealed = sealed_key_path(&paths.ca_key);
+    let moves = [
+        (next_path(&sealed), sealed),
+        (next_path(&paths.ca_cert), paths.ca_cert.clone()),
+    ];
+    if !marker.exists() {
+        for (next, _) in &moves {
+            remove_if_exists(next)?;
+        }
+        return Ok(false);
+    }
+    // Each step may have been done already.
+    retire_plaintext(&paths.ca_key)?;
+    for (next, to) in &moves {
+        if next.exists() {
+            fs::rename(next, to)?;
+        }
+    }
+    // The old CA signed the server's certificate. With all of its files gone,
+    // the tombstone included, the next start issues a new one.
+    remove_if_exists(&paths.server_cert)?;
+    secure_delete_if_exists(&sealed_key_path(&paths.server_key))?;
+    secure_delete_if_exists(&paths.server_key)?;
+    sync_parent(&marker);
+    remove_if_exists(&marker)?;
+    sync_parent(&marker);
+    Ok(true)
+}
+
 /// Where a newly generated certificate waits until its key is stored.
 fn staged_cert_path(cert: &Path) -> PathBuf {
     let mut p = cert.as_os_str().to_owned();
@@ -598,7 +672,8 @@ fn staged_cert_path(cert: &Path) -> PathBuf {
 
 /// Load the server certificate and its private key if both are present and
 /// match (the key's certificate, signed by `ca`), otherwise issue a new pair
-/// from the CA: clients pin the CA, not the server certificate. Returns the
+/// from the CA: clients pin the CA, not the server certificate. A pair with
+/// less than [`tls::SERVER_RENEW_DAYS`] left is replaced too. Returns the
 /// certificate's PEM, the key's PEM (held only in memory), and whether the
 /// pair was just issued. The key rests sealed under `kek`, like the CA's.
 pub fn load_or_init_server_cert(
@@ -611,7 +686,10 @@ pub fn load_or_init_server_cert(
     if let (true, Some(key_pem)) = (paths.server_cert.exists(), key) {
         let cert_pem = fs::read_to_string(&paths.server_cert)?;
         check_server_pair(&cert_pem, &key_pem, &ca.cert_pem)?;
-        return Ok((cert_pem, key_pem, false));
+        if !expires_within(&cert_pem, tls::SERVER_RENEW_DAYS)? {
+            return Ok((cert_pem, key_pem, false));
+        }
+        log::info!("the server certificate is past half its life: issuing a new one");
     }
     let bundle = tls::issue_server_cert(ca, sans)?;
     let key_pem = Zeroizing::new(bundle.key_pem.into_bytes());
@@ -964,6 +1042,18 @@ fn check_server_pair(cert_pem: &str, key_pem: &[u8], ca_cert_pem: &str) -> Resul
         return Err(fail("server.crt is not signed by this CA"));
     }
     Ok(())
+}
+
+/// Whether the certificate expires within `days` from now.
+fn expires_within(cert_pem: &str, days: i64) -> Result<bool> {
+    let unreadable = |e: openssl::error::ErrorStack| PersistenceError::Corrupt {
+        what: "server certificate",
+        detail: format!("its expiry can't be read: {e}"),
+    };
+    let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes()).map_err(unreadable)?;
+    let then = openssl::asn1::Asn1Time::days_from_now(u32::try_from(days).unwrap_or(0))
+        .map_err(unreadable)?;
+    Ok(cert.not_after() < then)
 }
 
 /// Replace `path` atomically and durably with `contents`, through `path.tmp`.
@@ -1707,6 +1797,126 @@ mod tests {
             fs::read_to_string(&paths.server_cert).unwrap(),
             server.cert_pem
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The files of a volume that has a CA and a server certificate.
+    fn pki_volume(tag: &str, kek: &[u8]) -> (PathBuf, DataPaths, Ca, String) {
+        let dir = unique_dir(tag);
+        let paths = DataPaths::under(&dir);
+        let (ca, _) = load_or_init_ca(&paths, kek).unwrap();
+        let sans = ["localhost".to_string()];
+        let (cert, _, _) = load_or_init_server_cert(&paths, &ca, &sans, kek).unwrap();
+        (dir, paths, ca, cert)
+    }
+
+    #[test]
+    fn a_replaced_ca_loads_and_the_server_gets_a_certificate_from_it() {
+        let kek = test_kek();
+        let (dir, paths, old, old_cert) = pki_volume("ca-replace", &kek);
+        let new = replace_ca(&paths, &kek).unwrap();
+        assert_ne!(new.cert_pem, old.cert_pem);
+        let (loaded, generated) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(!generated);
+        assert_eq!(
+            (&loaded.cert_pem, &loaded.key_pem),
+            (&new.cert_pem, &new.key_pem)
+        );
+        let sans = ["localhost".to_string()];
+        let (cert, _, issued) = load_or_init_server_cert(&paths, &loaded, &sans, &kek).unwrap();
+        assert!(issued && cert != old_cert);
+        assert!(is_tombstone(&paths.ca_key) && is_tombstone(&paths.server_key));
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("next") || n.contains("replacing") || n.contains("tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_ca_replacement_is_undone_or_finished() {
+        let kek = test_kek();
+        let sans = ["localhost".to_string()];
+        // Before the marker: the old CA is still the one, and the new files go.
+        let (dir, paths, old, old_cert) = pki_volume("ca-before", &kek);
+        let sealed = sealed_key_path(&paths.ca_key);
+        fs::write(next_path(&sealed), b"half").unwrap();
+        fs::write(next_path(&paths.ca_cert), b"half").unwrap();
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        assert_eq!(ca.cert_pem, old.cert_pem);
+        assert!(!next_path(&sealed).exists() && !next_path(&paths.ca_cert).exists());
+        let (cert, _, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert!(!issued && cert == old_cert);
+        let _ = fs::remove_dir_all(&dir);
+
+        // After it, stopped at each later step: the next start has the new CA.
+        for step in 0..4 {
+            let (dir, paths, _, _) = pki_volume("ca-after", &kek);
+            let sealed = sealed_key_path(&paths.ca_key);
+            let new = Ca::generate().unwrap();
+            let blob = seal_key_pem(new.key_pem.as_bytes(), &kek, "ca.key").unwrap();
+            fs::write(next_path(&sealed), blob).unwrap();
+            fs::write(next_path(&paths.ca_cert), &new.cert_pem).unwrap();
+            fs::write(ca_replacing_marker(&paths), b"").unwrap();
+            if step > 0 {
+                fs::rename(next_path(&sealed), &sealed).unwrap();
+            }
+            if step > 1 {
+                fs::rename(next_path(&paths.ca_cert), &paths.ca_cert).unwrap();
+            }
+            if step > 2 {
+                fs::remove_file(&paths.server_cert).unwrap();
+            }
+            let (ca, generated) = load_or_init_ca(&paths, &kek).unwrap();
+            assert!(!generated, "step {step}");
+            assert_eq!(ca.cert_pem, new.cert_pem, "step {step}");
+            assert!(!ca_replacing_marker(&paths).exists());
+            let (_, _, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+            assert!(issued, "step {step}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// On a volume from 0.4.1 whose keys were never sealed, the old CA's
+    /// plaintext key goes as well.
+    #[test]
+    fn replacing_a_ca_whose_key_is_in_plaintext_retires_it() {
+        let kek = test_kek();
+        let dir = unique_dir("ca-plain");
+        let paths = DataPaths::under(&dir);
+        let old = Ca::generate().unwrap();
+        fs::write(&paths.ca_cert, &old.cert_pem).unwrap();
+        fs::write(&paths.ca_key, &old.key_pem).unwrap();
+        let new = replace_ca(&paths, &kek).unwrap();
+        assert!(is_tombstone(&paths.ca_key));
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        assert_eq!(ca.cert_pem, new.cert_pem);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_certificate_past_half_its_life_is_renewed() {
+        let ca = Ca::generate().unwrap();
+        let cert = |days| tls::issue_client_cert(&ca, "x", days).unwrap().cert_pem;
+        assert!(!expires_within(&cert(365), tls::SERVER_RENEW_DAYS).unwrap());
+        assert!(expires_within(&cert(181), tls::SERVER_RENEW_DAYS).unwrap());
+        assert!(expires_within(&cert(0), tls::SERVER_RENEW_DAYS).unwrap());
+
+        let kek = test_kek();
+        let (dir, paths, ca, fresh) = pki_volume("server-renew", &kek);
+        let sans = ["localhost".to_string()];
+        let load = || load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert_eq!((load().0, load().2), (fresh, false));
+        // One with a month left, in its place.
+        let old = tls::issue_client_cert(&ca, "localhost", 30).unwrap();
+        store_sealed_key(&paths.server_key, &kek, old.key_pem.as_bytes()).unwrap();
+        fs::write(&paths.server_cert, &old.cert_pem).unwrap();
+        let (renewed, key, issued) = load();
+        assert!(issued && renewed != old.cert_pem);
+        check_server_pair(&renewed, &key, &ca.cert_pem).unwrap();
+        assert!(!load().2, "and once is enough");
         let _ = fs::remove_dir_all(&dir);
     }
 

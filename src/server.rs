@@ -6388,6 +6388,18 @@ impl AuditCheck {
     }
 }
 
+/// Why verification fails on a checkpoint that records tampering found before
+/// this server started, if it does.
+fn earlier_findings(cp: Option<&audit_integrity::HeadCheckpoint>) -> Option<String> {
+    let found = &cp?.findings;
+    (!found.is_empty()).then(|| {
+        format!(
+            "found earlier, and recorded in the head checkpoint until someone deals with it: {}",
+            found.join("; ")
+        )
+    })
+}
+
 /// Check the whole audit log, reporting the first problem found:
 ///
 /// 1. The head checkpoint file authenticates and hasn't gone backwards.
@@ -6397,9 +6409,10 @@ impl AuditCheck {
 /// 4. The database still holds the checkpointed head row, with its hash, and
 ///    no fewer rows before it than the checkpoint recorded.
 ///
-/// Before those, it fails on anything found while the server ran: a trigger,
-/// rule or row-level security on the audit tables besides the guard, or a row
-/// this server wrote that has since vanished (`audit_integrity::findings`).
+/// Before those, it fails on anything found while a server ran, this one or
+/// (from the checkpoint) an earlier one: a trigger, rule or row-level security
+/// on the audit tables besides the guard, or a row the server wrote that has
+/// since vanished (`audit_integrity::findings`).
 /// Gaps in the id sequence are reported, not failed on.
 ///
 /// The caller holds the head lock, so the checkpoint can't move meanwhile.
@@ -6413,7 +6426,9 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         gaps: Vec::new(),
     };
     audit_integrity::confirm_written(&state.db, key).await;
-    audit_integrity::inspect_guard(&state.db).await;
+    if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+        return Ok(out.fail(None, e));
+    }
     let findings = audit_integrity::findings();
     if !findings.is_empty() {
         return Ok(out.fail(None, findings.join("; ")));
@@ -6423,6 +6438,9 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         Ok(c) => c,
         Err(e) => return Ok(out.fail(None, e)),
     };
+    if let Some(why) = earlier_findings(out.checkpoint.as_ref()) {
+        return Ok(out.fail(None, why));
+    }
     // After reading the checkpoint, so the snapshot is never older than it.
     let (anchor, rows) = audit_snapshot(&state.db)
         .await
@@ -6566,6 +6584,7 @@ pub async fn verify_audit(
         }
         Some((_, why)) => {
             log::error!("AUDIT LOG TAMPERING DETECTED by audit --verify: {why}");
+            audit_integrity::persist_findings(&state.audit_hmac_key, &path, &mut head).await;
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -6669,8 +6688,9 @@ pub async fn audit_anchor_accept(
 
 /// At startup: write the first head checkpoint if there is none (MAC'ing any
 /// anchors from before anchors carried a MAC, if their archives prove them),
-/// check an existing one against the database, then move it forward every
-/// [`audit_integrity::CHECKPOINT_INTERVAL`] while rows are being added.
+/// check an existing one against the database, then move it forward
+/// [`audit_integrity::CHECKPOINT_DELAY`] after rows are added, and check the
+/// log every [`audit_integrity::CHECK_INTERVAL`] whether or not any were.
 /// Problems are logged loudly, never fatal: the server starts anyway, and
 /// `audit --verify` reports them.
 pub async fn start_audit_head_checkpoint(state: &AppState) {
@@ -6688,21 +6708,38 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
             );
             authenticate_legacy_anchors(state).await;
         }
-        audit_integrity::inspect_guard(&state.db).await;
+        if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+            log::warn!("audit: {e}");
+        }
         let _ = audit_integrity::advance_head(&state.db, &key, &path, &mut head).await;
+        if let Some(why) = earlier_findings(head.pinned()) {
+            log::error!("AUDIT LOG TAMPERING DETECTED: {why}");
+        }
     }
     let db = state.db.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(audit_integrity::CHECKPOINT_INTERVAL);
+        let mut tick = tokio::time::interval(audit_integrity::CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await; // completes at once; the checkpoint was just written
         let mut last_seen: Option<Option<i64>> = None;
+        let mut delay = audit_integrity::CHECKPOINT_DELAY;
         loop {
-            tick.tick().await;
             // Every interval, whether or not rows were added: a trigger that
             // deletes each new row leaves max(id) where it was.
+            let inspect = tokio::select! {
+                _ = tick.tick() => true,
+                () = audit_integrity::row_written() => {
+                    tokio::time::sleep(delay).await;
+                    false
+                }
+            };
+            let started = std::time::Instant::now();
             audit_integrity::confirm_written(&db, &key).await;
-            audit_integrity::inspect_guard(&db).await;
+            if inspect {
+                if let Err(e) = audit_integrity::inspect_guard(&db).await {
+                    log::warn!("audit: {e}");
+                }
+            }
             let newest: Option<i64> =
                 match sqlx::query_scalar("SELECT max(id) FROM blackbook_audit")
                     .fetch_one(&db)
@@ -6717,18 +6754,45 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
             // Only when rows were added (or removed) since the last step that
             // succeeded. A failed step (tampering found) runs, and logs, again
             // every interval until someone deals with it.
+            let mut head = audit_integrity::lock_head(&path).await;
             if last_seen == Some(newest) {
+                audit_integrity::persist_findings(&key, &path, &mut head).await;
                 continue;
             }
-            let mut head = audit_integrity::lock_head(&path).await;
             if audit_integrity::advance_head(&db, &key, &path, &mut head)
                 .await
                 .is_ok()
             {
                 last_seen = Some(newest);
             }
+            delay = audit_integrity::checkpoint_delay(started.elapsed());
         }
     });
+}
+
+/// When the server has stopped serving: check the rows it wrote last, and
+/// move the head checkpoint up to them, so that nothing is left for the next
+/// start to take on trust.
+async fn finish_audit_head(state: &AppState) {
+    let key = state.audit_hmac_key.as_slice();
+    let path = audit_head_path(state);
+    let last = async {
+        audit_integrity::confirm_written(&state.db, key).await;
+        let mut head = audit_integrity::lock_head(&path).await;
+        if audit_integrity::advance_head(&state.db, key, &path, &mut head)
+            .await
+            .is_err()
+        {
+            audit_integrity::persist_findings(key, &path, &mut head).await;
+        }
+    };
+    // Whoever stopped the server kills it if it takes too long.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), last)
+        .await
+        .is_err()
+    {
+        log::warn!("audit: no final head checkpoint: the database didn't answer in time");
+    }
 }
 
 /// MAC the archive anchors written before anchors carried one, oldest first,
@@ -6926,9 +6990,12 @@ pub async fn audit_archive_create(
             .json(serde_json::json!({"error": format!("refusing to archive: {why}")}))
     };
     audit_integrity::confirm_written(&state.db, key).await;
-    audit_integrity::inspect_guard(&state.db).await;
+    if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+        return Ok(refuse(e));
+    }
     let findings = audit_integrity::findings();
     if !findings.is_empty() {
+        audit_integrity::persist_findings(key, &head_path, &mut head).await;
         return Ok(refuse(findings.join("; ")));
     }
     let file = audit_integrity::read_checkpoint(key, &head_path).await;
@@ -6936,6 +7003,9 @@ pub async fn audit_archive_create(
         Ok(c) => c,
         Err(e) => return Ok(refuse(e)),
     };
+    if let Some(why) = earlier_findings(checkpoint.as_ref()) {
+        return Ok(refuse(why));
+    }
     let (anchor, rows) = audit_snapshot(&state.db)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
@@ -7120,6 +7190,22 @@ async fn prune_audit_rows(
     mac: &str,
 ) -> std::result::Result<u64, String> {
     let e = |e: sqlx::Error| format!("database: {e}");
+    if !audit_integrity::app_owns_tables(db).await.map_err(e)? {
+        // This role may not delete; the owner's function does, with the same
+        // checks as below (scripts/02-blackbook-audit-owner.sh).
+        let deleted: i64 =
+            sqlx::query_scalar("SELECT blackbook_audit_prune($1, $2, $3, $4, $5, $6)")
+                .bind(anchor_id)
+                .bind(last_id)
+                .bind(i64::try_from(expected).map_err(|e| e.to_string())?)
+                .bind(final_row_hash)
+                .bind(archive_file)
+                .bind(mac)
+                .fetch_one(db)
+                .await
+                .map_err(e)?;
+        return Ok(deleted.unsigned_abs());
+    }
     let mut tx = db.begin().await.map_err(e)?;
     // One prune at a time, across every server on this database.
     sqlx::query("SELECT pg_advisory_xact_lock(7919003)")
@@ -7902,6 +7988,7 @@ pub async fn run_server(
 
     // Tier 1: one shared, loose per-client network rate limiter across workers.
     let net_limiter = std::sync::Arc::new(crate::net_ratelimit::NetRateLimiter::from_env());
+    let at_the_end = state.clone();
 
     HttpServer::new(move || {
         let nl = net_limiter.clone();
@@ -8122,7 +8209,9 @@ pub async fn run_server(
     })
     .bind_openssl(bind_addr, acceptor)?
     .run()
-    .await
+    .await?;
+    finish_audit_head(&at_the_end).await;
+    Ok(())
 }
 
 #[cfg(test)]

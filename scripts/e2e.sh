@@ -110,7 +110,8 @@ echo "== stack: $IMAGE as compose project $PROJECT (port $PORT, subnet $SUBNET)"
 mkdir -p "$WORK/config" "$WORK/scripts" "$WORK/secrets"
 cp "$ROOT/docker-compose.yml" "$WORK/"
 cp "$ROOT/config/postgres.conf" "$ROOT/config/pg_hba.conf" "$WORK/config/"
-cp "$ROOT/scripts/01-blackbook-roles.sh" "$ROOT/scripts/postgres-entrypoint.sh" \
+cp "$ROOT/scripts/01-blackbook-roles.sh" "$ROOT/scripts/02-blackbook-audit-owner.sh" \
+   "$ROOT/scripts/postgres-entrypoint.sh" \
    "$ROOT/scripts/generate-postgres-certs.sh" "$WORK/scripts/"
 # The shipped pg_hba.conf admits only the compose subnet; move it to the test subnet.
 sed "s#172\.25\.0\.0/16#$SUBNET#" "$ROOT/config/pg_hba.conf" > "$WORK/config/pg_hba.conf"
@@ -487,8 +488,24 @@ expect "ca.crt stays public plaintext" \
     compose exec -T blackbook grep -q "BEGIN CERTIFICATE" /opt/blackbook/data/ca.crt
 
 echo "== audit tamper evidence"
-# Only the CLI: whether tampering through Postgres is caught is for the unit
-# tests of the checks; here the legitimate paths must still work end to end.
+# The legitimate paths first. Tampering that has to be noticed comes at the
+# very end, since verification fails from then on.
+# db SQL: run it as the database's superuser. dbapp SQL: as the server's role.
+# shellcheck disable=SC2016 # expanded in the container, which has the password
+db() { compose exec -T postgres sh -c 'PGPASSWORD=$POSTGRES_PASSWORD psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qAtc "$1"' sh "$1"; }
+dbapp() { db "SET ROLE blackbook_app; $1"; }
+same "the audit tables have an owner of their own" "blackbook_audit_owner" \
+    db "SELECT DISTINCT tableowner FROM pg_tables WHERE tablename LIKE 'blackbook_audit%'"
+expect "the script that did that runs again on a database in use, as it does after an upgrade" \
+    compose exec -T postgres bash /docker-entrypoint-initdb.d/02-blackbook-audit-owner.sh
+refuse "the server's role can't delete audit entries" 'permission denied' dbapp "DELETE FROM blackbook_audit"
+refuse "or change them" 'permission denied' dbapp "UPDATE blackbook_audit SET action = 'x'"
+refuse "or truncate the log" 'permission denied' dbapp "TRUNCATE blackbook_audit"
+refuse "or switch off the append-only trigger" 'must be owner' \
+    dbapp "ALTER TABLE blackbook_audit DISABLE TRIGGER ALL"
+refuse "or prune the newest entry" 'never deletes the newest' dbapp "SELECT blackbook_audit_prune(
+    (SELECT coalesce(max(archived_through_id), 0) FROM blackbook_audit_anchors),
+    (SELECT max(id) FROM blackbook_audit), 1, 'x', 'x', 'x')"
 says "audit --verify checks the head checkpoint the server wrote at startup" \
     'audit chain OK .*checkpointed head \(row id [0-9]+\) is intact' bbk admin audit --verify
 out=$(bbk admin audit --archive --keep-last 3 --prune 2>&1) || true
@@ -569,7 +586,10 @@ expect "a command that asks for the passphrase caches no key" bbk_sh alice \
     '/opt/blackbook/bin/bbk whoami >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
 same "unlock caches it in a 0700 directory, in a 0600 file" "700 600" bbk_sh alice \
     '/opt/blackbook/bin/bbk unlock -t 5 >/dev/null && echo $(stat -c %a "$HOME/.bbk/agent" "$HOME/.bbk/agent/alice")'
-expect "an expired cached key is swept at the next start" bbk_sh alice \
+expect "the key in it is sealed, and opens the profile in the next container" bbk_sh alice \
+    'grep -q "\"sealed\"" "$HOME/.bbk/agent/alice" && ! grep -q "\"kek\"" "$HOME/.bbk/agent/alice" &&
+     env -u BLACKBOOK_PASSPHRASE BLACKBOOK_NO_PROMPT=1 /opt/blackbook/bin/bbk whoami'
+expect "a key an older bbk stored in the open is swept at the next start" bbk_sh alice \
     'printf "{\"kek\":\"AAAA\",\"expires_at\":1}" > "$HOME/.bbk/agent/alice" &&
      /opt/blackbook/bin/bbk profile ls >/dev/null && test ! -e "$HOME/.bbk/agent/alice"'
 expect "admin stores a file named like a dotfile" bbk_sh admin \
@@ -739,6 +759,42 @@ has "and what it leaves, since bbk didn't make it" "Left alone, since bbk didn't
 has "it deletes the link, and not the file it points to" 'Deleted 1 link.*left: notes.txt / elsewhere'
 refuse "afterwards bob isn't logged in" 'not logged in' bbk bob whoami
 says "and a second reset has nothing to do" 'Nothing to reset' bbk bob reset
+
+echo "== replacing the server's CA"
+rotate_ca() { compose exec -T blackbook /opt/blackbook/bin/bbk rotate-ca "$@"; }
+expect "alice seals an item under her own client master key" bbk alice put ca-ext "$SECRET" --external-key
+refuse "rotate-ca asks first, so without a terminal it needs --yes" 'nothing was changed' rotate_ca
+refuse "it won't leave the server without an admin" 'no active admin' rotate_ca --yes --admin alice
+expect "neither changed anything" bbk alice whoami
+NEWADMIN=$(rotate_ca --yes 2>"$WORK/rotate-ca.txt") || true
+CAFP=$(grep -oE '^ +[0-9a-f]{64}$' "$WORK/rotate-ca.txt" | tr -d ' ' || true)
+if [ -n "$NEWADMIN" ] && [ "${#CAFP}" -eq 64 ]; then ok "with it, it prints the admin's new bundle and the CA's fingerprint"
+else bad "with it, it prints the admin's new bundle and the CA's fingerprint" "$(cat "$WORK/rotate-ca.txt")"; fi
+expect "the server restarts with the new CA" compose restart blackbook
+expect "and is healthy" compose up -d --wait --wait-timeout 120 --no-build blackbook
+refuse "alice, pinned to the old CA, doesn't accept the server" 'invalid peer certificate' bbk alice whoami
+refuse "the new bundle alone doesn't move a profile to the new CA" 'has a different CA' \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443
+refuse "nor does it with another fingerprint" "doesn't have that fingerprint" \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443 --new-ca "$(printf '0%.0s' $(seq 64))"
+says_both "with the right one the admin is back, with the same client master key" \
+    "pinned to the server's new CA" 'Carried the existing client master key' \
+    relogin admin "$NEWADMIN" --server https://blackbook:8443 --new-ca "$CAFP"
+fresh; NEWALICE=$(bbk admin --mfa "$CODE" client rotate alice 2>/dev/null) || true
+says "and issues alice's bundle, which moves her too" "pinned to the server's new CA" \
+    relogin alice "$NEWALICE" --server https://blackbook:8443 --new-ca "$CAFP"
+reads "her item still opens" "$SECRET" bbk alice get ca-ext
+says "the replacement is in the audit log" 'ca\.rotate' bbk admin audit
+
+echo "== audit entries deleted by the database's superuser"
+expect "the superuser deletes the newest entries behind the trigger's back" db "BEGIN;
+    ALTER TABLE blackbook_audit DISABLE TRIGGER ALL;
+    DELETE FROM blackbook_audit WHERE id > (SELECT max(id) - 2 FROM blackbook_audit);
+    ALTER TABLE blackbook_audit ENABLE ALWAYS TRIGGER blackbook_audit_append_only; COMMIT"
+refuse "audit --verify notices" 'audit chain BROKEN' bbk admin audit --verify
+expect "the server restarts" compose restart blackbook
+expect "and is healthy again" compose up -d --wait blackbook
+refuse "audit --verify still fails" 'audit chain BROKEN' bbk admin audit --verify
 
 echo
 if [ "$failures" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $failures check(s) failed"; exit 1; fi

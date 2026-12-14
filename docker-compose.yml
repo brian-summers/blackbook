@@ -63,6 +63,15 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Gives the audit tables an owner of their own, so the app's role can only
+      # append to the audit log. Runs on a fresh data volume; on an older one,
+      # run it once by hand (see the script).
+      - type: bind
+        source: ./scripts/02-blackbook-audit-owner.sh
+        target: /docker-entrypoint-initdb.d/02-blackbook-audit-owner.sh
+        read_only: true
+        bind:
+          create_host_path: false
       # Root entrypoint wrapper + read-only TLS material (generate first with
       # ./scripts/generate-postgres-certs.sh).
       - type: bind
