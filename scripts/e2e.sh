@@ -491,10 +491,13 @@ echo "== audit tamper evidence"
 # The legitimate paths first. Tampering that has to be noticed comes at the
 # very end, since verification fails from then on.
 # db SQL: run it as the database's superuser. dbapp SQL: as the server's role.
-db() { compose exec -T postgres psql -U "${DB_ADMIN_USER:-blackbook_admin}" -d blackbook -v ON_ERROR_STOP=1 -qAtc "$1"; }
+# shellcheck disable=SC2016 # expanded in the container, which has the password
+db() { compose exec -T postgres sh -c 'PGPASSWORD=$POSTGRES_PASSWORD psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qAtc "$1"' sh "$1"; }
 dbapp() { db "SET ROLE blackbook_app; $1"; }
 same "the audit tables have an owner of their own" "blackbook_audit_owner" \
     db "SELECT DISTINCT tableowner FROM pg_tables WHERE tablename LIKE 'blackbook_audit%'"
+expect "the script that did that runs again on a database in use, as it does after an upgrade" \
+    compose exec -T postgres bash /docker-entrypoint-initdb.d/02-blackbook-audit-owner.sh
 refuse "the server's role can't delete audit entries" 'permission denied' dbapp "DELETE FROM blackbook_audit"
 refuse "or change them" 'permission denied' dbapp "UPDATE blackbook_audit SET action = 'x'"
 refuse "or truncate the log" 'permission denied' dbapp "TRUNCATE blackbook_audit"

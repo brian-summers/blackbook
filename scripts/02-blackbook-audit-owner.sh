@@ -29,6 +29,9 @@ set -euo pipefail
 
 APP_USER="${DB_USER:-blackbook_app}"
 BACKUP_USER="${DB_BACKUP_USER:-blackbook_backup}"
+# pg_hba.conf asks for a password on the local socket too. The container's
+# environment has it; elsewhere, psql asks, or finds it as it usually does.
+if [ -n "${POSTGRES_PASSWORD:-}" ]; then export PGPASSWORD="${PGPASSWORD:-$POSTGRES_PASSWORD}"; fi
 
 echo "[blackbook-init] giving the audit tables in '${POSTGRES_DB}' an owner of their own"
 

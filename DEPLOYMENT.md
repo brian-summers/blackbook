@@ -468,7 +468,7 @@ docker compose up -d postgres    # once, to mount the new script
 docker compose exec postgres bash /docker-entrypoint-initdb.d/02-blackbook-audit-owner.sh
 ```
 
-Without Docker, run the script as a superuser of the cluster, with `POSTGRES_USER`, `POSTGRES_DB` and `DB_USER` set. Until then the server works as before, and its role could delete entries; the checks below notice that.
+The script takes the superuser's password from `DB_ADMIN_PASSWORD`, as the container was started with it. If you changed the password in the database since, pass it: `docker compose exec -e PGPASSWORD=… postgres bash …`. Without Docker, run the script as a superuser of the cluster, with `POSTGRES_USER`, `POSTGRES_DB` and `DB_USER` set. Until then the server works as before, and its role could delete entries; the checks below notice that.
 
 **What the server watches for.** A trigger on both tables refuses `UPDATE`, `DELETE` and `TRUNCATE`, except from the prune. Whoever owns the tables, or a superuser, can drop it or add a trigger of their own that deletes chosen rows the moment they're written. So:
 

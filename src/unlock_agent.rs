@@ -25,8 +25,9 @@ const READY: &[u8; 6] = b"ready\n";
 const KEK_LEN: usize = 32;
 /// The longest either side waits for the other.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// How often the process compares the wall clock with the expiry. Timers stop
-/// while a laptop sleeps; the wall clock doesn't.
+/// How often the process compares the wall clock with the expiry (timers stop
+/// while a laptop sleeps; the wall clock doesn't), and checks that its socket
+/// is still there: without it nobody can reach the key, or tell it to stop.
 const CLOCK_CHECK: Duration = Duration::from_secs(15);
 
 fn now_secs() -> u64 {
@@ -186,12 +187,17 @@ async fn serve(
     // user's processes by other means.
     let mut hangup = signal(SignalKind::hangup()).ok();
     let mut terminate = signal(SignalKind::terminate()).ok();
-    let me = std::fs::metadata(path).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+    let own = socket_id(path);
     let mut asked_to_stop = None;
     loop {
         let left = expires_at.saturating_sub(now_secs());
         if left == 0 {
             break;
+        }
+        // Deleted (`~/.bbk` was, by hand), or another process's by now, which
+        // is then not this one's to delete.
+        if socket_id(path) != own {
+            return;
         }
         let conn = tokio::select! {
             c = listener.accept() => c,
@@ -205,8 +211,8 @@ async fn serve(
             continue;
         };
         // The socket's owner is whoever made it: this process's user.
-        let theirs = conn.peer_cred().map(|c| c.uid());
-        if !matches!((&theirs, &me), (Ok(a), Ok(b)) if a == b) || now_secs() >= expires_at {
+        let theirs = conn.peer_cred().ok().map(|c| c.uid());
+        if theirs.is_none() || theirs != own.map(|(uid, ..)| uid) || now_secs() >= expires_at {
             continue;
         }
         let mut request = [0u8; 1];
@@ -228,6 +234,13 @@ async fn serve(
     if let Some(mut conn) = asked_to_stop {
         let _ = tokio::time::timeout(PATIENCE, conn.write_all(&[STOPPED])).await;
     }
+}
+
+/// The socket file's owner, and what tells it from another at the same path.
+fn socket_id(path: &Path) -> Option<(u32, u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.uid(), m.dev(), m.ino()))
 }
 
 /// Resolves when the signal arrives; never, if it couldn't be listened for.
@@ -317,6 +330,26 @@ mod tests {
             .expect("it exits on its own")
             .unwrap();
         assert!(!socket_path(&dir, "alice").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// It looks each time it wakes: here, woken by a connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_exits_once_its_socket_is_gone() {
+        let dir = scratch_dir();
+        let task = spawn_agent(&dir, "alice", [7; 32], 600);
+        let path = socket_path(&dir, "alice");
+        let conn = off(move || {
+            let s = connect(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            s
+        })
+        .await;
+        drop(conn);
+        tokio::time::timeout(CLOCK_CHECK + Duration::from_secs(5), task)
+            .await
+            .expect("it exits")
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
