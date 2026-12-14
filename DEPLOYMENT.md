@@ -578,6 +578,28 @@ The first-run `admin-bundle.json` (a live admin login) is on the volume only unt
 
 Without the provider the server refuses to start. It can't unwrap the master key, so it can't open the CA's private key either, and there's no other copy: you'd have to start over with a new volume, a new CA, and new credentials for every client. `rekey-dek` doesn't change what a backup needs beyond that: it re-wraps the master key under a new data key, and the sealed private keys depend only on the master key.
 
+### Changing the keyfile or passphrase
+
+`bbk rekey-dek` wraps the master key under a new keyfile (`--new-keyfile PATH`) or passphrase (`--new-passphrase-file PATH`), or anew under the same one. Run it with the server's own environment, which names the current one. The server may stay up. With the keyfile from the bundled `docker-compose.yml`:
+
+```bash
+# A new keyfile beside the old one, readable by the container (uid 1000)
+openssl rand 32 > secrets/master_keyfile.new && chmod 600 secrets/master_keyfile.new
+
+docker compose run --rm --no-deps \
+  -v "$PWD/secrets/master_keyfile.new:/run/new_keyfile:ro" \
+  blackbook rekey-dek --new-keyfile /run/new_keyfile
+
+# Then swap them, before the server next starts
+mv secrets/master_keyfile secrets/master_keyfile.old
+mv secrets/master_keyfile.new secrets/master_keyfile
+docker compose up -d --force-recreate blackbook
+```
+
+- **If it's interrupted**, nothing is lost. Either nothing has changed and the old keyfile still works, or the change is made and the next start finishes it with the new one. If the server says `wrong keyfile`, try the other.
+- **Keep the old keyfile** as long as you keep backups of the data volume from before the change: only it opens them.
+- **What it doesn't do:** the master key itself stays the same, since everything on the server is sealed under it. Someone who has the old keyfile *and* a copy of the volume from before the change can still get the master key. Destroy such copies if the keyfile leaked.
+
 Restore the volume and the database together. The database records whose first-run bundle is on the volume and whether the admin has picked it up; a restored volume that still holds the bundle has it deleted at startup when the database says it was picked up, or that its credentials were revoked, rotated or have expired.
 
 ### Scaling

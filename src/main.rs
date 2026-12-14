@@ -151,12 +151,22 @@ enum Commands {
     /// Database connectivity ping (used by Docker healthcheck).
     Health,
 
-    /// Rotate the master DEK: re-wrap the master key under a freshly generated
-    /// DEK from the current provider (the master key itself is unchanged).
-    /// Server-side maintenance — needs the same BLACKBOOK_DATA_DIR and master
-    /// key provider env as the server. Safe to run while the server is up; to
-    /// adopt a *new* keyfile, generate it, run this, then restart.
-    RekeyDek,
+    /// Wrap the master key anew: under the current keyfile or passphrase, or
+    /// under a new one. The master key itself doesn't change, so an old keyfile
+    /// and an old backup of the volume still open it together.
+    ///
+    /// Server-side maintenance: run it with the server's own environment, which
+    /// names the *current* keyfile or passphrase. It's safe with the server up,
+    /// and safe to interrupt. Then put the new one in the old one's place,
+    /// before the server next starts.
+    RekeyDek {
+        /// Change to this keyfile (any length; `openssl rand 32` makes one).
+        #[arg(long, value_name = "PATH", conflicts_with = "new_passphrase_file")]
+        new_keyfile: Option<PathBuf>,
+        /// Change to the passphrase in this file (at least 16 characters).
+        #[arg(long, value_name = "PATH")]
+        new_passphrase_file: Option<PathBuf>,
+    },
 
     /// Replace the server's certificate authority, when a copy of its private
     /// key may be in the wrong hands: one from a backup of a data volume that
@@ -6063,7 +6073,7 @@ fn sync_after(command: &Commands) -> SyncAfter {
         | Commands::Web { .. }
         | Commands::Mcp { .. }
         | Commands::Health
-        | Commands::RekeyDek
+        | Commands::RekeyDek { .. }
         | Commands::MfaRecover { .. }
         | Commands::RotateCa { .. }
         | Commands::Completions { .. }
@@ -6119,19 +6129,42 @@ async fn run(cli: Cli, effective_domain: Option<String>) -> Result<()> {
             }
         }
 
-        Commands::RekeyDek => {
+        Commands::RekeyDek {
+            new_keyfile,
+            new_passphrase_file,
+        } => {
             let data_dir = std::env::var("BLACKBOOK_DATA_DIR")
                 .unwrap_or_else(|_| "/opt/blackbook/data".to_string());
             let paths = persistence::DataPaths::under(&data_dir);
             let provider = persistence::DekProvider::from_env()
                 .map_err(|e| AppError::Config(format!("master key: {e}")))?;
-            persistence::rekey_master_dek(&paths, &provider)
+            let new = match (new_keyfile, new_passphrase_file) {
+                (Some(path), _) => Some(persistence::DekProvider::Keyfile(path)),
+                (None, Some(path)) => Some(
+                    persistence::DekProvider::from_passphrase_file(&path).map_err(|e| {
+                        AppError::Config(format!("the new passphrase, {}: {e}", path.display()))
+                    })?,
+                ),
+                (None, None) => None,
+            };
+            persistence::rekey_master_dek(&paths, &provider, new.as_ref())
                 .map_err(|e| AppError::Config(format!("rekey: {e}")))?;
-            println!(
-                "✓ master DEK rotated under the '{}' provider (master key unchanged; \
-                      restart the server if you also rotated the keyfile).",
-                provider.kind()
-            );
+            match new {
+                None => println!(
+                    "✓ master key wrapped anew under the same {} (the master key itself is \
+                     unchanged).",
+                    provider.kind()
+                ),
+                Some(new) => println!(
+                    "✓ master key wrapped anew under the new {} (the master key itself is \
+                     unchanged). Now give the server the new {}, in place of the old {}: it won't \
+                     start with the old one. Keep the old one as long as you keep backups of the \
+                     data volume made before now, which only it opens.",
+                    new.kind(),
+                    new.kind(),
+                    provider.kind()
+                ),
+            }
         }
 
         Commands::Web { bind, dir } => {

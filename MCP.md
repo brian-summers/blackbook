@@ -53,7 +53,8 @@ Additional guarantees:
 - **stdout is protocol-only.** All logging goes to stderr.
 - **External (client-side-encrypted) secrets stay opaque.** `bbk_secret_get`
   returns plaintext only for server-side secrets; for `--external` secrets it
-  reports that the value is client-side encrypted rather than exposing anything.
+  reports that the value is client-side encrypted, without reading it, so an
+  agent can't use up one that's deleted when read.
 - Treat any agent with online access as able to *read the secrets that profile
   can read*. Scope the profile accordingly, and don't paste real secrets into a
   shared transcript.
