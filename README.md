@@ -329,7 +329,7 @@ bbk acl grant "@engineering" "prod-*" --read --update --domain engineering
 bbk acl grant alice "rotated-keys/*" --read --max-uses 5 --expires-at 2026-12-31T00:00:00Z
 ```
 
-Rules can be scoped to a single client or a whole group, limited to a time window (`--not-before` / `--expires-at`), and capped to a number of uses (`--max-uses`) that counts down and then stops authorizing — automatically.
+Rules can be scoped to a single client or a whole group, limited to a time window (`--not-before` / `--expires-at`), and capped to a number of uses (`--max-uses`) that counts down and then stops authorizing — automatically. A use is counted before anything is handed over, so requests sent at the same moment can't share the last one. Where a rule without limits allows the same thing, that one is used, and nothing is counted.
 
 Here's how those pieces relate:
 
@@ -356,6 +356,8 @@ flowchart LR
 <!-- --8<-- [start:protection] -->
 
 Everything above is already secure. When a particular secret deserves *more*, add a flag when you store it — the server enforces the rest. These compose freely (you can stack several on one secret), and they apply equally to secrets and files.
+
+Protections are set when an item is created, and stay with it. `--overwrite` replaces only the value, and refuses if you ask for a protection the item doesn't have: delete it and store it again to add one.
 
 **Make it un-clobberable.** Read-only is the default; make a secret *permanently* un-replaceable:
 
@@ -653,11 +655,11 @@ Three flags are **global** — valid on any subcommand, before or after it:
 | `crypto keygen -t TYPE -o PATH` / `crypto datakey -k NAME` | Make a local key file / get a data key for your own envelope encryption. |
 | `crypto random` / `derive-key` / `password-hash` / `password-verify HASH` / `fingerprint` | Secure random bytes / passphrase KDFs / Argon2id password hashes / visual fingerprints. |
 | `server [-b ADDR]` / `health` | Run the server / ping the database. |
-| `rekey-dek` | **Admin/operator.** Rotate the master data-encryption key in one command. |
+| `rekey-dek [--new-keyfile PATH \| --new-passphrase-file PATH]` | **Operator.** Wrap the master key anew, on the server itself, under the current keyfile or passphrase or a new one ([how](https://brian-summers.github.io/blackbook/deployment/#changing-the-keyfile-or-passphrase)). |
 | `rotate-ca [--admin NAME] [-y]` | **Operator.** Replace the server's certificate authority, on the server itself, if a copy of its private key may have leaked. Every client then needs a new bundle ([how](https://brian-summers.github.io/blackbook/deployment/#replacing-the-ca)). |
 | `mfa-recover NAME` | **Operator.** Clear a client's lost authenticator on the server itself, when no other admin can. |
 
-Store-time protection flags (for `put` and `file put`): `-o/--overwrite`, `-i/--no-overwrite`, `-M/--mfa-required`, `-d/--delete-on-read`, `--max-reads N`, `-r/--rotate-on-read`, `-p/--preserve-on-cleanup`, `-q/--quorum K -s/--signatories a,b,c`, and the client-side options `-e/--external-key`, `--external-passphrase P`, `-E/--external-data` (files), `--external`.
+Store-time protection flags (for `put` and `file put`): `-o/--overwrite`, `-i/--no-overwrite`, `-M/--mfa-required`, `-d/--delete-on-read`, `--max-reads N`, `-r/--rotate-on-read`, `-p/--preserve-on-cleanup`, `-q/--quorum K -s/--signatories a,b,c`, and the client-side options `-e/--external-key`, `--external-passphrase P`, `-E/--external-data` (files), `--external`. With `--overwrite`, ask only for protections the item already has.
 
 <!-- --8<-- [end:commands] -->
 
@@ -768,7 +770,7 @@ Output from a managed key is tagged with the version that made it (`bbk:v3:…`)
 | `bbkc1:` | Profile envelope: an HKDF-SHA256 subkey of your client master key → AES-256-GCM. |
 | `bbkk1:` | Raw-key envelope: standard AES-256-GCM, `nonce(12) ‖ ct ‖ tag`, openable by any AES-GCM library. |
 
-Tokens are standard compact JWTs: `EdDSA` (Ed25519, RFC 8037) or `HS256`, with `kid` set to `<key>:v<N>`. `iat`, `exp`, and `jti` are always set by the issuer and can't be overridden by caller claims. Verification accepts only the algorithm that matches the key (never `none`), and checks `exp` / `nbf` with 60 seconds of clock-skew allowance plus the audience when one is given. Ed25519 verification uses strict mode, which rejects malleable signatures and small-order keys. Password hashes are Argon2id PHC strings (64 MiB, t=3, p=1). See [`src/crypto_ops.rs`](https://github.com/brian-summers/blackbook/blob/main/src/crypto_ops.rs).
+Tokens are standard compact JWTs: `EdDSA` (Ed25519, RFC 8037) or `HS256`, with `kid` set to `<key>:v<N>`. `iat`, `exp`, and `jti` are always set by the issuer and can't be overridden by caller claims. Verification accepts only the algorithm that matches the key (never `none`), and checks `exp` / `nbf` with 60 seconds of clock-skew allowance plus the audience when one is given. A token without `exp` is refused. So that a right to sign isn't a way around the issuer's rules, a managed key's `sign` and `hmac` refuse the input of a token's signature. Ed25519 verification uses strict mode, which rejects malleable signatures and small-order keys. Password hashes are Argon2id PHC strings (64 MiB, t=3, p=1). See [`src/crypto_ops.rs`](https://github.com/brian-summers/blackbook/blob/main/src/crypto_ops.rs).
 
 ### Architecture and data model
 

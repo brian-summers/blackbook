@@ -147,6 +147,18 @@ These are fixed on `main` and in the first release after 0.5.1.
 | BB-09 | High | **An unlocked profile's key was still in a plain file** on Windows, on macOS, in the Docker wrapper's volume and on Linux without a private `$XDG_RUNTIME_DIR`. It stayed there past its expiry until `bbk` next ran, so a backup or a stolen disk could hold it. It's now kept in memory, or sealed ([details](https://brian-summers.github.io/blackbook/security/architecture/)). `bbk` deletes what older versions left when it next starts, but a backup of `~/.bbk` made with one may hold a key. If such a backup may have leaked, treat the profile in it as exposed: have an admin run `client rotate` for it, then log in with `--replace` and store its `--external` items again. |
 | BB-10 | High | **The CA's private key couldn't be replaced.** 0.5.0 sealed it on the data volume, but backups of the volume made with 0.4.1 or older still hold it in plaintext, and whoever has it can pose as the server to every client. `bbk rotate-ca` now replaces it. **If such a backup may have leaked, [run it](https://brian-summers.github.io/blackbook/deployment/#replacing-the-ca).** |
 
+These are lower-severity findings of the same review, in 0.5.1 and every
+earlier release:
+
+| ID | Severity | What was wrong |
+|---|---|---|
+| BB-12 | Medium | **Limits on uses could be exceeded by racing.** Requests sent at the same moment each passed a rule's `--max-uses` or `--rate`, or an advance approval's `--max-uses`, before any was counted. A limit below 1 was accepted, and limited nothing. |
+| BB-14 | Medium | **Overwriting an item silently ignored the protections asked for.** `put --overwrite --mfa-required` (or `--quorum`, or any other) reported success and left the item as unprotected as it was. Check items you meant to protect that way: `bbk ls` shows what each one has. |
+| BB-21 | Medium | **A reader without the key could use up a one-time external item.** Through `bbk mcp`, or an old `bbk`, such a read counted, and deleted a `--delete-on-read` item, though it got only an envelope it couldn't open. |
+| BB-22 | Medium | **The right to sign was the right to issue any token.** A managed key's `sign` and `hmac` signed the input of a JSON Web Token like anything else, with claims and a lifetime of the caller's choosing, and verification accepted tokens that never expire. |
+| BB-25 | Medium | **`rekey-dek` could lose the master key, and couldn't change the keyfile.** Interrupted between its two writes, it left a volume nothing opens. And it only ever re-wrapped under the current keyfile or passphrase. |
+| BB-32 | Low | **Refused uploads left their data on disk,** which could fill it. |
+
 ## Logs from older servers
 
 A Blackbook server older than 0.5.0 logged every request line in full,

@@ -28,12 +28,12 @@ use serde_json::{json, Map, Value};
 use sqlx::types::Json as SqlxJson;
 use zeroize::Zeroizing;
 
-use crate::auth::{self, acl_check, acl_record_use, audit, AuditStatus, AuthenticatedClient};
+use crate::auth::{self, acl_check, audit, AuditStatus, AuthenticatedClient};
 use crate::blackbook_core::{aead_open_aad, aead_seal_aad, AclAction, Id};
 use crate::crypto_ops::{self, HashAlg, KeyType, TokenSigner, TokenVerifier};
 use crate::server::{
-    dec_str, enc_str, err, hmac_id, mfa_check, mfa_denied, resolve_and_gate_domain, AppState,
-    DomainQuery,
+    claim_use, dec_str, enc_str, err, hmac_id, mfa_check, mfa_denied, resolve_and_gate_domain,
+    AppState, DomainQuery,
 };
 
 const MAX_KEY_NAME_LEN: usize = 200;
@@ -155,6 +155,16 @@ fn internal(e: impl std::fmt::Display) -> HttpResponse {
     err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
 }
 
+/// The refusal to sign a token's bytes as if they were any others: `/token`
+/// signs tokens, and decides when they expire.
+fn token_input() -> HttpResponse {
+    bad_request(
+        "token_input",
+        "this is the input of a JSON Web Token's signature. Issue tokens with the token \
+         operation (`bbk crypto token issue`), which sets when they expire",
+    )
+}
+
 fn bad_request(code: &str, msg: impl Into<String>) -> HttpResponse {
     err(StatusCode::BAD_REQUEST, code, msg)
 }
@@ -264,8 +274,43 @@ async fn find_key(
     }))
 }
 
-/// Domain membership → key lookup → ACL. Returns the key and the ACL decision
-/// (to record the grant's use once the operation succeeds).
+/// What allows an operation on a key: the rule found, and what it was found
+/// for. One use of the rule is claimed before the operation is done.
+struct Permit {
+    domain_id: String,
+    action: AclAction,
+    decision: auth::AclDecision,
+}
+
+impl Permit {
+    /// See [`claim_use`].
+    async fn claim(
+        self,
+        state: &AppState,
+        client: &AuthenticatedClient,
+        name: &str,
+        audit_action: &str,
+    ) -> std::result::Result<(), HttpResponse> {
+        match claim_use(
+            state,
+            client,
+            &self.domain_id,
+            name,
+            self.action,
+            audit_action,
+            self.decision,
+        )
+        .await
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
+            Err(e) => Err(internal(e)),
+        }
+    }
+}
+
+/// Domain membership → key lookup → ACL. Returns the key and the [`Permit`]
+/// for the operation.
 async fn gate(
     state: &AppState,
     client: &AuthenticatedClient,
@@ -273,7 +318,7 @@ async fn gate(
     name: &str,
     action: AclAction,
     audit_action: &str,
-) -> std::result::Result<(KeyRow, auth::AclDecision), HttpResponse> {
+) -> std::result::Result<(KeyRow, Permit), HttpResponse> {
     let (domain_id, domain_name) = resolve_and_gate_domain(state, client, q).await?;
     let Some(key) = find_key(state, &domain_id, name).await? else {
         audit_key(
@@ -312,7 +357,14 @@ async fn gate(
             ),
         ));
     }
-    Ok((key, decision))
+    Ok((
+        key,
+        Permit {
+            domain_id,
+            action,
+            decision,
+        },
+    ))
 }
 
 fn require_type(
@@ -571,6 +623,15 @@ pub async fn create_key(
         ));
     }
 
+    let permit = Permit {
+        domain_id: domain_id.clone(),
+        action: AclAction::Create,
+        decision,
+    };
+    if let Err(r) = permit.claim(&state, &client, &req.name, "key.create").await {
+        return Ok(r);
+    }
+
     let id = Id::new(32).to_hex();
     let name_enc = enc_str(&state.metadata_enc_key, &req.name)
         .map_err(actix_web::error::ErrorInternalServerError)?;
@@ -620,7 +681,6 @@ pub async fn create_key(
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
 
-    acl_record_use(&state.db, &decision).await;
     audit_key(
         &state,
         &client,
@@ -726,16 +786,17 @@ pub async fn show_key(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) = match gate(&state, &client, &q, &name, AclAction::Read, "key.read").await
-    {
+    let (key, permit) = match gate(&state, &client, &q, &name, AclAction::Read, "key.read").await {
         Ok(x) => x,
         Err(r) => return Ok(r),
     };
+    if let Err(r) = permit.claim(&state, &client, &name, "key.read").await {
+        return Ok(r);
+    }
     let v = match summary(&state, &key).await {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
-    acl_record_use(&state.db, &decision).await;
     audit_key(&state, &client, "key.read", &name, AuditStatus::Ok, None).await;
     Ok(HttpResponse::Ok().json(v))
 }
@@ -749,8 +810,7 @@ pub async fn key_jwks(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) = match gate(&state, &client, &q, &name, AclAction::Read, "key.read").await
-    {
+    let (key, permit) = match gate(&state, &client, &q, &name, AclAction::Read, "key.read").await {
         Ok(x) => x,
         Err(r) => return Ok(r),
     };
@@ -758,6 +818,9 @@ pub async fn key_jwks(
         return Ok(bad_request("wrong_key_type", format!(
             "only Ed25519 keys have public keys; '{name}' is {} (verify its tokens through the API)",
             key.key_type.as_str())));
+    }
+    if let Err(r) = permit.claim(&state, &client, &name, "key.read").await {
+        return Ok(r);
     }
     let rows: Vec<(i32, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT version, public_key FROM blackbook_key_versions WHERE key_id = $1 ORDER BY version DESC",
@@ -769,7 +832,6 @@ pub async fn key_jwks(
                 .map(|pk| crypto_ops::ed25519_jwk(&pk, &format!("{name}:v{v}")))
         })
         .collect();
-    acl_record_use(&state.db, &decision).await;
     audit_key(
         &state,
         &client,
@@ -791,13 +853,16 @@ pub async fn rotate_key(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) =
+    let (key, permit) =
         match gate(&state, &client, &q, &name, AclAction::Update, "key.rotate").await {
             Ok(x) => x,
             Err(r) => return Ok(r),
         };
     let material = KeyType::generate();
     let public = key.key_type.public_key(&material);
+    if let Err(r) = permit.claim(&state, &client, &name, "key.rotate").await {
+        return Ok(r);
+    }
     let mut tx = state
         .db
         .begin()
@@ -826,7 +891,6 @@ pub async fn rotate_key(
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
 
-    acl_record_use(&state.db, &decision).await;
     audit_key(
         &state,
         &client,
@@ -854,17 +918,19 @@ pub async fn delete_key(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) =
+    let (key, permit) =
         match gate(&state, &client, &q, &name, AclAction::Delete, "key.delete").await {
             Ok(x) => x,
             Err(r) => return Ok(r),
         };
+    if let Err(r) = permit.claim(&state, &client, &name, "key.delete").await {
+        return Ok(r);
+    }
     sqlx::query("DELETE FROM blackbook_keys WHERE id = $1")
         .bind(&key.id)
         .execute(&state.db)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
-    acl_record_use(&state.db, &decision).await;
     audit_key(
         &state,
         &client,
@@ -884,8 +950,8 @@ pub async fn delete_key(
 // Operation endpoints (all need `read` on the key)
 // ---------------------------------------------------------------------------
 
-/// Shared prologue for an operation: gate, type check, and (when the op uses
-/// secret material) the MFA policy.
+/// Shared prologue for an operation: gate, type check, (when the op uses
+/// secret material) the MFA policy, and the claim of the rule's use.
 #[allow(clippy::too_many_arguments)]
 async fn begin_op(
     state: &AppState,
@@ -896,26 +962,25 @@ async fn begin_op(
     op: &str,
     allowed: &[KeyType],
     uses_secret: impl Fn(KeyType) -> bool,
-) -> std::result::Result<(KeyRow, auth::AclDecision), HttpResponse> {
+) -> std::result::Result<KeyRow, HttpResponse> {
     let audit_action = format!("key.{op}");
-    let (key, decision) = gate(state, client, q, name, AclAction::Read, &audit_action).await?;
+    let (key, permit) = gate(state, client, q, name, AclAction::Read, &audit_action).await?;
     require_type(&key, allowed, op)?;
     if uses_secret(key.key_type) {
         mfa_gate(state, client, http_req, &key, &audit_action).await?;
     }
-    Ok((key, decision))
+    permit.claim(state, client, name, &audit_action).await?;
+    Ok(key)
 }
 
 async fn finish_op(
     state: &AppState,
     client: &AuthenticatedClient,
-    decision: &auth::AclDecision,
     key: &KeyRow,
     op: &str,
     message: Option<&str>,
     body: Value,
 ) -> HttpResponse {
-    acl_record_use(&state.db, decision).await;
     audit_key(
         state,
         client,
@@ -945,7 +1010,7 @@ pub async fn encrypt(
         (Ok(p), Ok(a)) => (Zeroizing::new(p), a),
         (Err(r), _) | (_, Err(r)) => return Ok(r),
     };
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -967,7 +1032,7 @@ pub async fn encrypt(
     let ct = aead_seal_aad(&plaintext, &material, &aad)
         .map_err(actix_web::error::ErrorInternalServerError)?;
     let body = json!({ "ciphertext": crypto_ops::versioned(key.latest_version, &ct), "version": key.latest_version });
-    Ok(finish_op(&state, &client, &decision, &key, "encrypt", None, body).await)
+    Ok(finish_op(&state, &client, &key, "encrypt", None, body).await)
 }
 
 /// `POST /api/v1/keys/{name}/decrypt` → `{plaintext: base64}`. The version in
@@ -989,7 +1054,7 @@ pub async fn decrypt(
         Ok(a) => a,
         Err(r) => return Ok(r),
     };
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1022,7 +1087,7 @@ pub async fn decrypt(
             "decryption failed — the ciphertext was made by a different key, with different associated data, or was modified"));
     };
     let body = json!({ "plaintext": B64.encode(plaintext.as_slice()), "version": version });
-    Ok(finish_op(&state, &client, &decision, &key, "decrypt", None, body).await)
+    Ok(finish_op(&state, &client, &key, "decrypt", None, body).await)
 }
 
 /// `POST /api/v1/keys/{name}/datakey` → a fresh 256-bit data key, both in the
@@ -1036,7 +1101,7 @@ pub async fn datakey(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1063,7 +1128,7 @@ pub async fn datakey(
         "ciphertext": crypto_ops::versioned(key.latest_version, &wrapped),
         "version": key.latest_version,
     });
-    Ok(finish_op(&state, &client, &decision, &key, "datakey", None, body).await)
+    Ok(finish_op(&state, &client, &key, "datakey", None, body).await)
 }
 
 /// `POST /api/v1/keys/{name}/sign` → Ed25519 `{signature: "bbk:v<N>:…"}`.
@@ -1080,7 +1145,10 @@ pub async fn sign(
         Ok(i) => i,
         Err(r) => return Ok(r),
     };
-    let (key, decision) = match begin_op(
+    if crypto_ops::is_token_input(&input) {
+        return Ok(token_input());
+    }
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1108,7 +1176,7 @@ pub async fn sign(
         "version": key.latest_version,
         "public_key": B64.encode(pk),
     });
-    Ok(finish_op(&state, &client, &decision, &key, "sign", None, body).await)
+    Ok(finish_op(&state, &client, &key, "sign", None, body).await)
 }
 
 /// `POST /api/v1/keys/{name}/hmac` → `{hmac: "bbk:v<N>:…"}`.
@@ -1129,7 +1197,10 @@ pub async fn hmac(
         Ok(a) => a,
         Err(e) => return Ok(bad_request("validation_error", e)),
     };
-    let (key, decision) = match begin_op(
+    if crypto_ops::is_token_input(&input) {
+        return Ok(token_input());
+    }
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1154,7 +1225,7 @@ pub async fn hmac(
         "algorithm": alg.as_str(),
         "version": key.latest_version,
     });
-    Ok(finish_op(&state, &client, &decision, &key, "hmac", None, body).await)
+    Ok(finish_op(&state, &client, &key, "hmac", None, body).await)
 }
 
 /// `POST /api/v1/keys/{name}/verify` → `{valid: bool}` for an Ed25519
@@ -1181,7 +1252,7 @@ pub async fn verify(
         Err(e) => return Ok(bad_request("validation_error", e)),
     };
     // Ed25519 verification only needs the public key, so MFA doesn't apply.
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1210,7 +1281,6 @@ pub async fn verify(
     Ok(finish_op(
         &state,
         &client,
-        &decision,
         &key,
         "verify",
         Some(if valid { "valid" } else { "invalid" }),
@@ -1231,7 +1301,7 @@ pub async fn issue_token(
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
     let req = req.into_inner();
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1280,16 +1350,7 @@ pub async fn issue_token(
         .get("sub")
         .and_then(Value::as_str)
         .map(|s| format!("sub={s}"));
-    Ok(finish_op(
-        &state,
-        &client,
-        &decision,
-        &key,
-        "token",
-        note.as_deref(),
-        body,
-    )
-    .await)
+    Ok(finish_op(&state, &client, &key, "token", note.as_deref(), body).await)
 }
 
 /// `POST /api/v1/keys/{name}/token/verify` → `{valid, claims}` or
@@ -1304,7 +1365,7 @@ pub async fn verify_token(
     client: AuthenticatedClient,
 ) -> Result<HttpResponse> {
     let name = path.into_inner();
-    let (key, decision) = match begin_op(
+    let key = match begin_op(
         &state,
         &client,
         &http_req,
@@ -1326,7 +1387,6 @@ pub async fn verify_token(
             return Ok(finish_op(
                 &state,
                 &client,
-                &decision,
                 &key,
                 "token.verify",
                 Some("invalid"),
@@ -1338,7 +1398,6 @@ pub async fn verify_token(
             return Ok(finish_op(
                 &state,
                 &client,
-                &decision,
                 &key,
                 "token.verify",
                 Some("invalid"),
@@ -1375,14 +1434,5 @@ pub async fn verify_token(
         ),
         Err(reason) => (invalid(reason), "invalid"),
     };
-    Ok(finish_op(
-        &state,
-        &client,
-        &decision,
-        &key,
-        "token.verify",
-        Some(note),
-        body,
-    )
-    .await)
+    Ok(finish_op(&state, &client, &key, "token.verify", Some(note), body).await)
 }

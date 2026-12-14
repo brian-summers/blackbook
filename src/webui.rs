@@ -523,7 +523,7 @@ fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
         C::Tunnel(_) => Some(
             "`tunnel` opens listeners and connections that outlive the request; run it in a terminal.",
         ),
-        C::Health | C::RekeyDek | C::MfaRecover { .. } | C::RotateCa { .. } => {
+        C::Health | C::RekeyDek { .. } | C::MfaRecover { .. } | C::RotateCa { .. } => {
             Some("server maintenance isn't run from the console.")
         }
         C::Login { .. } | C::Logout | C::Passphrase { .. } => Some(
