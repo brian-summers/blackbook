@@ -374,7 +374,7 @@ fn bind_problem(bind_host: &str, addrs: &[SocketAddr], in_container: bool) -> Op
 
 /// Whether this process runs in a container. Docker and Podman each leave a
 /// marker file at the root.
-fn in_container() -> bool {
+pub(crate) fn in_container() -> bool {
     cfg!(target_os = "linux")
         && (std::path::Path::new("/.dockerenv").exists()
             || std::path::Path::new("/run/.containerenv").exists())
@@ -523,7 +523,9 @@ fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
         C::Tunnel(_) => Some(
             "`tunnel` opens listeners and connections that outlive the request; run it in a terminal.",
         ),
-        C::Health | C::RekeyDek | C::MfaRecover { .. } => Some("server maintenance isn't run from the console."),
+        C::Health | C::RekeyDek { .. } | C::MfaRecover { .. } | C::RotateCa { .. } => {
+            Some("server maintenance isn't run from the console.")
+        }
         C::Login { .. } | C::Logout | C::Passphrase { .. } => Some(
             "the console doesn't change the credentials it runs on; run this in a terminal.",
         ),
@@ -555,6 +557,8 @@ fn refusal(command: &crate::Commands, m: &ArgMatches) -> Option<&'static str> {
         ),
         C::Sync(_) => sync_refusal(m),
         C::Complete { .. } => Some("`__complete` is internal."),
+        #[cfg(unix)]
+        C::UnlockAgent { .. } => Some("`__unlock-agent` is internal."),
         C::Lock
         | C::Whoami
         | C::Completions { .. }
@@ -2294,6 +2298,8 @@ mod tests {
         ("mfa exempt", "client"),
         ("mfa clear", "subject"),
         ("mfa-recover", "name"),
+        ("rotate-ca", "admin"),
+        ("login", "new_ca"),
         ("approve", "request_id"),
         ("requests", "id"),
         ("grants add", "grantee"),

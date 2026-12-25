@@ -220,6 +220,28 @@ impl DekProvider {
         Err(PersistenceError::NoProvider)
     }
 
+    /// A passphrase provider from a file holding the passphrase, as
+    /// `BLACKBOOK_MASTER_PASSPHRASE_FILE` names one.
+    pub fn from_passphrase_file(path: &Path) -> Result<DekProvider> {
+        let text = Zeroizing::new(fs::read_to_string(path)?);
+        let pass = text.trim_end_matches(['\n', '\r']);
+        if pass.len() < MIN_PASSPHRASE_LEN {
+            return Err(PersistenceError::PassphraseTooShort);
+        }
+        Ok(DekProvider::Passphrase(Zeroizing::new(pass.to_string())))
+    }
+
+    /// Whether the two unwrap the same things.
+    fn same_secret(&self, other: &DekProvider) -> Result<bool> {
+        Ok(match (self, other) {
+            (DekProvider::Passphrase(a), DekProvider::Passphrase(b)) => a == b,
+            (DekProvider::Keyfile(a), DekProvider::Keyfile(b)) => {
+                keyfile_kek(a)? == keyfile_kek(b)?
+            }
+            _ => false,
+        })
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             DekProvider::Passphrase(_) => "passphrase",
@@ -362,7 +384,9 @@ fn reconstruct_dek(provider: &DekProvider, meta: &DekMeta) -> Result<Zeroizing<[
             let plain =
                 aead_open(&wrapped, kek.as_slice()).map_err(|_| PersistenceError::Keyfile {
                     path: path.display().to_string(),
-                    detail: "wrong keyfile — wrapped DEK did not unwrap".into(),
+                    detail: "wrong keyfile — wrapped DEK did not unwrap (after `rekey-dek \
+                             --new-keyfile`, the new keyfile is the one to use)"
+                        .into(),
                 })?;
             if plain.len() != DEK_LEN {
                 return Err(PersistenceError::Corrupt {
@@ -390,14 +414,31 @@ fn reconstruct_dek(provider: &DekProvider, meta: &DekMeta) -> Result<Zeroizing<[
 pub fn resolve_dek(paths: &DataPaths, provider: &DekProvider) -> Result<Zeroizing<[u8; DEK_LEN]>> {
     fs::create_dir_all(&paths.dir)?;
     fs::create_dir_all(&paths.contents_dir)?;
+    let _lock = lock_volume_if_possible(paths);
+    resolve_dek_locked(paths, provider)
+}
 
+/// [`resolve_dek`], for a caller that holds the volume's lock.
+fn resolve_dek_locked(
+    paths: &DataPaths,
+    provider: &DekProvider,
+) -> Result<Zeroizing<[u8; DEK_LEN]>> {
+    if finish_rewrap(paths)? {
+        log::warn!("finished re-wrapping the master key, which had been interrupted");
+    }
     if !paths.dek_meta.exists() && (paths.dek.exists() || paths.mode.exists()) {
         migrate_legacy_dek(paths, provider)?;
     }
 
     if paths.dek_meta.exists() {
         let meta: DekMeta = serde_json::from_slice(&fs::read(&paths.dek_meta)?)?;
-        return reconstruct_dek(provider, &meta);
+        let dek = reconstruct_dek(provider, &meta)?;
+        // A migration interrupted at its last step leaves the raw key, which
+        // opens nothing any more.
+        for raw in [&paths.dek, &paths.mode] {
+            let _ = secure_delete_if_exists(raw);
+        }
+        return Ok(dek);
     }
 
     // Fresh volume: mint the DEK and persist only its (non-secret) metadata.
@@ -410,37 +451,127 @@ pub fn resolve_dek(paths: &DataPaths, provider: &DekProvider) -> Result<Zeroizin
     Ok(dek)
 }
 
-/// Rotate the master **DEK** without changing the master key itself: load the
-/// key with the current DEK, mint a fresh provider DEK, and re-encrypt the same
-/// key under it (atomically). Use after a suspected keyfile/passphrase exposure,
-/// or to re-key under a freshly generated keyfile.
+/// Wrap the master key anew, without changing it: decrypt it with the DEK of
+/// `current`, and encrypt it under a fresh DEK of `new` (the same provider, or
+/// the one to change to). Use after a keyfile or passphrase may have been
+/// exposed, or to change it.
 ///
-/// Safe to run while the server is up — it only changes the on-disk *wrapping*;
-/// the running server's in-RAM key is unaffected and still matches the rewritten
-/// `master.bbkey`. (To pick up a *new* keyfile, generate it, run this, restart.)
-pub fn rekey_master_dek(paths: &DataPaths, provider: &DekProvider) -> Result<()> {
+/// Safe to run while the server is up, since the key in its memory stays the
+/// right one, and safe to interrupt ([`commit_rewrap`]).
+///
+/// What was sealed under the master key stays sealed under it. So someone with
+/// the old keyfile *and* an old copy of the volume still has the master key.
+pub fn rekey_master_dek(
+    paths: &DataPaths,
+    current: &DekProvider,
+    new: Option<&DekProvider>,
+) -> Result<()> {
     if !paths.master_key.exists() {
         return Err(PersistenceError::Corrupt {
             what: "master.bbkey",
             detail: "no master key to re-key — start the server once first".into(),
         });
     }
-    // Reconstruct the current DEK and decrypt the master key with it.
-    let old_dek = resolve_dek(paths, provider)?;
+    if let Some(new) = new {
+        if new.same_secret(current)? {
+            return Err(PersistenceError::Migration(format!(
+                "the new {} is the same as the current one; nothing was changed",
+                new.kind()
+            )));
+        }
+    }
+    let _lock = lock_volume(paths)?;
+    let old_dek = resolve_dek_locked(paths, current)?;
     let env = fs::read(&paths.master_key)?;
     let plain = Zeroizing::new(decrypt_aes_gcm(&env, old_dek.as_slice()).map_err(|_| {
         PersistenceError::Migration(
             "the current DEK did not decrypt master.bbkey — wrong keyfile/passphrase?".into(),
         )
     })?);
-    // Mint a fresh DEK + metadata and re-encrypt the *same* master under it.
-    let (new_dek, meta) = init_dek(provider)?;
-    let new_env = encrypt_aes_gcm(&plain, new_dek.as_slice())?;
-    let tmp = paths.master_key.with_extension("bbkey.rekey");
-    write_secret(&tmp, &new_env)?;
-    fs::rename(&tmp, &paths.master_key)?; // atomic swap of the wrapped key
-    write_secret(&paths.dek_meta, &serde_json::to_vec_pretty(&meta)?)?;
+    commit_rewrap(paths, new.unwrap_or(current), &plain)
+}
+
+/// What [`commit_rewrap`] leaves at `dek.rewrapping` while the re-wrapped
+/// master key and its `dek.meta`, both written by then, take the old ones'
+/// places.
+fn rewrap_marker(paths: &DataPaths) -> PathBuf {
+    paths.dir.join("dek.rewrapping")
+}
+
+/// Encrypt the master key `plain` under a fresh DEK of `provider`, and put it
+/// and the `dek.meta` that recovers that DEK in place *together*. Either one
+/// without the other is the loss of every secret on the server, so both are
+/// written beside the old ones first and read back; then a marker commits
+/// them, and only then do they take their places. Interrupted before the
+/// marker, nothing has changed; after it, [`finish_rewrap`] goes on at the next
+/// start.
+fn commit_rewrap(paths: &DataPaths, provider: &DekProvider, plain: &[u8]) -> Result<()> {
+    let (dek, meta) = init_dek(provider)?;
+    let (key, meta_file) = (next_path(&paths.master_key), next_path(&paths.dek_meta));
+    write_atomic(&key, &encrypt_aes_gcm(plain, dek.as_slice())?, 0o600)?;
+    write_atomic(&meta_file, &serde_json::to_vec_pretty(&meta)?, 0o600)?;
+    drop(dek);
+    let written: DekMeta = serde_json::from_slice(&fs::read(&meta_file)?)?;
+    let dek = reconstruct_dek(provider, &written)?;
+    let back = Zeroizing::new(decrypt_aes_gcm(&fs::read(&key)?, dek.as_slice())?);
+    if back.as_slice() != plain {
+        return Err(PersistenceError::Corrupt {
+            what: "re-wrapped master key",
+            detail: "it didn't read back as written; nothing was changed".into(),
+        });
+    }
+    write_atomic(&rewrap_marker(paths), b"", 0o600)?;
+    finish_rewrap(paths)?;
     Ok(())
+}
+
+/// Finish a [`commit_rewrap`] that got as far as its marker, or clear away one
+/// that didn't. Returns whether there was one to finish.
+fn finish_rewrap(paths: &DataPaths) -> Result<bool> {
+    let marker = rewrap_marker(paths);
+    let files = [&paths.master_key, &paths.dek_meta];
+    if !marker.exists() {
+        for f in files {
+            remove_if_exists(&next_path(f))?;
+        }
+        return Ok(false);
+    }
+    for f in files {
+        // Done already, if it was interrupted after this one.
+        let next = next_path(f);
+        if next.exists() {
+            fs::rename(&next, f)?;
+        }
+    }
+    sync_parent(&marker);
+    remove_if_exists(&marker)?;
+    sync_parent(&marker);
+    Ok(true)
+}
+
+/// Exclusive use of the volume's key files, for replacing several of them as
+/// one. Without it, a server starting up would clear away another process's
+/// half-written files. Held until dropped, and by one process at a time, so
+/// nothing that takes it may call anything else that does.
+fn lock_volume(paths: &DataPaths) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(paths.dir.join("volume.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// [`lock_volume`] for the server's start, which goes on without it on a file
+/// system that has no locks. The maintenance commands don't.
+fn lock_volume_if_possible(paths: &DataPaths) -> Option<fs::File> {
+    lock_volume(paths)
+        .map_err(|e| log::warn!("can't lock the data volume: {e}"))
+        .ok()
 }
 
 /// One-time migration from the old raw-DEK / scrypt-passphrase layout to the
@@ -491,7 +622,6 @@ fn migrate_legacy_dek(paths: &DataPaths, provider: &DekProvider) -> Result<()> {
     }
 
     // Re-encrypt the master key under a fresh provider-backed DEK.
-    let (new_dek, meta) = init_dek(provider)?;
     if paths.master_key.exists() {
         let env = fs::read(&paths.master_key)?;
         let plain = Zeroizing::new(decrypt_aes_gcm(&env, old_dek.as_slice()).map_err(|_| {
@@ -501,13 +631,11 @@ fn migrate_legacy_dek(paths: &DataPaths, provider: &DekProvider) -> Result<()> {
                     .into(),
             )
         })?);
-        let new_env = encrypt_aes_gcm(&plain, new_dek.as_slice())?;
-        // Atomic swap so a crash mid-migration can't corrupt the master key.
-        let tmp = paths.master_key.with_extension("bbkey.migrating");
-        write_secret(&tmp, &new_env)?;
-        fs::rename(&tmp, &paths.master_key)?;
+        commit_rewrap(paths, provider, &plain)?;
+    } else {
+        let (_, meta) = init_dek(provider)?;
+        write_secret(&paths.dek_meta, &serde_json::to_vec_pretty(&meta)?)?;
     }
-    write_secret(&paths.dek_meta, &serde_json::to_vec_pretty(&meta)?)?;
     // Scrub the raw key material from disk.
     let _ = crate::credstore::secure_delete(&paths.dek);
     let _ = crate::credstore::secure_delete(&paths.mode);
@@ -542,8 +670,12 @@ pub fn load_or_init_master(paths: &DataPaths, dek: &[u8; DEK_LEN]) -> Result<(Bl
 /// `ca.key` from an older version is sealed on the way through (see
 /// [`load_sealed_key`]). Fails closed rather than replace a CA the clients
 /// already trust: `ca.crt` without a usable key, a key without `ca.crt`, or a
-/// pair that doesn't match, are all errors.
+/// pair that doesn't match, are all errors. Only [`replace_ca`] replaces it.
 pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
+    let _lock = lock_volume_if_possible(paths);
+    if finish_ca_replacement(paths)? {
+        log::warn!("finished replacing the CA, which had been interrupted");
+    }
     let staged = staged_cert_path(&paths.ca_cert);
     let key = load_sealed_key(&paths.ca_key, kek)?;
     // A generation interrupted after the key was stored: finish it (the pair
@@ -589,6 +721,78 @@ pub fn load_or_init_ca(paths: &DataPaths, kek: &[u8]) -> Result<(Ca, bool)> {
     }
 }
 
+/// What [`replace_ca`] leaves at `ca.replacing` while the new CA's files, all
+/// written by then, take the old ones' places.
+fn ca_replacing_marker(paths: &DataPaths) -> PathBuf {
+    paths.dir.join("ca.replacing")
+}
+
+/// Where a replacement for `path` waits for the marker.
+fn next_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".next");
+    PathBuf::from(p)
+}
+
+/// Generate a new CA and put it in the old one's place, for when the old key
+/// may be known to someone. Every certificate the old CA signed is worthless
+/// with it: the server issues itself a new one when it next starts, and every
+/// client needs a new bundle.
+///
+/// The new files are written beside the old ones first, then a marker, and
+/// only then do they take their places. Interrupted before the marker, nothing
+/// has changed; after it, the next start finishes the job.
+pub fn replace_ca(paths: &DataPaths, kek: &[u8]) -> Result<Ca> {
+    let _lock = lock_volume(paths)?;
+    finish_ca_replacement(paths)?;
+    let ca = Ca::generate()?;
+    let name = key_file_name(&paths.ca_key)?;
+    let sealed = next_path(&sealed_key_path(&paths.ca_key));
+    let blob = seal_key_pem(ca.key_pem.as_bytes(), kek, name)?;
+    write_atomic(&sealed, &blob, 0o600)?;
+    let cert = next_path(&paths.ca_cert);
+    write_atomic(&cert, ca.cert_pem.as_bytes(), 0o644)?;
+    // What was written is what will be loaded.
+    let key = unseal_key_pem(&fs::read(&sealed)?, kek, name)?;
+    check_ca_pair(&fs::read_to_string(&cert)?, &key)?;
+    write_atomic(&ca_replacing_marker(paths), b"", 0o600)?;
+    finish_ca_replacement(paths)?;
+    Ok(ca)
+}
+
+/// Finish a [`replace_ca`] that got as far as its marker, or clear away one
+/// that didn't. Returns whether there was one to finish.
+fn finish_ca_replacement(paths: &DataPaths) -> Result<bool> {
+    let marker = ca_replacing_marker(paths);
+    let sealed = sealed_key_path(&paths.ca_key);
+    let moves = [
+        (next_path(&sealed), sealed),
+        (next_path(&paths.ca_cert), paths.ca_cert.clone()),
+    ];
+    if !marker.exists() {
+        for (next, _) in &moves {
+            remove_if_exists(next)?;
+        }
+        return Ok(false);
+    }
+    // Each step may have been done already.
+    retire_plaintext(&paths.ca_key)?;
+    for (next, to) in &moves {
+        if next.exists() {
+            fs::rename(next, to)?;
+        }
+    }
+    // The old CA signed the server's certificate. With all of its files gone,
+    // the tombstone included, the next start issues a new one.
+    remove_if_exists(&paths.server_cert)?;
+    secure_delete_if_exists(&sealed_key_path(&paths.server_key))?;
+    secure_delete_if_exists(&paths.server_key)?;
+    sync_parent(&marker);
+    remove_if_exists(&marker)?;
+    sync_parent(&marker);
+    Ok(true)
+}
+
 /// Where a newly generated certificate waits until its key is stored.
 fn staged_cert_path(cert: &Path) -> PathBuf {
     let mut p = cert.as_os_str().to_owned();
@@ -598,7 +802,8 @@ fn staged_cert_path(cert: &Path) -> PathBuf {
 
 /// Load the server certificate and its private key if both are present and
 /// match (the key's certificate, signed by `ca`), otherwise issue a new pair
-/// from the CA: clients pin the CA, not the server certificate. Returns the
+/// from the CA: clients pin the CA, not the server certificate. A pair with
+/// less than [`tls::SERVER_RENEW_DAYS`] left is replaced too. Returns the
 /// certificate's PEM, the key's PEM (held only in memory), and whether the
 /// pair was just issued. The key rests sealed under `kek`, like the CA's.
 pub fn load_or_init_server_cert(
@@ -611,7 +816,10 @@ pub fn load_or_init_server_cert(
     if let (true, Some(key_pem)) = (paths.server_cert.exists(), key) {
         let cert_pem = fs::read_to_string(&paths.server_cert)?;
         check_server_pair(&cert_pem, &key_pem, &ca.cert_pem)?;
-        return Ok((cert_pem, key_pem, false));
+        if !expires_within(&cert_pem, tls::SERVER_RENEW_DAYS)? {
+            return Ok((cert_pem, key_pem, false));
+        }
+        log::info!("the server certificate is past half its life: issuing a new one");
     }
     let bundle = tls::issue_server_cert(ca, sans)?;
     let key_pem = Zeroizing::new(bundle.key_pem.into_bytes());
@@ -655,16 +863,10 @@ pub fn write_admin_bundle(
     Ok(())
 }
 
+/// Write a secret so that it's there whole or not at all, and never readable
+/// by others.
 fn write_secret(path: &Path, contents: &[u8]) -> Result<()> {
-    fs::write(path, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(path, perms)?;
-    }
-    Ok(())
+    write_atomic(path, contents, 0o600)
 }
 
 // ---------------------------------------------------------------------------
@@ -964,6 +1166,18 @@ fn check_server_pair(cert_pem: &str, key_pem: &[u8], ca_cert_pem: &str) -> Resul
         return Err(fail("server.crt is not signed by this CA"));
     }
     Ok(())
+}
+
+/// Whether the certificate expires within `days` from now.
+fn expires_within(cert_pem: &str, days: i64) -> Result<bool> {
+    let unreadable = |e: openssl::error::ErrorStack| PersistenceError::Corrupt {
+        what: "server certificate",
+        detail: format!("its expiry can't be read: {e}"),
+    };
+    let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes()).map_err(unreadable)?;
+    let then = openssl::asn1::Asn1Time::days_from_now(u32::try_from(days).unwrap_or(0))
+        .map_err(unreadable)?;
+    Ok(cert.not_after() < then)
 }
 
 /// Replace `path` atomically and durably with `contents`, through `path.tmp`.
@@ -1412,7 +1626,7 @@ mod tests {
         let wrapped_before = fs::read(&paths.dek_meta).unwrap();
         let master_before = fs::read(&paths.master_key).unwrap();
 
-        rekey_master_dek(&paths, &provider).unwrap();
+        rekey_master_dek(&paths, &provider, None).unwrap();
 
         // The on-disk wrapping changed (fresh DEK ⇒ new wrapped_dek + new master ct)...
         assert_ne!(
@@ -1710,6 +1924,231 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A volume with a master key under the keyfile `keyfile_in` makes, and the
+    /// key's id.
+    fn keyed_volume(tag: &str) -> (PathBuf, DataPaths, DekProvider, String) {
+        let dir = unique_dir(tag);
+        let paths = DataPaths::under(&dir);
+        let provider = DekProvider::Keyfile(keyfile_in(&dir));
+        let id = open_volume(&paths, &provider).unwrap();
+        (dir, paths, provider, id)
+    }
+
+    /// Open a volume as the server does, and return its master key's id.
+    fn open_volume(paths: &DataPaths, provider: &DekProvider) -> Result<String> {
+        let dek = resolve_dek(paths, provider)?;
+        let (keys, _) = load_or_init_master(paths, &dek)?;
+        Ok(keys.id.to_hex())
+    }
+
+    #[test]
+    fn rekey_changes_the_keyfile_or_to_a_passphrase() {
+        let (dir, paths, old, id) = keyed_volume("rekey-new");
+        let new_file = dir.join("new.keyfile");
+        fs::write(&new_file, b"another keyfile, fresh from openssl rand").unwrap();
+        let new = DekProvider::Keyfile(new_file);
+        rekey_master_dek(&paths, &old, Some(&new)).unwrap();
+        assert_eq!(open_volume(&paths, &new).unwrap(), id);
+        assert!(
+            matches!(
+                open_volume(&paths, &old),
+                Err(PersistenceError::Keyfile { .. })
+            ),
+            "the old keyfile opens it no more"
+        );
+
+        let pass_file = dir.join("pass");
+        fs::write(&pass_file, "correct horse battery staple\n").unwrap();
+        let pass = DekProvider::from_passphrase_file(&pass_file).unwrap();
+        rekey_master_dek(&paths, &new, Some(&pass)).unwrap();
+        assert_eq!(open_volume(&paths, &pass).unwrap(), id);
+        assert!(open_volume(&paths, &new).is_err());
+
+        // To the one it has: refused, so nobody takes it for a change.
+        let before = fs::read(&paths.master_key).unwrap();
+        assert!(rekey_master_dek(&paths, &pass, Some(&pass)).is_err());
+        // From one that isn't the current one: refused, and nothing changes.
+        assert!(rekey_master_dek(&paths, &old, Some(&new)).is_err());
+        assert_eq!(fs::read(&paths.master_key).unwrap(), before);
+        fs::write(&pass_file, "short").unwrap();
+        assert!(DekProvider::from_passphrase_file(&pass_file).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Stopped anywhere, it leaves a volume that opens: with the old keyfile
+    /// before the marker, with the new one after it.
+    #[test]
+    fn an_interrupted_rekey_never_loses_the_master_key() {
+        for step in 0..5 {
+            let (dir, paths, old, id) = keyed_volume("rekey-crash");
+            let new_file = dir.join("new.keyfile");
+            fs::write(&new_file, b"another keyfile, fresh from openssl rand").unwrap();
+            let new = DekProvider::Keyfile(new_file);
+            // What a finished one would have put there, staged by hand.
+            let was = (
+                fs::read(&paths.master_key).unwrap(),
+                fs::read(&paths.dek_meta).unwrap(),
+            );
+            rekey_master_dek(&paths, &old, Some(&new)).unwrap();
+            let staged = (
+                fs::read(&paths.master_key).unwrap(),
+                fs::read(&paths.dek_meta).unwrap(),
+            );
+            fs::write(&paths.master_key, &was.0).unwrap();
+            fs::write(&paths.dek_meta, &was.1).unwrap();
+            fs::write(next_path(&paths.master_key), &staged.0).unwrap();
+            if step > 0 {
+                fs::write(next_path(&paths.dek_meta), &staged.1).unwrap();
+            }
+            if step > 1 {
+                fs::write(rewrap_marker(&paths), b"").unwrap();
+            }
+            if step > 2 {
+                fs::rename(next_path(&paths.master_key), &paths.master_key).unwrap();
+            }
+            if step > 3 {
+                fs::rename(next_path(&paths.dek_meta), &paths.dek_meta).unwrap();
+            }
+            let now = if step > 1 { &new } else { &old };
+            assert_eq!(open_volume(&paths, now).unwrap(), id, "step {step}");
+            assert!(!rewrap_marker(&paths).exists());
+            assert!(!next_path(&paths.master_key).exists());
+            assert!(!next_path(&paths.dek_meta).exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A migration from a raw DEK that was stopped before its last step.
+    #[test]
+    fn a_raw_dek_left_by_an_interrupted_migration_is_erased() {
+        let (dir, paths, provider, id) = keyed_volume("raw-left");
+        fs::write(&paths.dek, [7u8; DEK_LEN]).unwrap();
+        fs::write(&paths.mode, [MODE_AUTO]).unwrap();
+        assert_eq!(open_volume(&paths, &provider).unwrap(), id);
+        assert!(!paths.dek.exists() && !paths.mode.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The files of a volume that has a CA and a server certificate.
+    fn pki_volume(tag: &str, kek: &[u8]) -> (PathBuf, DataPaths, Ca, String) {
+        let dir = unique_dir(tag);
+        let paths = DataPaths::under(&dir);
+        let (ca, _) = load_or_init_ca(&paths, kek).unwrap();
+        let sans = ["localhost".to_string()];
+        let (cert, _, _) = load_or_init_server_cert(&paths, &ca, &sans, kek).unwrap();
+        (dir, paths, ca, cert)
+    }
+
+    #[test]
+    fn a_replaced_ca_loads_and_the_server_gets_a_certificate_from_it() {
+        let kek = test_kek();
+        let (dir, paths, old, old_cert) = pki_volume("ca-replace", &kek);
+        let new = replace_ca(&paths, &kek).unwrap();
+        assert_ne!(new.cert_pem, old.cert_pem);
+        let (loaded, generated) = load_or_init_ca(&paths, &kek).unwrap();
+        assert!(!generated);
+        assert_eq!(
+            (&loaded.cert_pem, &loaded.key_pem),
+            (&new.cert_pem, &new.key_pem)
+        );
+        let sans = ["localhost".to_string()];
+        let (cert, _, issued) = load_or_init_server_cert(&paths, &loaded, &sans, &kek).unwrap();
+        assert!(issued && cert != old_cert);
+        assert!(is_tombstone(&paths.ca_key) && is_tombstone(&paths.server_key));
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("next") || n.contains("replacing") || n.contains("tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_ca_replacement_is_undone_or_finished() {
+        let kek = test_kek();
+        let sans = ["localhost".to_string()];
+        // Before the marker: the old CA is still the one, and the new files go.
+        let (dir, paths, old, old_cert) = pki_volume("ca-before", &kek);
+        let sealed = sealed_key_path(&paths.ca_key);
+        fs::write(next_path(&sealed), b"half").unwrap();
+        fs::write(next_path(&paths.ca_cert), b"half").unwrap();
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        assert_eq!(ca.cert_pem, old.cert_pem);
+        assert!(!next_path(&sealed).exists() && !next_path(&paths.ca_cert).exists());
+        let (cert, _, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert!(!issued && cert == old_cert);
+        let _ = fs::remove_dir_all(&dir);
+
+        // After it, stopped at each later step: the next start has the new CA.
+        for step in 0..4 {
+            let (dir, paths, _, _) = pki_volume("ca-after", &kek);
+            let sealed = sealed_key_path(&paths.ca_key);
+            let new = Ca::generate().unwrap();
+            let blob = seal_key_pem(new.key_pem.as_bytes(), &kek, "ca.key").unwrap();
+            fs::write(next_path(&sealed), blob).unwrap();
+            fs::write(next_path(&paths.ca_cert), &new.cert_pem).unwrap();
+            fs::write(ca_replacing_marker(&paths), b"").unwrap();
+            if step > 0 {
+                fs::rename(next_path(&sealed), &sealed).unwrap();
+            }
+            if step > 1 {
+                fs::rename(next_path(&paths.ca_cert), &paths.ca_cert).unwrap();
+            }
+            if step > 2 {
+                fs::remove_file(&paths.server_cert).unwrap();
+            }
+            let (ca, generated) = load_or_init_ca(&paths, &kek).unwrap();
+            assert!(!generated, "step {step}");
+            assert_eq!(ca.cert_pem, new.cert_pem, "step {step}");
+            assert!(!ca_replacing_marker(&paths).exists());
+            let (_, _, issued) = load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+            assert!(issued, "step {step}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// On a volume from 0.4.1 whose keys were never sealed, the old CA's
+    /// plaintext key goes as well.
+    #[test]
+    fn replacing_a_ca_whose_key_is_in_plaintext_retires_it() {
+        let kek = test_kek();
+        let dir = unique_dir("ca-plain");
+        let paths = DataPaths::under(&dir);
+        let old = Ca::generate().unwrap();
+        fs::write(&paths.ca_cert, &old.cert_pem).unwrap();
+        fs::write(&paths.ca_key, &old.key_pem).unwrap();
+        let new = replace_ca(&paths, &kek).unwrap();
+        assert!(is_tombstone(&paths.ca_key));
+        let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
+        assert_eq!(ca.cert_pem, new.cert_pem);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_certificate_past_half_its_life_is_renewed() {
+        let ca = Ca::generate().unwrap();
+        let cert = |days| tls::issue_client_cert(&ca, "x", days).unwrap().cert_pem;
+        assert!(!expires_within(&cert(365), tls::SERVER_RENEW_DAYS).unwrap());
+        assert!(expires_within(&cert(181), tls::SERVER_RENEW_DAYS).unwrap());
+        assert!(expires_within(&cert(0), tls::SERVER_RENEW_DAYS).unwrap());
+
+        let kek = test_kek();
+        let (dir, paths, ca, fresh) = pki_volume("server-renew", &kek);
+        let sans = ["localhost".to_string()];
+        let load = || load_or_init_server_cert(&paths, &ca, &sans, &kek).unwrap();
+        assert_eq!((load().0, load().2), (fresh, false));
+        // One with a month left, in its place.
+        let old = tls::issue_client_cert(&ca, "localhost", 30).unwrap();
+        store_sealed_key(&paths.server_key, &kek, old.key_pem.as_bytes()).unwrap();
+        fs::write(&paths.server_cert, &old.cert_pem).unwrap();
+        let (renewed, key, issued) = load();
+        assert!(issued && renewed != old.cert_pem);
+        check_server_pair(&renewed, &key, &ca.cert_pem).unwrap();
+        assert!(!load().2, "and once is enough");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rekey_dek_leaves_the_tls_key_seal_kek_alone() {
         let dir = unique_dir("tls-rekey");
@@ -1720,7 +2159,7 @@ mod tests {
         let kek = keys.tls_key_seal_kek().unwrap();
         let (ca, _) = load_or_init_ca(&paths, &kek).unwrap();
 
-        rekey_master_dek(&paths, &provider).unwrap();
+        rekey_master_dek(&paths, &provider, None).unwrap();
 
         let dek2 = resolve_dek(&paths, &provider).unwrap();
         let (keys2, _) = load_or_init_master(&paths, &dek2).unwrap();

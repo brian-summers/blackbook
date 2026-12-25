@@ -513,6 +513,38 @@ fn token_parts(token: &str) -> Result<(&str, &str, &str), String> {
     }
 }
 
+/// Whether signing `input` would make (the signature of) a token: it's a JWS
+/// signing input, `<header>.<payload>` with the header a base64url JSON object
+/// that names an algorithm. An HMAC or signature over one, made outside
+/// [`token_issue`], is a token with whatever claims and lifetime its maker
+/// chose. Read as leniently as a careless verifier might.
+pub fn is_token_input(input: &[u8]) -> bool {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+    );
+    let Some(dot) = input.iter().position(|b| *b == b'.') else {
+        return false;
+    };
+    let header: Vec<u8> = input[..dot]
+        .iter()
+        .filter(|b| !b.is_ascii_whitespace() && **b != b'=')
+        .map(|b| match b {
+            b'+' => b'-',
+            b'/' => b'_',
+            b => *b,
+        })
+        .collect();
+    LENIENT
+        .decode(header)
+        .ok()
+        .and_then(|h| serde_json::from_slice::<Map<String, Value>>(&h).ok())
+        .is_some_and(|h| h.contains_key("alg"))
+}
+
 fn token_json(part: &str, what: &str) -> Result<Map<String, Value>, String> {
     let bytes = B64URL
         .decode(part)
@@ -529,7 +561,9 @@ pub fn token_header(token: &str) -> Result<Map<String, Value>, String> {
     token_json(h, "header")
 }
 
-/// Verify signature, algorithm, `exp`, `nbf` and (when given) audience.
+/// Verify signature, algorithm, `exp`, `nbf` and (when given) audience. A token
+/// without an `exp` is refused: Blackbook issues none, and one would be good
+/// forever.
 /// Returns the claims on success, or the reason it's invalid.
 pub fn token_verify(
     token: &str,
@@ -562,11 +596,12 @@ pub fn token_verify(
         return Err("bad signature".into());
     }
     let claims = token_json(p, "payload")?;
-    if let Some(exp) = claims.get("exp") {
-        let exp = exp.as_i64().ok_or("malformed 'exp' claim")?;
-        if now > exp + TOKEN_LEEWAY_SECS {
-            return Err(format!("expired at {}", fmt_unix(exp)));
-        }
+    let exp = claims
+        .get("exp")
+        .ok_or("no 'exp' claim: the token never expires, and Blackbook issues none that don't")?;
+    let exp = exp.as_i64().ok_or("malformed 'exp' claim")?;
+    if now > exp.saturating_add(TOKEN_LEEWAY_SECS) {
+        return Err(format!("expired at {}", fmt_unix(exp)));
     }
     if let Some(nbf) = claims.get("nbf") {
         let nbf = nbf.as_i64().ok_or("malformed 'nbf' claim")?;
@@ -1117,5 +1152,59 @@ mod tests {
         assert_eq!(parse_tag("deadbeef").unwrap(), raw);
         assert_eq!(parse_tag(&B64.encode(&raw)).unwrap(), raw);
         assert_eq!(parse_tag(&versioned(1, &raw)).unwrap(), raw);
+    }
+
+    #[test]
+    fn what_signs_as_a_token_is_recognised() {
+        let b = |s: &str| B64URL.encode(s);
+        let header = b(r#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let claims = b(r#"{"sub":"admin"}"#);
+        assert!(is_token_input(format!("{header}.{claims}").as_bytes()));
+        // However the header is dressed up, and whatever follows it: RFC 7797
+        // has payloads that aren't base64.
+        for h in [
+            b(r#"{ "typ":"x", "alg" : "HS256" }"#),
+            format!("{}==", b(r#"{"alg":"HS256","k":1}"#)),
+            base64::engine::general_purpose::STANDARD.encode(r#"{"alg":"HS256","k":"??>>~~"}"#),
+        ] {
+            for rest in [claims.as_str(), "", "any bytes \u{e9}."] {
+                assert!(
+                    is_token_input(format!("{h}.{rest}").as_bytes()),
+                    "{h}.{rest}"
+                );
+            }
+        }
+        // Everything else may be signed.
+        for other in [
+            "",
+            ".",
+            "hello",
+            "hello.world",
+            "v1.2.3",
+            "example.com",
+            r#"{"alg":"EdDSA"}.{"sub":"admin"}"#,
+            &header,
+            &format!("{claims}.{header}"),
+            &format!("{}.x", b(r#"["alg"]"#)),
+            &format!("{}.x", b(r#"{"typ":"JWT"}"#)),
+        ] {
+            assert!(!is_token_input(other.as_bytes()), "{other:?}");
+        }
+        assert!(!is_token_input(&[0xff, b'.', 0xfe]));
+    }
+
+    #[test]
+    fn a_token_without_an_expiry_is_refused() {
+        let seed = [3u8; 32];
+        let v = TokenVerifier::Ed25519(ed25519_public(&seed).unwrap());
+        let issue = |c: Value| {
+            token_issue(&TokenSigner::Ed25519(&seed), None, c.as_object().unwrap()).unwrap()
+        };
+        let err = token_verify(&issue(json!({"sub": "a"})), &v, 1000, None).unwrap_err();
+        assert!(err.contains("'exp'"), "{err}");
+        assert!(token_verify(&issue(json!({"sub": "a", "exp": 2000})), &v, 1000, None).is_ok());
+        // At the far end of the range, too.
+        let max = issue(json!({"exp": i64::MAX}));
+        assert!(token_verify(&max, &v, 1000, None).is_ok());
     }
 }

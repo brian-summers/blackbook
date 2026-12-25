@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 
 use crate::audit_archive;
 use crate::auth::{
-    self, acl_check, acl_record_use, action_name, audit, AuditStatus, AuthenticatedClient,
+    self, acl_check, action_name, audit, AclDecision, AuditStatus, AuthenticatedClient,
     PeerCertInfo, ResourceFlags,
 };
 use crate::blackbook_core::{
@@ -943,6 +943,148 @@ fn policy_threshold(policy: Option<&SqlxJson<serde_json::Value>>) -> (Option<i64
     }
 }
 
+/// Claim the use of the rule that allows `client` to act on `name`
+/// ([`auth::acl_claim`]), once every other check has passed and before
+/// anything is done. Returns the refusal, audited under `audit_action`, if
+/// the rule has none left.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn claim_use(
+    state: &AppState,
+    client: &AuthenticatedClient,
+    domain_id: &str,
+    name: &str,
+    action: AclAction,
+    audit_action: &str,
+    decision: AclDecision,
+) -> Result<Option<HttpResponse>> {
+    let claimed = auth::acl_claim(
+        &state.db,
+        &state.metadata_enc_key,
+        client,
+        domain_id,
+        name,
+        action,
+        decision,
+    )
+    .await
+    .map_err(actix_web::error::ErrorInternalServerError)?;
+    if claimed {
+        return Ok(None);
+    }
+    audit(
+        &state.db,
+        &state.audit_hmac_key,
+        &state.metadata_enc_key,
+        Some(&client.id),
+        audit_action,
+        Some(name),
+        AuditStatus::Denied,
+        Some("the rule's uses ran out"),
+    )
+    .await;
+    Ok(Some(err(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        format!(
+            "not permitted to {} '{name}': the rule that allowed it has no uses left",
+            action_name(action)
+        ),
+    )))
+}
+
+/// The client ids of a K-of-N policy's signatories, each once, from the names
+/// in a request: names never go into the stored policy. Or the refusal, for
+/// one that's no active client.
+async fn signatory_ids(
+    state: &AppState,
+    names: &[String],
+) -> Result<std::result::Result<Vec<String>, HttpResponse>> {
+    let mut ids: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(client_name_id_hex(&state.name_index_key, name))
+        .fetch_optional(&state.db)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+        let Some((id,)) = row else {
+            return Ok(Err(err(
+                StatusCode::BAD_REQUEST,
+                "unknown_signatory",
+                format!("signatory '{name}' is not a known client"),
+            )));
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(Ok(ids))
+}
+
+/// The protections a store asks for that the item it overwrites doesn't have.
+/// `asked_policy` has its signatories as client ids.
+///
+/// Protections are set when an item is created. Overwriting changes the value
+/// and leaves them alone, so a store that asks for others is refused: to go
+/// ahead would be to say "stored" of an item without the protection its owner
+/// just asked for. Options left out ask for nothing.
+fn missing_protections(
+    has: &ResourceFlags,
+    has_policy: Option<&AccessPolicy>,
+    asked: &ResourceFlags,
+    asked_policy: Option<&AccessPolicy>,
+) -> Vec<&'static str> {
+    let ids = |p: &AccessPolicy| -> std::collections::BTreeSet<String> {
+        p.signatories.iter().cloned().collect()
+    };
+    let same_policy = match (asked_policy, has_policy) {
+        (None, _) => true,
+        (Some(a), Some(h)) => a.threshold_k == h.threshold_k && ids(a) == ids(h),
+        (Some(_), None) => false,
+    };
+    [
+        (asked.mfa_required && !has.mfa_required, "mfa-required"),
+        (
+            asked.delete_on_read && !has.delete_on_read,
+            "delete-on-read",
+        ),
+        (
+            asked.max_reads.is_some() && asked.max_reads != has.max_reads,
+            "max-reads",
+        ),
+        (
+            asked.rotate_on_read && !has.rotate_on_read,
+            "rotate-on-read",
+        ),
+        (
+            asked.preserve_on_cleanup && !has.preserve_on_cleanup,
+            "preserve-on-cleanup",
+        ),
+        (asked.no_overwrite && !has.no_overwrite, "no-overwrite"),
+        (!same_policy, "quorum"),
+    ]
+    .into_iter()
+    .filter_map(|(missing, what)| missing.then_some(what))
+    .collect()
+}
+
+/// The refusal for [`missing_protections`], if there are any.
+fn refuse_missing_protections(name: &str, missing: &[&str]) -> Option<HttpResponse> {
+    (!missing.is_empty()).then(|| {
+        err(
+            StatusCode::CONFLICT,
+            "protections_differ",
+            format!(
+                "'{name}' exists without the protection you asked for ({}), and overwriting it \
+                 changes only its value. Nothing was stored. Delete it and store it again to \
+                 protect it, or overwrite it without those options.",
+                missing.join(", ")
+            ),
+        )
+    })
+}
+
 pub(crate) fn require_admin(client: &AuthenticatedClient) -> std::result::Result<(), HttpResponse> {
     if client.is_admin() {
         Ok(())
@@ -1110,8 +1252,14 @@ pub async fn store_data(
     };
 
     let req_name_id = name_id_hex(&state.name_index_key, &domain_id, &req.resource_name);
-    let existed: Option<(String, SqlxJson<ResourceFlags>)> = sqlx::query_as(
-        "SELECT resource_id, flags FROM blackbook_secrets WHERE domain_id = $1 AND name_id = $2",
+    type Existing = (
+        String,
+        SqlxJson<ResourceFlags>,
+        Option<SqlxJson<AccessPolicy>>,
+    );
+    let existed: Option<Existing> = sqlx::query_as(
+        "SELECT resource_id, flags, access_policy FROM blackbook_secrets
+         WHERE domain_id = $1 AND name_id = $2",
     )
     .bind(&domain_id)
     .bind(&req_name_id)
@@ -1119,7 +1267,7 @@ pub async fn store_data(
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
 
-    if let Some((_, SqlxJson(existing_flags))) = &existed {
+    if let Some((_, SqlxJson(existing_flags), _)) = &existed {
         // Immutable resources can never be replaced, even with overwrite=true.
         if existing_flags.no_overwrite {
             audit(
@@ -1257,7 +1405,7 @@ pub async fn store_data(
     };
     if let Some(rotates) = req.rotates.as_deref() {
         let current: Option<(bool, Option<String>, Option<String>)> = match &existed {
-            Some((id, _)) => sqlx::query_as(
+            Some((id, _, _)) => sqlx::query_as(
                 "SELECT is_external, sealed_by, key_id FROM blackbook_secrets WHERE resource_id = $1",
             )
             .bind(id)
@@ -1277,8 +1425,55 @@ pub async fn store_data(
         }
     }
 
+    // The K-of-N policy asked for, its signatories as client ids.
+    let policy = match &req.access_policy {
+        None => None,
+        Some(p) => {
+            if let Some(resp) = invalid_policy(p) {
+                return Ok(resp);
+            }
+            let ids = match signatory_ids(&state, &p.signatories).await? {
+                Ok(ids) => ids,
+                Err(resp) => return Ok(resp),
+            };
+            if is_external {
+                if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                    return Ok(resp);
+                }
+            }
+            Some(AccessPolicy {
+                threshold_k: p.threshold_k,
+                signatories: ids,
+            })
+        }
+    };
+    if let Some((_, SqlxJson(has), has_policy)) = &existed {
+        let missing = missing_protections(
+            has,
+            has_policy.as_ref().map(|p| &p.0),
+            &req.flags.clone().unwrap_or_default(),
+            policy.as_ref(),
+        );
+        if let Some(resp) = refuse_missing_protections(&req.resource_name, &missing) {
+            return Ok(resp);
+        }
+    }
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &req.resource_name,
+        action,
+        action_name(action),
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+
     let now = chrono::Utc::now();
-    let mut response = if let Some((existing_id, _)) = existed {
+    let mut response = if let Some((existing_id, _, _)) = existed {
         // A rotation replaces the key it names and no other: `$11` makes the
         // update a compare-and-swap against a store that raced it.
         let updated = sqlx::query(
@@ -1324,53 +1519,12 @@ pub async fn store_data(
     } else {
         let new_id = Id::new(32).to_hex();
         let flags_value = SqlxJson(req.flags.clone().unwrap_or_default());
-        // Validate access policy if provided.
-        if let Some(p) = &req.access_policy {
-            if let Some(resp) = invalid_policy(p) {
-                return Ok(resp);
-            }
-        }
-        // Translate signatories (caller-supplied client *names*) into opaque
-        // client ids before persisting, so the access_policy JSONB never
-        // holds plaintext identifiers.
-        let policy_value = match req.access_policy.as_ref() {
-            None => None,
-            Some(p) => {
-                let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
-                for name in &p.signatories {
-                    let row: Option<(String,)> = sqlx::query_as(
-                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
-                    )
-                    .bind(client_name_id_hex(&state.name_index_key, name))
-                    .fetch_optional(&state.db)
-                    .await
-                    .map_err(actix_web::error::ErrorInternalServerError)?;
-                    match row {
-                        Some((cid,)) => {
-                            if !ids.contains(&cid) {
-                                ids.push(cid)
-                            }
-                        }
-                        None => {
-                            return Ok(err(
-                                StatusCode::BAD_REQUEST,
-                                "unknown_signatory",
-                                format!("signatory '{name}' is not a known client"),
-                            ))
-                        }
-                    }
-                }
-                if is_external {
-                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
-                        return Ok(resp);
-                    }
-                }
-                Some(SqlxJson(serde_json::json!({
-                    "threshold_k": p.threshold_k,
-                    "signatories": ids,
-                })))
-            }
-        };
+        let policy_value = policy.as_ref().map(|p| {
+            SqlxJson(serde_json::json!({
+                "threshold_k": p.threshold_k,
+                "signatories": p.signatories,
+            }))
+        });
         let resource_name_enc = enc_str(&state.metadata_enc_key, &req.resource_name)
             .map_err(|e| actix_web::error::ErrorInternalServerError(e))?;
         sqlx::query(
@@ -1419,7 +1573,6 @@ pub async fn store_data(
     )
     .await
     .map_err(actix_web::error::ErrorInternalServerError)?;
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -1564,10 +1717,11 @@ pub async fn retrieve_data(
         ));
     }
 
-    // An external secret sealed under someone else's CMK: a reader that says
-    // which key it holds (share_api::HELD_KEY_HEADER) and doesn't hold the
-    // current one is told so here, before any gate runs or the read counts.
-    // Clients that don't send the header get the envelope as before.
+    // An external secret sealed under someone else's CMK: a reader that doesn't
+    // say it holds the current key (share_api::HELD_KEY_HEADER) is told it
+    // needs it here, before any gate runs or the read counts. What it would
+    // get is an envelope it can't open, and for a burn-after-reading secret,
+    // nobody would any more.
     let mut served_key_id: Option<String> = None;
     // The sealer fetching the secret to rotate its key (share_api::
     // rotation_read): every gate below still applies, but the read isn't
@@ -1589,8 +1743,8 @@ pub async fn retrieve_data(
             .headers()
             .get(share_api::HELD_KEY_HEADER)
             .and_then(|v| v.to_str().ok());
-        if let (Some(sealer), Some(kid), Some(held)) = (&sealed_by, &key_id, held) {
-            if *sealer != client.id && held != kid {
+        if let (Some(sealer), Some(kid)) = (&sealed_by, &key_id) {
+            if *sealer != client.id && held != Some(kid.as_str()) {
                 return share_api::key_needed(
                     &state,
                     share_api::ItemKind::Secret,
@@ -1692,8 +1846,24 @@ pub async fn retrieve_data(
         }
     }
 
-    // Every gate passed: spend the K-of-N approval now, before the read is
-    // claimed, so a request consumed concurrently costs no read.
+    // Every gate passed. Claim the rule's use first: a read it has none left
+    // for doesn't use up anyone's approval.
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &res_name,
+        AclAction::Read,
+        "read",
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+
+    // Then spend the K-of-N approval, before the read is claimed, so a
+    // request consumed concurrently costs no read.
     if let Some(r) = kofn {
         if let Some(resp) = r.commit(&state, &client).await? {
             return Ok(resp);
@@ -1823,7 +1993,6 @@ pub async fn retrieve_data(
         None
     };
 
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -1923,12 +2092,24 @@ pub async fn delete_data(
             format!("not permitted to delete '{resource_name}'"),
         ));
     }
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &resource_name,
+        AclAction::Delete,
+        "delete",
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
     sqlx::query("DELETE FROM blackbook_secrets WHERE resource_id = $1")
         .bind(&res_id)
         .execute(&state.db)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -2188,6 +2369,28 @@ pub async fn cleanup_secrets(
 
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
+/// Deletes a blob written for an upload that then didn't go through, whatever
+/// the reason: an error returned early, or the request dropped halfway.
+struct BlobGuard(Option<PathBuf>);
+
+impl BlobGuard {
+    /// The upload is about to be committed. From here on the blob stays, even
+    /// if the commit fails: a connection lost at that moment leaves it unknown
+    /// whether the file is there, and a stray blob is better than a file
+    /// without its contents.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for BlobGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn upload_file(
     state: web::Data<AppState>,
     path: web::Path<String>,
@@ -2244,8 +2447,15 @@ pub async fn upload_file(
     };
 
     let name_id = name_id_hex(&state.name_index_key, &domain_id, &name);
-    let existing: Option<(String, String, SqlxJson<ResourceFlags>)> = sqlx::query_as(
-        "SELECT id, content_id, flags FROM blackbook_pages WHERE domain_id = $1 AND name_id = $2",
+    type Existing = (
+        String,
+        String,
+        SqlxJson<ResourceFlags>,
+        Option<SqlxJson<AccessPolicy>>,
+    );
+    let existing: Option<Existing> = sqlx::query_as(
+        "SELECT id, content_id, flags, access_policy FROM blackbook_pages
+         WHERE domain_id = $1 AND name_id = $2",
     )
     .bind(&domain_id)
     .bind(&name_id)
@@ -2254,7 +2464,7 @@ pub async fn upload_file(
     .map_err(actix_web::error::ErrorInternalServerError)?;
 
     // Read-only-by-default + immutability, matching secrets.
-    if let Some((_, _, SqlxJson(existing_flags))) = &existing {
+    if let Some((_, _, SqlxJson(existing_flags), _)) = &existing {
         if existing_flags.no_overwrite {
             audit(
                 &state.db,
@@ -2329,8 +2539,8 @@ pub async fn upload_file(
         ));
     }
 
-    // Build flags + K-of-N policy (only applied on create; overwrite keeps the
-    // resource's existing policy, like secrets).
+    // Build flags + K-of-N policy. They're applied when the file is created; a
+    // store over one that lacks them is refused below, as for secrets.
     let flags = pol.flags();
     let access_policy = pol
         .access_policy(upload_headers.signatories.as_deref())
@@ -2490,15 +2700,6 @@ pub async fn upload_file(
     };
     let ciphertext = stored_bytes;
 
-    // Persist the blob.
-    let new_content_id = Id::new(32).to_hex();
-    let storage_relpath = format!("{}", new_content_id);
-    let storage_full = state.data_dir.join("contents").join(&storage_relpath);
-    tokio::fs::write(&storage_full, &ciphertext)
-        .await
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    let ciphertext_size = ciphertext.len() as i64;
-
     // Key sharing (share_api.rs), as for secrets: who sealed a client-side
     // file, and the id of its data key when that's sealed under the CMK.
     let sealed_by: Option<&str> = (is_external || is_resident).then_some(client.id.as_str());
@@ -2511,7 +2712,7 @@ pub async fn upload_file(
     };
     if let Some(rotates) = pol.rotates.as_deref() {
         let current: Option<(bool, Option<String>, Option<String>)> = match &existing {
-            Some((id, _, _)) => sqlx::query_as(
+            Some((id, _, _, _)) => sqlx::query_as(
                 "SELECT is_external AND external_kind = 1, sealed_by, key_id
                  FROM blackbook_pages WHERE id = $1",
             )
@@ -2528,9 +2729,63 @@ pub async fn upload_file(
         }
     }
 
+    let policy = match &access_policy {
+        None => None,
+        Some(p) => {
+            let ids = match signatory_ids(&state, &p.signatories).await? {
+                Ok(ids) => ids,
+                Err(resp) => return Ok(resp),
+            };
+            if is_external {
+                if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
+                    return Ok(resp);
+                }
+            }
+            Some(AccessPolicy {
+                threshold_k: p.threshold_k,
+                signatories: ids,
+            })
+        }
+    };
+    if let Some((_, _, SqlxJson(has), has_policy)) = &existing {
+        let missing = missing_protections(
+            has,
+            has_policy.as_ref().map(|p| &p.0),
+            &flags,
+            policy.as_ref(),
+        );
+        if let Some(resp) = refuse_missing_protections(&name, &missing) {
+            return Ok(resp);
+        }
+    }
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &name,
+        action,
+        &format!("file.{}", action_name(action)),
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+
+    // Persist the blob, now that nothing is left to refuse the upload for. If
+    // the database doesn't take it after all, the guard deletes it again.
+    let new_content_id = Id::new(32).to_hex();
+    let storage_relpath = new_content_id.clone();
+    let storage_full = state.data_dir.join("contents").join(&storage_relpath);
+    let blob = BlobGuard(Some(storage_full.clone()));
+    tokio::fs::write(&storage_full, &ciphertext)
+        .await
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    let ciphertext_size = ciphertext.len() as i64;
+
     // Update DB. Replace-or-insert with old-blob cleanup.
     let now = chrono::Utc::now();
-    let mut response = if let Some((page_id, old_content_id, _)) = existing {
+    let mut response = if let Some((page_id, old_content_id, _, _)) = existing {
         let mut tx = state
             .db
             .begin()
@@ -2582,8 +2837,6 @@ pub async fn upload_file(
         .map_err(actix_web::error::ErrorInternalServerError)?
         .rows_affected();
         if updated == 0 {
-            drop(tx);
-            let _ = tokio::fs::remove_file(&storage_full).await;
             return Ok(err(
                 StatusCode::CONFLICT,
                 "key_changed",
@@ -2597,6 +2850,7 @@ pub async fn upload_file(
             .execute(&mut *tx)
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
+        blob.keep();
         tx.commit()
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
@@ -2640,45 +2894,11 @@ pub async fn upload_file(
         let size_enc = enc_field(&state.metadata_enc_key, &plaintext_size.to_be_bytes())
             .map_err(|e| actix_web::error::ErrorInternalServerError(e))?;
         let hash_id = file_hash_id_hex(&state.name_index_key, &plaintext_hash);
-        // Translate K-of-N signatory names → opaque client ids before storing,
-        // so the access_policy JSONB never holds plaintext identifiers.
-        let policy_value = match &access_policy {
-            None => None,
-            Some(p) => {
-                let mut ids: Vec<String> = Vec::with_capacity(p.signatories.len());
-                for sig in &p.signatories {
-                    let row: Option<(String,)> = sqlx::query_as(
-                        "SELECT id FROM blackbook_clients WHERE name_id = $1 AND revoked_at IS NULL",
-                    )
-                    .bind(client_name_id_hex(&state.name_index_key, sig))
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(actix_web::error::ErrorInternalServerError)?;
-                    match row {
-                        Some((cid,)) => {
-                            if !ids.contains(&cid) {
-                                ids.push(cid)
-                            }
-                        }
-                        None => {
-                            return Ok(err(
-                                StatusCode::BAD_REQUEST,
-                                "unknown_signatory",
-                                format!("signatory '{sig}' is not a known client"),
-                            ))
-                        }
-                    }
-                }
-                if is_external {
-                    if let Some(resp) = unrotatable_policy(&client.id, &ids, p.threshold_k) {
-                        return Ok(resp);
-                    }
-                }
-                Some(SqlxJson(serde_json::json!({
-                    "threshold_k": p.threshold_k, "signatories": ids,
-                })))
-            }
-        };
+        let policy_value = policy.as_ref().map(|p| {
+            SqlxJson(serde_json::json!({
+                "threshold_k": p.threshold_k, "signatories": p.signatories,
+            }))
+        });
         sqlx::query(
             "INSERT INTO blackbook_pages
                 (id, name_enc, name_id, owner_id, content_id, wrapped_dek,
@@ -2710,6 +2930,7 @@ pub async fn upload_file(
         .execute(&mut *tx)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
+        blob.keep();
         tx.commit()
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
@@ -2731,7 +2952,6 @@ pub async fn upload_file(
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?;
 
-    acl_record_use(&state.db, &decision).await;
     let note = if pol.rotates.is_some() {
         format!("{plaintext_size}b, key rotation")
     } else {
@@ -2895,8 +3115,8 @@ pub async fn download_file(
         ));
     }
     // As in retrieve_data: an external file sealed under someone else's CMK,
-    // and a reader that holds an older key or none, is answered here, before
-    // any gate runs or the read counts.
+    // and a reader that holds an older key or none, or doesn't say, is
+    // answered here, before any gate runs or the read counts.
     let mut served_key_id: Option<String> = None;
     // And a rotation read, as there: not counted against the read limits.
     let rotate_hdr = http_req
@@ -2915,8 +3135,8 @@ pub async fn download_file(
             .headers()
             .get(share_api::HELD_KEY_HEADER)
             .and_then(|v| v.to_str().ok());
-        if let (Some(sealer), Some(kid), Some(held)) = (&sealed_by, &key_id, held) {
-            if *sealer != client.id && held != kid {
+        if let (Some(sealer), Some(kid)) = (&sealed_by, &key_id) {
+            if *sealer != client.id && held != Some(kid.as_str()) {
                 return share_api::key_needed(
                     &state,
                     share_api::ItemKind::File,
@@ -3014,8 +3234,21 @@ pub async fn download_file(
         }
     }
 
-    // Every gate passed: spend the K-of-N approval now, before the read is
-    // claimed, so a request consumed concurrently costs no read.
+    // Every gate passed. As for secrets: the rule's use, then the K-of-N
+    // approval, then the read.
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &name,
+        AclAction::Read,
+        "file.read",
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
     if let Some(r) = kofn {
         if let Some(resp) = r.commit(&state, &client).await? {
             return Ok(resp);
@@ -3131,7 +3364,6 @@ pub async fn download_file(
             None
         };
 
-        acl_record_use(&state.db, &decision).await;
         audit(
             &state.db,
             &state.audit_hmac_key,
@@ -3284,7 +3516,6 @@ pub async fn download_file(
         None
     };
 
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -3427,13 +3658,25 @@ pub async fn delete_file(
             format!("not permitted to delete '{name}'"),
         ));
     }
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &name,
+        AclAction::Delete,
+        "file.delete",
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
     sqlx::query("DELETE FROM blackbook_pages WHERE id = $1")
         .bind(&page_id)
         .execute(&state.db)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
     let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&storage_path)).await;
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -3659,6 +3902,20 @@ pub async fn rotate_file(
         ));
     }
 
+    if let Some(resp) = claim_use(
+        &state,
+        &client,
+        &domain_id,
+        &name,
+        AclAction::Update,
+        "file.rotate",
+        decision,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+
     // Re-encrypt with new DEK.
     use rand::RngCore;
     let mut new_dek = [0u8; 32];
@@ -3717,7 +3974,6 @@ pub async fn rotate_file(
         .map_err(actix_web::error::ErrorInternalServerError)?;
     let _ = tokio::fs::remove_file(state.data_dir.join("contents").join(&old_storage)).await;
 
-    acl_record_use(&state.db, &decision).await;
     audit(
         &state.db,
         &state.audit_hmac_key,
@@ -4072,6 +4328,20 @@ pub async fn grant_acl(
             "validation_error",
             "rate_max and rate_period_secs must be set together",
         ));
+    }
+    // None of these would limit anything.
+    for (what, n) in [
+        ("max_uses", req.max_uses),
+        ("rate_max", req.rate_max),
+        ("rate_period_secs", req.rate_period_secs),
+    ] {
+        if n.is_some_and(|n| n < 1) {
+            return Ok(err(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                format!("{what} must be at least 1"),
+            ));
+        }
     }
     if let Some(sched) = &req.schedule {
         // Validate against a reference time; a parse error means a bad schedule.
@@ -5193,21 +5463,6 @@ fn grants_to_spend(
         .collect()
 }
 
-/// Increment `use_count` on each named advance grant (best-effort).
-async fn consume_grant_uses(db: &PgPool, grant_ids: &[String]) {
-    for id in grant_ids {
-        if let Err(e) = sqlx::query(
-            "UPDATE blackbook_access_grants SET use_count = use_count + 1 WHERE id = $1",
-        )
-        .bind(id)
-        .execute(db)
-        .await
-        {
-            log::warn!("advance-grant use_count bump failed for {id}: {e}");
-        }
-    }
-}
-
 /// What the K-of-N gate decided for a read.
 enum KofnVerdict {
     /// Refused (412 / 403): return this response.
@@ -5229,20 +5484,27 @@ struct KofnRelease {
 }
 
 impl KofnRelease {
-    /// Spends the approval: marks the request consumed (only if nobody else
-    /// consumed it meanwhile) and bumps the advance grants' uses. Returns a
-    /// 412 if the request was consumed concurrently.
+    /// Spends the approval: marks the request consumed and counts a use of each
+    /// advance grant, all of it or nothing. Returns a 412 if the request was
+    /// consumed meanwhile, or a grant was used up, revoked or ran out: what
+    /// was approved then no longer is.
     async fn commit(
         self,
         state: &AppState,
         client: &AuthenticatedClient,
     ) -> Result<Option<HttpResponse>> {
+        // Returning before the commit rolls all of it back.
+        let mut tx = state
+            .db
+            .begin()
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
         if let Some(rid) = &self.request_id {
             let affected = sqlx::query(
                 "UPDATE blackbook_access_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND consumed_at IS NULL",
             )
             .bind(rid)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await
             .map_err(actix_web::error::ErrorInternalServerError)?
             .rows_affected();
@@ -5254,7 +5516,32 @@ impl KofnRelease {
                 )));
             }
         }
-        consume_grant_uses(&state.db, &self.grants).await;
+        // Always in the same order, so that two reads can't each hold the
+        // grant the other waits for.
+        let mut grants = self.grants.clone();
+        grants.sort_unstable();
+        for id in &grants {
+            let affected = sqlx::query(
+                "UPDATE blackbook_access_grants SET use_count = use_count + 1
+                 WHERE id = $1 AND revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+                   AND (max_uses IS NULL OR use_count < max_uses)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?
+            .rows_affected();
+            if affected == 0 {
+                return Ok(Some(err(
+                    StatusCode::PRECONDITION_FAILED,
+                    "approval_pending",
+                    "an advance approval this read needed was just used up or revoked; try again",
+                )));
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(actix_web::error::ErrorInternalServerError)?;
         audit(
             &state.db,
             &state.audit_hmac_key,
@@ -6388,6 +6675,18 @@ impl AuditCheck {
     }
 }
 
+/// Why verification fails on a checkpoint that records tampering found before
+/// this server started, if it does.
+fn earlier_findings(cp: Option<&audit_integrity::HeadCheckpoint>) -> Option<String> {
+    let found = &cp?.findings;
+    (!found.is_empty()).then(|| {
+        format!(
+            "found earlier, and recorded in the head checkpoint until someone deals with it: {}",
+            found.join("; ")
+        )
+    })
+}
+
 /// Check the whole audit log, reporting the first problem found:
 ///
 /// 1. The head checkpoint file authenticates and hasn't gone backwards.
@@ -6397,9 +6696,10 @@ impl AuditCheck {
 /// 4. The database still holds the checkpointed head row, with its hash, and
 ///    no fewer rows before it than the checkpoint recorded.
 ///
-/// Before those, it fails on anything found while the server ran: a trigger,
-/// rule or row-level security on the audit tables besides the guard, or a row
-/// this server wrote that has since vanished (`audit_integrity::findings`).
+/// Before those, it fails on anything found while a server ran, this one or
+/// (from the checkpoint) an earlier one: a trigger, rule or row-level security
+/// on the audit tables besides the guard, or a row the server wrote that has
+/// since vanished (`audit_integrity::findings`).
 /// Gaps in the id sequence are reported, not failed on.
 ///
 /// The caller holds the head lock, so the checkpoint can't move meanwhile.
@@ -6413,7 +6713,9 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         gaps: Vec::new(),
     };
     audit_integrity::confirm_written(&state.db, key).await;
-    audit_integrity::inspect_guard(&state.db).await;
+    if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+        return Ok(out.fail(None, e));
+    }
     let findings = audit_integrity::findings();
     if !findings.is_empty() {
         return Ok(out.fail(None, findings.join("; ")));
@@ -6423,6 +6725,9 @@ async fn check_audit_log(state: &AppState, head: &audit_integrity::HeadLock) -> 
         Ok(c) => c,
         Err(e) => return Ok(out.fail(None, e)),
     };
+    if let Some(why) = earlier_findings(out.checkpoint.as_ref()) {
+        return Ok(out.fail(None, why));
+    }
     // After reading the checkpoint, so the snapshot is never older than it.
     let (anchor, rows) = audit_snapshot(&state.db)
         .await
@@ -6566,6 +6871,7 @@ pub async fn verify_audit(
         }
         Some((_, why)) => {
             log::error!("AUDIT LOG TAMPERING DETECTED by audit --verify: {why}");
+            audit_integrity::persist_findings(&state.audit_hmac_key, &path, &mut head).await;
             audit(
                 &state.db,
                 &state.audit_hmac_key,
@@ -6669,8 +6975,9 @@ pub async fn audit_anchor_accept(
 
 /// At startup: write the first head checkpoint if there is none (MAC'ing any
 /// anchors from before anchors carried a MAC, if their archives prove them),
-/// check an existing one against the database, then move it forward every
-/// [`audit_integrity::CHECKPOINT_INTERVAL`] while rows are being added.
+/// check an existing one against the database, then move it forward
+/// [`audit_integrity::CHECKPOINT_DELAY`] after rows are added, and check the
+/// log every [`audit_integrity::CHECK_INTERVAL`] whether or not any were.
 /// Problems are logged loudly, never fatal: the server starts anyway, and
 /// `audit --verify` reports them.
 pub async fn start_audit_head_checkpoint(state: &AppState) {
@@ -6688,21 +6995,38 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
             );
             authenticate_legacy_anchors(state).await;
         }
-        audit_integrity::inspect_guard(&state.db).await;
+        if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+            log::warn!("audit: {e}");
+        }
         let _ = audit_integrity::advance_head(&state.db, &key, &path, &mut head).await;
+        if let Some(why) = earlier_findings(head.pinned()) {
+            log::error!("AUDIT LOG TAMPERING DETECTED: {why}");
+        }
     }
     let db = state.db.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(audit_integrity::CHECKPOINT_INTERVAL);
+        let mut tick = tokio::time::interval(audit_integrity::CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await; // completes at once; the checkpoint was just written
         let mut last_seen: Option<Option<i64>> = None;
+        let mut delay = audit_integrity::CHECKPOINT_DELAY;
         loop {
-            tick.tick().await;
             // Every interval, whether or not rows were added: a trigger that
             // deletes each new row leaves max(id) where it was.
+            let inspect = tokio::select! {
+                _ = tick.tick() => true,
+                () = audit_integrity::row_written() => {
+                    tokio::time::sleep(delay).await;
+                    false
+                }
+            };
+            let started = std::time::Instant::now();
             audit_integrity::confirm_written(&db, &key).await;
-            audit_integrity::inspect_guard(&db).await;
+            if inspect {
+                if let Err(e) = audit_integrity::inspect_guard(&db).await {
+                    log::warn!("audit: {e}");
+                }
+            }
             let newest: Option<i64> =
                 match sqlx::query_scalar("SELECT max(id) FROM blackbook_audit")
                     .fetch_one(&db)
@@ -6717,18 +7041,45 @@ pub async fn start_audit_head_checkpoint(state: &AppState) {
             // Only when rows were added (or removed) since the last step that
             // succeeded. A failed step (tampering found) runs, and logs, again
             // every interval until someone deals with it.
+            let mut head = audit_integrity::lock_head(&path).await;
             if last_seen == Some(newest) {
+                audit_integrity::persist_findings(&key, &path, &mut head).await;
                 continue;
             }
-            let mut head = audit_integrity::lock_head(&path).await;
             if audit_integrity::advance_head(&db, &key, &path, &mut head)
                 .await
                 .is_ok()
             {
                 last_seen = Some(newest);
             }
+            delay = audit_integrity::checkpoint_delay(started.elapsed());
         }
     });
+}
+
+/// When the server has stopped serving: check the rows it wrote last, and
+/// move the head checkpoint up to them, so that nothing is left for the next
+/// start to take on trust.
+async fn finish_audit_head(state: &AppState) {
+    let key = state.audit_hmac_key.as_slice();
+    let path = audit_head_path(state);
+    let last = async {
+        audit_integrity::confirm_written(&state.db, key).await;
+        let mut head = audit_integrity::lock_head(&path).await;
+        if audit_integrity::advance_head(&state.db, key, &path, &mut head)
+            .await
+            .is_err()
+        {
+            audit_integrity::persist_findings(key, &path, &mut head).await;
+        }
+    };
+    // Whoever stopped the server kills it if it takes too long.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), last)
+        .await
+        .is_err()
+    {
+        log::warn!("audit: no final head checkpoint: the database didn't answer in time");
+    }
 }
 
 /// MAC the archive anchors written before anchors carried one, oldest first,
@@ -6926,9 +7277,12 @@ pub async fn audit_archive_create(
             .json(serde_json::json!({"error": format!("refusing to archive: {why}")}))
     };
     audit_integrity::confirm_written(&state.db, key).await;
-    audit_integrity::inspect_guard(&state.db).await;
+    if let Err(e) = audit_integrity::inspect_guard(&state.db).await {
+        return Ok(refuse(e));
+    }
     let findings = audit_integrity::findings();
     if !findings.is_empty() {
+        audit_integrity::persist_findings(key, &head_path, &mut head).await;
         return Ok(refuse(findings.join("; ")));
     }
     let file = audit_integrity::read_checkpoint(key, &head_path).await;
@@ -6936,6 +7290,9 @@ pub async fn audit_archive_create(
         Ok(c) => c,
         Err(e) => return Ok(refuse(e)),
     };
+    if let Some(why) = earlier_findings(checkpoint.as_ref()) {
+        return Ok(refuse(why));
+    }
     let (anchor, rows) = audit_snapshot(&state.db)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?;
@@ -7120,6 +7477,22 @@ async fn prune_audit_rows(
     mac: &str,
 ) -> std::result::Result<u64, String> {
     let e = |e: sqlx::Error| format!("database: {e}");
+    if !audit_integrity::app_owns_tables(db).await.map_err(e)? {
+        // This role may not delete; the owner's function does, with the same
+        // checks as below (scripts/02-blackbook-audit-owner.sh).
+        let deleted: i64 =
+            sqlx::query_scalar("SELECT blackbook_audit_prune($1, $2, $3, $4, $5, $6)")
+                .bind(anchor_id)
+                .bind(last_id)
+                .bind(i64::try_from(expected).map_err(|e| e.to_string())?)
+                .bind(final_row_hash)
+                .bind(archive_file)
+                .bind(mac)
+                .fetch_one(db)
+                .await
+                .map_err(e)?;
+        return Ok(deleted.unsigned_abs());
+    }
     let mut tx = db.begin().await.map_err(e)?;
     // One prune at a time, across every server on this database.
     sqlx::query("SELECT pg_advisory_xact_lock(7919003)")
@@ -7902,6 +8275,7 @@ pub async fn run_server(
 
     // Tier 1: one shared, loose per-client network rate limiter across workers.
     let net_limiter = std::sync::Arc::new(crate::net_ratelimit::NetRateLimiter::from_env());
+    let at_the_end = state.clone();
 
     HttpServer::new(move || {
         let nl = net_limiter.clone();
@@ -8122,7 +8496,9 @@ pub async fn run_server(
     })
     .bind_openssl(bind_addr, acceptor)?
     .run()
-    .await
+    .await?;
+    finish_audit_head(&at_the_end).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8246,6 +8622,48 @@ mod tests {
         super::AccessPolicy {
             threshold_k: k,
             signatories: sigs.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_store_over_an_item_without_the_protection_asked_for_is_caught() {
+        use super::{missing_protections, ResourceFlags};
+        let none = ResourceFlags::default();
+        let mfa = ResourceFlags {
+            mfa_required: true,
+            ..Default::default()
+        };
+        let strict = ResourceFlags {
+            mfa_required: true,
+            delete_on_read: true,
+            max_reads: Some(3),
+            ..Default::default()
+        };
+        let two = policy(2, &["b", "c"]);
+        // Asking for nothing is fine, whatever the item has.
+        assert!(missing_protections(&strict, Some(&two), &none, None).is_empty());
+        // So is asking for what it has, in any order.
+        assert!(missing_protections(&strict, None, &mfa, None).is_empty());
+        let same = policy(2, &["c", "b"]);
+        assert!(missing_protections(&none, Some(&two), &none, Some(&same)).is_empty());
+        // Anything else is missing.
+        assert_eq!(
+            missing_protections(&none, None, &strict, Some(&two)),
+            ["mfa-required", "delete-on-read", "max-reads", "quorum"]
+        );
+        let five = ResourceFlags {
+            max_reads: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_protections(&strict, None, &five, None),
+            ["max-reads"]
+        );
+        for other in [policy(1, &["b", "c"]), policy(2, &["b", "d"])] {
+            assert_eq!(
+                missing_protections(&none, Some(&two), &none, Some(&other)),
+                ["quorum"]
+            );
         }
     }
 

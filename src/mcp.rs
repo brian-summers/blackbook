@@ -685,6 +685,25 @@ async fn call_online(cfg: &McpConfig, name: &str, args: &Value) -> Result<String
                 bb = bb.with_mfa(code.to_string());
             }
             let n = arg_str(args, "name")?;
+            // This can't open a client-side encrypted secret, so it mustn't
+            // read one: the read would count, and use up one that's deleted
+            // when read. (The server refuses such a read too, unless this
+            // profile sealed the secret itself.)
+            let external = |name: &str| {
+                format!(
+                    "secret '{name}' is client-side encrypted (external): the server only holds an \
+                     opaque envelope. Read it with the bbk CLI (which holds the client key). It \
+                     wasn't read here, so nothing was used up."
+                )
+            };
+            let listed = bb.list().await.map_err(|e| e.to_string())?;
+            if listed
+                .resources
+                .iter()
+                .any(|r| r.external && (r.resource_name == n || r.resource_id == n))
+            {
+                return Ok(external(n));
+            }
             let r = bb
                 .retrieve_with_request(n, arg_str_opt(args, "request_id"))
                 .await
