@@ -261,8 +261,8 @@ async fn lookup_by_token(
     }))
 }
 
-/// Outcome of an ACL check. `Allowed(acl_id)` returns the row that matched
-/// so the caller can increment `use_count` after a successful action.
+/// Outcome of an ACL check. `Allowed(acl_id)` names the rule that matched,
+/// one use of which the caller claims before it acts ([`acl_claim`]).
 #[derive(Debug, Clone)]
 pub enum AclDecision {
     AllowedAdmin,
@@ -307,6 +307,9 @@ pub async fn acl_check(
         return Ok(AclDecision::AllowedDomainAdmin);
     }
 
+    // A rule without limits goes before one with, so that a counted use isn't
+    // spent on what another rule allows anyway.
+    //
     // Patterns are AEAD-encrypted at rest, so SQL can't do the LIKE match
     // anymore. Pull every candidate grant that matches everything *but* the
     // pattern, then decrypt + match in Rust. Candidate set is small per
@@ -325,7 +328,7 @@ pub async fn acl_check(
            AND (a.expires_at IS NULL OR a.expires_at >  CURRENT_TIMESTAMP)
            AND (a.not_before IS NULL OR a.not_before <= CURRENT_TIMESTAMP)
            AND (a.max_uses   IS NULL OR a.use_count  <  a.max_uses)
-         ORDER BY a.granted_at DESC",
+         ORDER BY (a.max_uses IS NULL AND a.rate_max IS NULL) DESC, a.granted_at DESC",
     )
     .bind(domain_id).bind(&client.id).bind(action_bit(action))
     .fetch_all(db).await?;
@@ -473,11 +476,33 @@ pub fn rate_ok(
     }
 }
 
-/// Best-effort: bump the ACL row's `use_count` after a successful action, and
-/// advance the fixed-window rate counter (rolling the window if it elapsed).
-pub async fn acl_record_use(db: &PgPool, decision: &AclDecision) {
-    if let AclDecision::Allowed(id) = decision {
-        if let Err(e) = sqlx::query(
+/// Claim one use of the rule `decision` found, right before acting on it:
+/// count it against the rule's `max_uses` and rate limit, if it still has one
+/// to give. Returns whether the caller may go on.
+///
+/// Counting and checking are one statement, so when requests race for a rule's
+/// last use, one gets it. The others look again for a rule that allows them,
+/// as another may. A rule that was revoked or ran out since the check gives
+/// nothing either. A use claimed for an action that then fails stays used.
+pub async fn acl_claim(
+    db: &PgPool,
+    metadata_enc_key: &[u8],
+    client: &AuthenticatedClient,
+    domain_id: &str,
+    resource_name: &str,
+    action: AclAction,
+    decision: AclDecision,
+) -> sqlx::Result<bool> {
+    let mut decision = decision;
+    // Each round that fails has seen a rule go; more than a few means rules
+    // are being used up faster than this can look.
+    for _ in 0..8 {
+        let id = match decision {
+            AclDecision::AllowedAdmin | AclDecision::AllowedDomainAdmin => return Ok(true),
+            AclDecision::Denied => return Ok(false),
+            AclDecision::Allowed(id) => id,
+        };
+        let claimed = sqlx::query(
             "UPDATE blackbook_acl SET
                use_count = use_count + 1,
                rate_window_start = CASE
@@ -490,11 +515,33 @@ pub async fn acl_record_use(db: &PgPool, decision: &AclDecision) {
                  WHEN rate_window_start IS NULL
                    OR rate_window_start + (rate_period_secs * INTERVAL '1 second') <= CURRENT_TIMESTAMP
                  THEN 1 ELSE rate_count + 1 END
-             WHERE id = $1",
-        ).bind(id).execute(db).await {
-            log::warn!("ACL use_count/rate bump failed for {id}: {e}");
+             WHERE id = $1
+               AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+               AND (max_uses IS NULL OR use_count < max_uses)
+               AND (rate_max IS NULL OR rate_period_secs IS NULL
+                    OR rate_max <= 0 OR rate_period_secs <= 0
+                    OR rate_window_start IS NULL
+                    OR rate_window_start + (rate_period_secs * INTERVAL '1 second') <= CURRENT_TIMESTAMP
+                    OR rate_count < rate_max)",
+        )
+        .bind(id)
+        .execute(db)
+        .await?
+        .rows_affected();
+        if claimed == 1 {
+            return Ok(true);
         }
+        decision = acl_check(
+            db,
+            metadata_enc_key,
+            client,
+            domain_id,
+            resource_name,
+            action,
+        )
+        .await?;
     }
+    Ok(false)
 }
 
 /// Resolve a friendly domain name to its row id. `Ok(None)` if the domain

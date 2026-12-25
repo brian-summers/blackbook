@@ -760,6 +760,41 @@ has "it deletes the link, and not the file it points to" 'Deleted 1 link.*left: 
 refuse "afterwards bob isn't logged in" 'not logged in' bbk bob whoami
 says "and a second reset has nothing to do" 'Nothing to reset' bbk bob reset
 
+echo "== limits and protections hold"
+expect "admin stores capped in e2e" bbk admin put -D e2e capped "$SECRET"
+expect "admin lets alice read it 3 times" bbk admin acl grant -D e2e alice capped --read --max-uses 3
+expect "admin removes alice's domain-admin role, which would need no rule" \
+    bbk admin domain add-member e2e alice -r user
+got=0; pids=()
+for _ in 1 2 3 4 5 6 7 8 9 10; do bbk alice get -D e2e capped >/dev/null 2>&1 & pids+=($!); done
+for p in "${pids[@]}"; do if wait "$p"; then got=$((got + 1)); fi; done
+if [ "$got" -eq 3 ]; then ok "of 10 reads at once, 3 get it"; else bad "of 10 reads at once, 3 get it" "$got did"; fi
+refuse "a rule with no uses at all is refused" 'max_uses must be at least 1' \
+    bbk admin acl grant -D e2e alice capped --read --max-uses 0
+refuse "overwriting an item doesn't pretend to protect it" 'protections_differ' \
+    bbk admin put -D e2e capped changed --overwrite --mfa-required
+same "and leaves it as it was" "$SECRET" bbk admin get -D e2e capped
+expect "admin creates a signing key" bbk admin key create -D e2e e2e-signer --type ed25519
+JWSIN="$(printf '{"alg":"EdDSA"}' | base64 | tr -d '=\n').$(printf '{"sub":"admin"}' | base64 | tr -d '=\n')"
+refuse "it won't sign a token's bytes as raw data" 'token_input' \
+    bbk admin crypto sign -D e2e -k e2e-signer --text "$JWSIN"
+expect "it signs anything else" bbk admin crypto sign -D e2e -k e2e-signer --text "release 1.2.3"
+JWT=$(bbk admin crypto token issue -D e2e -k e2e-signer --sub e2e --ttl 5m 2>/dev/null | grep -oE 'ey[A-Za-z0-9_.-]+' | head -n 1 || true)
+says "and the token operation's tokens verify" '"?e2e"?' bbk admin crypto token verify -D e2e -k e2e-signer "${JWT:-none}"
+
+echo "== changing the master keyfile"
+openssl rand 32 > "$WORK/secrets/new_keyfile"
+if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 1000 ]; then chmod 644 "$WORK/secrets/new_keyfile"; fi
+says "rekey-dek wraps the master key under a new one, with the server up" 'under the new keyfile' \
+    compose run --rm --no-deps -T -v "$WORK/secrets/new_keyfile:/run/new_keyfile:ro" \
+    blackbook rekey-dek --new-keyfile /run/new_keyfile
+same "the running server goes on" "$SECRET" bbk admin get e2e-db-password
+# In place: the container has this very file mounted.
+cat "$WORK/secrets/new_keyfile" > "$WORK/secrets/master_keyfile"
+expect "it restarts with the new keyfile" compose restart blackbook
+expect "and is healthy on it" compose up -d --wait --wait-timeout 120 --no-build blackbook
+same "with every secret as it was" "$SECRET" bbk admin get e2e-db-password
+
 echo "== replacing the server's CA"
 rotate_ca() { compose exec -T blackbook /opt/blackbook/bin/bbk rotate-ca "$@"; }
 expect "alice seals an item under her own client master key" bbk alice put ca-ext "$SECRET" --external-key
