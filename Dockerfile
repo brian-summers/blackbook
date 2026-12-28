@@ -7,7 +7,7 @@
 # Stage 1: build. The Rust version matches rust-toolchain.toml (CI checks), and
 # the builder and runtime are both Debian trixie, so the binary links against
 # the glibc the runtime has.
-FROM rust:1.100.1-trixie@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539 AS builder
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 # A failure anywhere in a pipeline fails the step.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -41,7 +41,7 @@ RUN cargo build --release --locked \
          || { echo "error: target/release/bbk is the placeholder: cargo didn't rebuild it from src/" >&2; exit 1; }; }
 
 # Stage 2: runtime.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 LABEL org.opencontainers.image.title="Blackbook" \
       org.opencontainers.image.description="End-to-end-encrypted secrets engine: server and bbk CLI" \
