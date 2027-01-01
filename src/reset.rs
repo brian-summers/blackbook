@@ -2,7 +2,8 @@
 //! profile, so the CLI is as it was before its first login.
 //!
 //! That's each entry of [`ENTRIES`] under `~/.bbk`, and the unlock cache
-//! wherever else it is (`$XDG_RUNTIME_DIR/bbk-agent`). No profile is opened,
+//! wherever else it is (`$XDG_RUNTIME_DIR/bbk-agent`). Processes that hold
+//! unlocked keys in memory are ended first. No profile is opened,
 //! so it works without any passphrase, which is when it's most likely needed.
 //! Anything else in `~/.bbk` wasn't made by bbk: it's named, and left alone.
 //!
@@ -21,14 +22,14 @@ use std::path::{Path, PathBuf};
 /// it opens profiles without a passphrase. A new one must be added here, or
 /// `reset` leaves it behind.
 pub const ENTRIES: &[&str] = &[
-    "agent",        // the unlock cache, where there's no private runtime directory
+    "agent", // the unlock cache (files or sockets), where there's no private runtime directory
     "session.json", // the profile of the first versions, unencrypted
-    "profiles",     // <name>.json, and <name>.json.replaced-<time> from `login --replace`
-    "share",        // each profile's key store
-    "resident",     // resident files, and their index
-    "domains",      // each profile's default domain
-    "sync",         // each profile's sync settings and lock
-    "active",       // which profile is active
+    "profiles", // <name>.json, and <name>.json.replaced-<time> from `login --replace`
+    "share", // each profile's key store
+    "resident", // resident files, and their index
+    "domains", // each profile's default domain
+    "sync",  // each profile's sync settings and lock
+    "active", // which profile is active
 ];
 
 /// What a reset would delete, found by looking, without opening anything.
@@ -90,6 +91,18 @@ fn files(dir: &Path) -> Vec<String> {
         .into_iter()
         .filter(|n| dir.join(n).symlink_metadata().is_ok_and(|m| m.is_file()))
         .collect()
+}
+
+/// Whether an entry of an unlock cache stands for a key: a file with one, or
+/// the socket of a process that holds one (see `crate::unlock_agent`).
+fn holds_a_key(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| {
+        #[cfg(unix)]
+        if std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()) {
+            return true;
+        }
+        m.is_file()
+    })
 }
 
 /// The names in `dir`, or where it links to, sorted.
@@ -161,8 +174,8 @@ pub fn plan(bbk: &Path, agent_dirs: &[PathBuf]) -> Plan {
     }
     p.unlock_keys = caches
         .iter()
-        .flat_map(|d| files(d))
-        .filter(|n| !n.starts_with('.'))
+        .flat_map(|d| names(d).into_iter().map(move |n| (d, n)))
+        .filter(|(d, n)| !n.starts_with('.') && holds_a_key(&d.join(n)))
         .count();
     p.resident = files(&bbk.join("resident"))
         .iter()

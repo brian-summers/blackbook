@@ -2142,7 +2142,7 @@ pub async fn list_rotations(
             Some(
                 "its K-of-N policy can never let you read it, since your own approval doesn't \
                  count and it has fewer than K other active signatories, so it can't be rotated. \
-                 Store it again (--overwrite) with a policy you can meet (--quorum, --signatories)"
+                 Delete it, and store it again with a policy you can meet (--quorum, --signatories)"
                     .to_string(),
             )
         } else {
