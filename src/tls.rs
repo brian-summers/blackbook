@@ -22,6 +22,10 @@ use time::OffsetDateTime;
 
 const CA_LIFETIME_DAYS: i64 = 365 * 10;
 const SERVER_LIFETIME_DAYS: i64 = 365;
+/// The server issues itself a new certificate when it starts with less than
+/// this left on the old one: half its life, so a server restarted at least
+/// every six months never runs into the end of it.
+pub const SERVER_RENEW_DAYS: i64 = SERVER_LIFETIME_DAYS / 2;
 /// Default TTL for a client certificate when the caller doesn't specify one.
 pub const DEFAULT_CLIENT_TTL_DAYS: i64 = 30;
 /// Default TTL for admin certificates — long-lived to avoid lockout.
@@ -176,6 +180,13 @@ pub fn issue_client_cert(ca: &Ca, client_name: &str, ttl_days: i64) -> Result<Ce
 /// Wraps the CA so it can be stored in `AppState` (Arc-shared, immutable
 /// after startup; nobody re-keys mid-flight).
 pub type SharedCa = Arc<Ca>;
+
+/// SHA-256 hex of a CA certificate: what `openssl x509 -fingerprint -sha256`
+/// prints, for people to compare.
+pub fn ca_fingerprint(pem: &str) -> Result<String> {
+    use sha2::Digest as _;
+    Ok(hex::encode(sha2::Sha256::digest(pem_to_der(pem)?)))
+}
 
 /// SHA3-256 hex of the DER form of a PEM certificate.
 fn fingerprint_pem(pem: &str) -> Result<String> {

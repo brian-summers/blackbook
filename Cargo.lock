@@ -573,6 +573,7 @@ dependencies = [
  "tokio-util",
  "totp-rs",
  "uuid",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]

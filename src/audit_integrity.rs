@@ -14,11 +14,19 @@
 //!   row it has seen (id, hash, live row count, anchor) in its data directory,
 //!   outside the database, and moves it forward as rows are added. Verification
 //!   fails if that row is gone or changed. The checkpoint never moves backwards.
-//!   Rows written after the last checkpoint can still be removed without trace;
-//!   the window is [`CHECKPOINT_INTERVAL`], or since the last verify.
+//!   It follows each row within seconds ([`CHECKPOINT_DELAY`]), and once more
+//!   when the server stops.
+//! - **Findings.** Tampering noticed while the server runs (a row it wrote is
+//!   gone, the guard was dropped) is recorded in the checkpoint as well, so it
+//!   still fails verification after a restart, and until a person deals with it.
 //! - **The guard.** A trigger refuses `UPDATE`, `DELETE` and `TRUNCATE` on the
 //!   audit tables except inside the prune's own transaction. The table owner
-//!   can drop or disable it; the checkpoint is what catches that.
+//!   can drop or disable it.
+//! - **A separate owner.** The above detect; this prevents. Where
+//!   `scripts/02-blackbook-audit-owner.sh` has run, the tables belong to a role
+//!   nobody logs in as, and the server's role can only read and append, prune
+//!   through a function that deletes nothing but the oldest rows, and not touch
+//!   the guard ([`app_owns_tables`]).
 //!
 //! The decisions (MACs, the checkpoint format, the comparisons) are pure
 //! functions, unit-tested without a database; the server's audit endpoints and
@@ -35,10 +43,20 @@ use zeroize::Zeroizing;
 
 type HmacSha3 = Hmac<Sha3_256>;
 
-/// How often the server moves the head checkpoint forward while rows are
-/// being added. Truncating rows newer than the last checkpoint is undetectable,
-/// so this is the size of that window.
-pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the server inspects the guard, and checks the log against the
+/// head checkpoint whether or not rows were added.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long after a row is written the head checkpoint moves up to it. The
+/// rows of a burst share one.
+pub const CHECKPOINT_DELAY: Duration = Duration::from_secs(2);
+
+/// How long to wait before the next checkpoint when the last took `took`:
+/// [`CHECKPOINT_DELAY`], or longer on a log so large that counting its rows
+/// would otherwise take more than a twentieth of the time.
+pub fn checkpoint_delay(took: Duration) -> Duration {
+    (took * 20).clamp(CHECKPOINT_DELAY, CHECK_INTERVAL)
+}
 
 /// The transaction-local setting that lets the guard trigger through the one
 /// legitimate deletion (the prune) and the one legitimate update (MAC'ing a
@@ -49,7 +67,13 @@ const ANCHOR_KEY_LABEL: &[u8] = b"blackbook-audit-anchor-key/v1";
 const HEAD_KEY_LABEL: &[u8] = b"blackbook-audit-head-key/v1";
 const ANCHOR_TAG: &[u8] = b"blackbook-audit-anchor/v1\0";
 const HEAD_TAG: &[u8] = b"blackbook-audit-head/v1\0";
-const HEAD_VERSION: u8 = 1;
+/// A checkpoint without findings, which versions up to 0.5.1 read too.
+const HEAD_V1: u8 = 1;
+/// One with findings. An older version refuses it, so going back to one can't
+/// make them disappear.
+const HEAD_V2: u8 = 2;
+/// The most findings a checkpoint keeps. The first say what happened.
+const MAX_FINDINGS: usize = 50;
 
 /// A key for one purpose, derived from the audit MAC key with HMAC as the PRF,
 /// so an anchor MAC can never be replayed as a head MAC or as a row hash.
@@ -230,24 +254,29 @@ pub struct HeadCheckpoint {
     pub live_count: i64,
     pub anchor_through_id: i64,
     pub written_at: String,
+    /// Tampering found while the server ran. Verification fails while there
+    /// are any. They're carried from one checkpoint to the next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
     pub mac: String,
 }
 
-fn head_hmac(
-    audit_key: &[u8],
-    last_id: i64,
-    row_hash: &[u8; 32],
-    live_count: i64,
-    anchor_through_id: i64,
-    written_at: &str,
-) -> HmacSha3 {
+/// The MAC over every field of `cp` but the MAC itself; `row_hash` is its
+/// `row_hash`, decoded.
+fn head_hmac(audit_key: &[u8], cp: &HeadCheckpoint, row_hash: &[u8; 32]) -> HmacSha3 {
     let mut m = keyed(audit_key, HEAD_KEY_LABEL, HEAD_TAG);
-    m.update(&[HEAD_VERSION]);
-    m.update(&last_id.to_be_bytes());
+    m.update(&[cp.v]);
+    m.update(&cp.last_id.to_be_bytes());
     m.update(row_hash);
-    m.update(&live_count.to_be_bytes());
-    m.update(&anchor_through_id.to_be_bytes());
-    put_str(&mut m, written_at);
+    m.update(&cp.live_count.to_be_bytes());
+    m.update(&cp.anchor_through_id.to_be_bytes());
+    put_str(&mut m, &cp.written_at);
+    if cp.v != HEAD_V1 {
+        m.update(&(cp.findings.len() as u64).to_be_bytes());
+        for f in &cp.findings {
+            put_str(&mut m, f);
+        }
+    }
     m
 }
 
@@ -260,25 +289,44 @@ impl HeadCheckpoint {
         anchor_through_id: i64,
         written_at: String,
     ) -> Self {
-        let mac = head_hmac(
-            audit_key,
-            last_id,
-            row_hash,
-            live_count,
-            anchor_through_id,
-            &written_at,
-        )
-        .finalize()
-        .into_bytes();
         HeadCheckpoint {
-            v: HEAD_VERSION,
+            v: HEAD_V1,
             last_id,
             row_hash: hex::encode(row_hash),
             live_count,
             anchor_through_id,
             written_at,
-            mac: hex::encode(mac),
+            findings: Vec::new(),
+            mac: String::new(),
         }
+        .sealed(audit_key, row_hash)
+    }
+
+    fn sealed(mut self, audit_key: &[u8], row_hash: &[u8; 32]) -> Self {
+        self.mac = hex::encode(
+            head_hmac(audit_key, &self, row_hash)
+                .finalize()
+                .into_bytes(),
+        );
+        self
+    }
+
+    /// This checkpoint with `found` recorded as well, sealed again; `None` if
+    /// it has them all, or has no room.
+    pub fn with_findings(&self, audit_key: &[u8], found: &[String]) -> Option<Self> {
+        let mut cp = self.clone();
+        for f in found {
+            if cp.findings.len() < MAX_FINDINGS && !cp.findings.contains(f) {
+                cp.findings.push(f.clone());
+            }
+        }
+        if cp.findings.len() == self.findings.len() {
+            return None;
+        }
+        cp.v = HEAD_V2;
+        // It was decoded or sealed here, so its hash is hex.
+        let hash = hex32(&cp.row_hash)?;
+        Some(cp.sealed(audit_key, &hash))
     }
 
     /// The file's contents.
@@ -294,7 +342,10 @@ impl HeadCheckpoint {
     pub fn decode(audit_key: &[u8], bytes: &[u8]) -> Result<Self, String> {
         let cp: HeadCheckpoint =
             serde_json::from_slice(bytes).map_err(|e| format!("not a head checkpoint: {e}"))?;
-        if cp.v != HEAD_VERSION {
+        if !matches!(
+            (cp.v, cp.findings.is_empty()),
+            (HEAD_V1, true) | (HEAD_V2, false)
+        ) {
             return Err(format!("unknown head checkpoint version {}", cp.v));
         }
         if cp.last_id < 0 || cp.live_count < 0 || cp.anchor_through_id < 0 {
@@ -302,16 +353,9 @@ impl HeadCheckpoint {
         }
         let hash = hex32(&cp.row_hash).ok_or("row_hash is not 32-byte hex")?;
         let mac = hex::decode(&cp.mac).map_err(|_| "mac is not hex")?;
-        head_hmac(
-            audit_key,
-            cp.last_id,
-            &hash,
-            cp.live_count,
-            cp.anchor_through_id,
-            &cp.written_at,
-        )
-        .verify_slice(&mac)
-        .map_err(|_| "its MAC doesn't verify")?;
+        head_hmac(audit_key, &cp, &hash)
+            .verify_slice(&mac)
+            .map_err(|_| "its MAC doesn't verify")?;
         Ok(cp)
     }
 }
@@ -462,14 +506,16 @@ pub fn next_checkpoint(
             return Ok(None);
         }
     }
-    Ok(Some(HeadCheckpoint::seal(
+    let next = HeadCheckpoint::seal(
         audit_key,
         last_id,
         &hash,
         view.live_count,
         view.start.through_id,
         now,
-    )))
+    );
+    let found = current.map_or(&[][..], |c| &c.findings);
+    Ok(Some(next.with_findings(audit_key, found).unwrap_or(next)))
 }
 
 /// The head checkpoint file as found on disk.
@@ -524,6 +570,12 @@ pub fn reference_checkpoint(
                     "the head checkpoint file was rolled back from row id {} to {}",
                     p.last_id, f.last_id
                 ))
+            } else if p.findings.iter().any(|x| !f.findings.contains(x)) {
+                Err(
+                    "the head checkpoint file was replaced by one without the tampering it had \
+                     recorded"
+                        .into(),
+                )
             } else {
                 Ok(Some(f.clone()))
             }
@@ -714,10 +766,51 @@ async fn head_view(
     })
 }
 
+/// Write `next` to the checkpoint file, and pin it.
+async fn write_head(
+    path: &Path,
+    lock: &mut HeadLock,
+    next: HeadCheckpoint,
+) -> Result<Option<HeadCheckpoint>, String> {
+    let bytes = next.encode();
+    let target = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_private_atomic(&target, &bytes))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(|e| {
+            log::error!(
+                "audit head checkpoint {}: can't write it: {e}",
+                path.display()
+            );
+            e
+        })?;
+    *lock.pinned = Some(next.clone());
+    Ok(Some(next))
+}
+
+/// Record the findings so far in the head checkpoint, as it stands, so that
+/// they outlive this process. For when the checkpoint can't or mustn't move.
+pub async fn persist_findings(audit_key: &[u8], path: &Path, lock: &mut HeadLock) {
+    let found = findings();
+    if found.is_empty() {
+        return;
+    }
+    let file = read_checkpoint(audit_key, path).await;
+    // With no checkpoint yet, or one that's itself suspect, there's nothing to
+    // add them to; a suspect one fails verification by itself.
+    if let Ok(Some(current)) = reference_checkpoint(lock.pinned(), &file) {
+        if let Some(next) = current.with_findings(audit_key, &found) {
+            let _ = write_head(path, lock, next).await;
+        }
+    }
+}
+
 /// Move the head checkpoint up to the database's newest row, if the database
-/// still holds everything the current checkpoint recorded. If it doesn't,
-/// log it loudly and keep the checkpoint as it is: `audit --verify` then
-/// reports the tampering. Returns the checkpoint written, if any.
+/// still holds everything the current checkpoint recorded, and record the
+/// findings so far in it. If it doesn't, log it loudly and keep the checkpoint
+/// as it is: `audit --verify` then reports the tampering. Returns the
+/// checkpoint written, if any.
 pub async fn advance_head(
     pool: &sqlx::PgPool,
     audit_key: &[u8],
@@ -748,26 +841,36 @@ pub async fn advance_head(
             }
         })?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    let Some(next) = next_checkpoint(audit_key, current.as_ref(), &view, now).map_err(tampering)?
-    else {
+    let moved = next_checkpoint(audit_key, current.as_ref(), &view, now).map_err(tampering)?;
+    let found = findings();
+    let next = match (moved, &current) {
+        (Some(next), _) => Some(next.with_findings(audit_key, &found).unwrap_or(next)),
+        (None, Some(c)) => c.with_findings(audit_key, &found),
+        (None, None) => None,
+    };
+    let Some(next) = next else {
         *lock.pinned = current;
         return Ok(None);
     };
-    let bytes = next.encode();
-    let target = path.to_path_buf();
-    tokio::task::spawn_blocking(move || write_private_atomic(&target, &bytes))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
-        .map_err(|e| {
-            log::error!(
-                "audit head checkpoint {}: can't write it: {e}",
-                path.display()
-            );
-            e
-        })?;
-    *lock.pinned = Some(next.clone());
-    Ok(Some(next))
+    write_head(path, lock, next).await
+}
+
+// ---------------------------------------------------------------------------
+// Who owns the tables
+// ---------------------------------------------------------------------------
+
+/// Whether the role this server connects as owns the audit tables, or will
+/// once it has created them. It doesn't where `scripts/02-blackbook-audit-owner.sh`
+/// has run: then it can't change their definition or the guard, and mustn't
+/// try, and it deletes and seals through that script's functions.
+pub async fn app_owns_tables(pool: &sqlx::PgPool) -> sqlx::Result<bool> {
+    let owns: Option<bool> = sqlx::query_scalar(
+        "SELECT pg_has_role(current_user, relowner, 'USAGE') FROM pg_class
+         WHERE oid = to_regclass('blackbook_audit')",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(owns.unwrap_or(true))
 }
 
 // ---------------------------------------------------------------------------
@@ -795,9 +898,9 @@ $guard$"#;
 
 /// (Re)install the guard on both audit tables, on every start, so a trigger
 /// that was dropped or disabled is back after a restart. `ENABLE ALWAYS` keeps
-/// it firing under `session_replication_role = replica` too. The owner of the
-/// tables can still drop or disable it; the head checkpoint detects what that
-/// allows, except for rows newer than the last checkpoint.
+/// it firing under `session_replication_role = replica` too. Only for a role
+/// that owns the tables ([`app_owns_tables`]), and it can drop or disable the
+/// guard as well; [`inspect_guard`] and the head checkpoint notice.
 pub async fn install_guard(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     // Two servers starting at once would otherwise race on the same objects.
@@ -828,6 +931,14 @@ pub async fn set_anchor_mac(
     anchor_row_id: i64,
     mac: &str,
 ) -> sqlx::Result<()> {
+    if !app_owns_tables(pool).await? {
+        sqlx::query("SELECT blackbook_audit_set_anchor_mac($1, $2)")
+            .bind(anchor_row_id)
+            .bind(mac)
+            .execute(pool)
+            .await?;
+        return Ok(());
+    }
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config($1, 'on', true)")
         .bind(MAINTENANCE_SETTING)
@@ -845,15 +956,16 @@ pub async fn set_anchor_mac(
 // Watching for what the chain and the checkpoint can't see
 // ---------------------------------------------------------------------------
 //
-// The role the server connects as owns the audit tables. It can add its own
-// trigger that deletes chosen rows right after they're inserted, setting the
+// Unless the tables have an owner of their own, the role the server connects as
+// owns them. It can then add its own trigger that deletes chosen rows right
+// after they're inserted, setting the
 // maintenance variable first (the guard can't tell that from the prune); the
 // chain then simply continues from the row before. Two checks catch that: the
 // catalog is inspected for anything attached to the audit tables besides the
 // guard, and the ids this server wrote are checked to still be there.
 
-/// Problems found while the server runs. They stay until it restarts, and
-/// make `audit --verify` and archiving fail.
+/// Problems found while the server runs. They make `audit --verify` and
+/// archiving fail, and are recorded in the head checkpoint, where they stay.
 static FINDINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Ids of audit rows this server wrote since they were last confirmed present.
@@ -874,12 +986,22 @@ pub fn findings() -> Vec<String> {
     FINDINGS.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+static ROW_WRITTEN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// `audit()` calls this with each row id its INSERT returned, after commit.
 pub fn note_written(id: i64) {
-    let mut w = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
-    if w.len() < WRITTEN_CAP {
-        w.push(id);
+    {
+        let mut w = WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+        if w.len() < WRITTEN_CAP {
+            w.push(id);
+        }
     }
+    ROW_WRITTEN.notify_one();
+}
+
+/// Returns once this server has written a row since this last returned.
+pub async fn row_written() {
+    ROW_WRITTEN.notified().await;
 }
 
 /// Of the ids this server wrote, those that should still be live (after the
@@ -1041,8 +1163,9 @@ pub fn guard_problems(tables: &[TableCatalog]) -> Vec<String> {
 }
 
 /// Read the audit tables' triggers, rules and row-level security from the
-/// catalog and record a finding for each problem. Returns the problems.
-pub async fn inspect_guard(pool: &sqlx::PgPool) -> Vec<String> {
+/// catalog and record a finding for each problem. A catalog that can't be read
+/// (the database is down, say) is an error, not a finding: nothing is known.
+pub async fn inspect_guard(pool: &sqlx::PgPool) -> Result<(), String> {
     let result: sqlx::Result<Vec<TableCatalog>> = async {
         let mut out = Vec::new();
         for table in AUDIT_TABLES {
@@ -1092,16 +1215,12 @@ pub async fn inspect_guard(pool: &sqlx::PgPool) -> Vec<String> {
         Ok(out)
     }
     .await;
-    let problems = match result {
-        Ok(tables) => guard_problems(&tables),
-        Err(e) => vec![format!(
-            "the audit tables' catalog entries can't be read: {e}"
-        )],
-    };
-    for p in &problems {
-        record_finding(p.clone());
+    let tables =
+        result.map_err(|e| format!("the audit tables' catalog entries can't be read: {e}"))?;
+    for p in guard_problems(&tables) {
+        record_finding(p);
     }
-    problems
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1641,5 +1760,77 @@ mod tests {
         // Archived by a prune through id 6: only 7 should still be live.
         assert_eq!(missing_written(&[5, 6, 7], &[], 6), vec![7]);
         assert!(missing_written(&[5, 6], &[], 6).is_empty());
+    }
+
+    #[test]
+    fn findings_are_sealed_in_the_checkpoint_and_carried_along() {
+        let plain = cp(4, h(4), 4, 0);
+        assert_eq!(plain.with_findings(KEY, &[]), None, "nothing to record");
+        assert!(!String::from_utf8(plain.encode())
+            .unwrap()
+            .contains("findings"));
+        let found = vec!["row 3 is gone".to_string(), "the guard was dropped".into()];
+        let marked = plain.with_findings(KEY, &found).unwrap();
+        assert_eq!(marked.findings, found);
+        assert_eq!(
+            HeadCheckpoint::decode(KEY, &marked.encode()),
+            Ok(marked.clone())
+        );
+        assert_eq!(marked.with_findings(KEY, &found[..1]), None, "it has that");
+
+        // Taking them out, or adding to them, breaks the seal.
+        let mut tampered = marked.clone();
+        tampered.findings.pop();
+        assert!(HeadCheckpoint::decode(KEY, &tampered.encode()).is_err());
+        tampered.findings.clear();
+        assert!(HeadCheckpoint::decode(KEY, &tampered.encode()).is_err());
+        tampered.v = HEAD_V1;
+        assert!(HeadCheckpoint::decode(KEY, &tampered.encode()).is_err());
+        let mut added = plain.clone();
+        added.findings = found.clone();
+        assert!(HeadCheckpoint::decode(KEY, &added.encode()).is_err());
+
+        // The next checkpoint has them too.
+        let grown = view(ChainStart::GENESIS, &[1, 2, 3, 4, 5], 4);
+        let next = next_checkpoint(KEY, Some(&marked), &grown, "t".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!((next.last_id, &next.findings), (5, &found));
+        // And one without them can't take its place while the server runs.
+        let clean = cp(5, h(5), 5, 0);
+        assert!(reference_checkpoint(Some(&next), &CheckpointFile::Valid(clean)).is_err());
+
+        // There's an end to how many it keeps.
+        let many: Vec<String> = (0..500).map(|i| format!("finding {i}")).collect();
+        let full = plain.with_findings(KEY, &many).unwrap();
+        assert_eq!(full.findings.len(), MAX_FINDINGS);
+        assert_eq!(full.with_findings(KEY, &found), None);
+    }
+
+    #[test]
+    fn checkpoints_follow_rows_within_seconds_unless_the_log_is_huge() {
+        let ms = Duration::from_millis;
+        assert_eq!(checkpoint_delay(ms(3)), CHECKPOINT_DELAY);
+        assert_eq!(checkpoint_delay(ms(500)), Duration::from_secs(10));
+        assert_eq!(checkpoint_delay(Duration::from_secs(60)), CHECK_INTERVAL);
+    }
+
+    /// scripts/02-blackbook-audit-owner.sh creates what the server otherwise
+    /// creates itself. It can't include this source, so it repeats it.
+    #[test]
+    fn the_owner_script_has_the_same_tables_and_guard() {
+        // Not in the published crate.
+        let Ok(script) = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/02-blackbook-audit-owner.sh"
+        )) else {
+            return;
+        };
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sql = words(&script.replace("public.", ""));
+        assert!(sql.contains(&words(crate::AUDIT_TABLE)));
+        assert!(sql.contains(&words(crate::AUDIT_ANCHORS_TABLE)));
+        // To the byte: the server compares the installed body with its own.
+        assert!(script.contains(GUARD_FUNCTION));
     }
 }

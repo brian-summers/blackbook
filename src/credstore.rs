@@ -12,24 +12,30 @@
 //! passphrase needed), and because the CMK is independent of the auth token /
 //! cert, rotating those credentials never destroys external data.
 //!
-//! Unlock UX: `bbk unlock` (and `bbk login`) cache the *derived KEK* (never
-//! the credentials, never the passphrase) in a file per profile, with a TTL of
-//! at most 24 hours, so everyday commands don't re-prompt or re-run Argon2id
-//! every call. Nothing else writes that cache: a command that asks for the
-//! passphrase keeps the key in its own memory only. The cache lives in
-//! `$XDG_RUNTIME_DIR/bbk-agent` on Unix when that directory is set and
-//! private (a per-user tmpfs on Linux, emptied at logout, and outside `~/.bbk`
-//! so its copies and backups never carry a key), and otherwise in
-//! `~/.bbk/agent`. On Unix the directory is `0700` and each file `0600` from
-//! its creation. Expired entries are swept at every start. The passphrase
-//! can also come from `$BLACKBOOK_PASSPHRASE` for automation.
+//! Unlock UX: `bbk unlock` (and `bbk login`) keep the *derived KEK* (never
+//! the credentials, never the passphrase) for a TTL of at most 24 hours, so
+//! everyday commands don't re-prompt or re-run Argon2id every call. Nothing
+//! else does: a command that asks for the passphrase keeps the key in its own
+//! memory only. The passphrase can also come from `$BLACKBOOK_PASSPHRASE` for
+//! automation.
 //!
-//! While a profile is unlocked, its cached KEK opens it without the
-//! passphrase: anyone who can read the cache file (the same user, root, a
-//! backup of `~/.bbk/agent`) has the profile until the entry expires or
-//! `bbk lock` clears it. On Windows the file gets the ACL it inherits from
-//! the user's profile directory (the user, SYSTEM and Administrators); there
-//! is no further hardening there.
+//! The key is never on a disk in a form that opens the profile by itself, so a
+//! copy or a backup of `~/.bbk` is inert even while the profile is unlocked.
+//! Where it's kept depends on the platform (see [`Cache`]):
+//!
+//! - In a file in `$XDG_RUNTIME_DIR/bbk-agent`, on Unix, when that directory
+//!   is set and private: a per-user tmpfs on Linux, emptied at logout.
+//! - Else on Unix, in the memory of a background process
+//!   ([`crate::unlock_agent`]), reached over a socket in `~/.bbk/agent`.
+//! - On Windows, in a file in `~/.bbk/agent`, encrypted by DPAPI under the
+//!   user's logon credentials.
+//! - In a container (the Docker wrapper), where no process outlives a command,
+//!   in a file in `~/.bbk/agent`, sealed under the kernel's boot ID
+//!   ([`machine_seal`]): it's in no volume, and the next boot has another.
+//!
+//! Expired files are swept at every start. While a profile is unlocked, any
+//! process of the same user (and root, or an administrator) can still get the
+//! key: that's what unlocking is for. `bbk lock` ends it at once.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
@@ -38,6 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use crate::blackbook_core::{aead_open, aead_seal};
+#[cfg(not(windows))]
+use crate::blackbook_core::{aead_open_aad, aead_seal_aad};
 
 /// Argon2id cost parameters. 64 MiB / t=3 / p=1 — the OWASP-recommended
 /// baseline, comfortably stronger than the server's per-message scrypt and
@@ -305,16 +313,206 @@ pub fn resolve_passphrase(
 }
 
 // ---------------------------------------------------------------------------
-// Unlock agent — caches the derived KEK (not credentials) with a TTL
+// Unlock cache: keeps the derived KEK (not credentials) with a TTL
 // ---------------------------------------------------------------------------
 
+/// Where this process keeps unlocked profiles' KEKs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cache {
+    /// As they are, in files in this private, in-memory directory.
+    Runtime(PathBuf),
+    /// In files in this directory, each KEK sealed with [`machine_seal`].
+    Sealed(PathBuf),
+    /// In the memory of a background process per profile, which listens on a
+    /// socket in this directory.
+    #[cfg(unix)]
+    Process(PathBuf),
+}
+
+impl Cache {
+    fn dir(&self) -> &Path {
+        match self {
+            Cache::Runtime(d) | Cache::Sealed(d) => d,
+            #[cfg(unix)]
+            Cache::Process(d) => d,
+        }
+    }
+
+    fn for_this_process() -> Result<Cache> {
+        if let Some(dir) = runtime_agent_dir() {
+            return Ok(Cache::Runtime(dir));
+        }
+        let home = home_agent_dir()?;
+        #[cfg(unix)]
+        if !crate::webui::in_container() {
+            return Ok(Cache::Process(home));
+        }
+        Ok(Cache::Sealed(home))
+    }
+}
+
+/// A KEK in a file. It unlocks the profile but is not itself a credential:
+/// it's useless without the encrypted profile file.
 #[derive(Debug, Serialize, Deserialize)]
-struct AgentEntry {
-    /// Derived KEK (base64). This unlocks the profile but is not itself a
-    /// credential — it's useless without the encrypted profile file.
-    kek: String,
+struct CacheEntry {
+    #[serde(flatten)]
+    kek: StoredKek,
     /// Unix epoch seconds after which this entry is ignored.
     expires_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredKek {
+    /// base64 of the KEK itself: only in [`Cache::Runtime`]. Older versions
+    /// wrote it in `~/.bbk/agent` too; one found there is never used, and
+    /// swept.
+    Kek(String),
+    /// base64 of the KEK sealed with [`machine_seal`].
+    Sealed(String),
+}
+
+impl StoredKek {
+    /// Whether an entry of this form may be used from `cache`.
+    fn belongs_in(&self, cache: &Cache) -> bool {
+        match self {
+            StoredKek::Kek(_) => matches!(cache, Cache::Runtime(_)),
+            StoredKek::Sealed(_) => !matches!(cache, Cache::Runtime(_)),
+        }
+    }
+}
+
+/// What a sealed KEK is bound to: the format, its profile, and when it
+/// expires, so that an entry can't be renamed or extended.
+fn seal_context(profile: &str, expires_at: u64) -> Vec<u8> {
+    format!("bbk unlock cache/v2\0{profile}\0{expires_at}").into_bytes()
+}
+
+/// Seals a KEK with something this machine holds outside the file: here,
+/// DPAPI, under a key that comes from the Windows user's logon credentials.
+/// A copy of the file opens for nobody else, and nowhere else.
+#[cfg(windows)]
+fn machine_seal(kek: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+    dpapi::protect(kek, context)
+        .map_err(|e| CredError::Invalid(format!("Windows can't encrypt the unlock key: {e}")))
+}
+
+#[cfg(windows)]
+fn machine_open(sealed: &[u8], context: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    dpapi::unprotect(sealed, context).map_err(|_| CredError::Decrypt)
+}
+
+/// Seals a KEK with something this machine holds outside the file: here, a
+/// key derived from the ID the kernel drew at random when it booted. The ID is
+/// in no volume, so a copy or a backup of one doesn't open, and nothing opens
+/// after a reboot. It isn't a secret on the running machine, and a Linux host's
+/// journal records it, so this is for containers only (see [`Cache`]).
+#[cfg(not(windows))]
+fn machine_seal(kek: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+    aead_seal_aad(kek, boot_key()?.as_slice(), context).map_err(|e| CredError::Kdf(e.to_string()))
+}
+
+#[cfg(not(windows))]
+fn machine_open(sealed: &[u8], context: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    aead_open_aad(sealed, boot_key()?.as_slice(), context)
+        .map(Zeroizing::new)
+        .map_err(|_| CredError::Decrypt)
+}
+
+#[cfg(not(windows))]
+fn boot_key() -> Result<Zeroizing<[u8; 32]>> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let id = uuid::Uuid::parse_str(id.trim())
+        .ok()
+        .filter(|u| !u.is_nil())
+        .ok_or_else(|| CredError::Invalid("the kernel's boot ID isn't an ID".into()))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<sha2::Sha256>::new(None, id.as_bytes())
+        .expand(b"bbk unlock cache boot key/v1", key.as_mut_slice())
+        .map_err(|e| CredError::Kdf(e.to_string()))?;
+    Ok(key)
+}
+
+/// DPAPI, for the current user. The entropy isn't secret: it binds the blob to
+/// its context, as associated data would.
+#[cfg(windows)]
+mod dpapi {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    use zeroize::{Zeroize as _, Zeroizing};
+
+    fn blob(bytes: &[u8]) -> std::io::Result<CRYPT_INTEGER_BLOB> {
+        Ok(CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(bytes.len()).map_err(std::io::Error::other)?,
+            pbData: bytes.as_ptr().cast_mut(),
+        })
+    }
+
+    /// Copies out what DPAPI allocated, then wipes and frees it.
+    #[allow(unsafe_code)] // the crate denies unsafe_code; this is an audited exception
+    fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
+        if out.pbData.is_null() {
+            return Zeroizing::new(Vec::new());
+        }
+        // SAFETY: after a successful call, `out` describes `cbData` bytes that
+        // DPAPI allocated with LocalAlloc and handed to us alone. They are
+        // freed once, here, and the slice isn't used after that.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+            let copy = Zeroizing::new(bytes.to_vec());
+            bytes.zeroize();
+            LocalFree(out.pbData.cast());
+            copy
+        }
+    }
+
+    #[allow(unsafe_code)] // the crate denies unsafe_code; this is an audited exception
+    pub fn protect(data: &[u8], entropy: &[u8]) -> std::io::Result<Vec<u8>> {
+        let (data, entropy) = (blob(data)?, blob(entropy)?);
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: both input blobs describe slices that outlive the call, which
+        // only reads them; `out` is valid for writes; the other pointers may be
+        // null.
+        let ok = unsafe {
+            CryptProtectData(
+                &data,
+                std::ptr::null(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(take(out).to_vec())
+    }
+
+    #[allow(unsafe_code)] // the crate denies unsafe_code; this is an audited exception
+    pub fn unprotect(data: &[u8], entropy: &[u8]) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let (data, entropy) = (blob(data)?, blob(entropy)?);
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: as in `protect`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &data,
+                std::ptr::null_mut(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(take(out))
+    }
 }
 
 /// `~/.bbk/agent`: the unlock cache when there's no private runtime
@@ -331,8 +529,7 @@ fn home_agent_dir() -> Result<PathBuf> {
 
 /// `$XDG_RUNTIME_DIR/bbk-agent`, when `$XDG_RUNTIME_DIR` names an absolute,
 /// real directory that only its owner can enter (as the XDG spec requires:
-/// `0700`; on Linux, a per-user tmpfs emptied at logout). Not otherwise: then
-/// the cache stays in `~/.bbk/agent`, no worse than before.
+/// `0700`; on Linux, a per-user tmpfs emptied at logout).
 #[cfg(unix)]
 fn runtime_agent_dir() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
@@ -349,24 +546,22 @@ fn runtime_agent_dir() -> Option<PathBuf> {
     None
 }
 
-/// Where this process keeps the unlock cache (see the module docs).
-fn agent_dir() -> Result<PathBuf> {
-    match runtime_agent_dir() {
-        Some(dir) => Ok(dir),
-        None => home_agent_dir(),
-    }
-}
-
 /// Every place an unlock cache may be: this process's, and `~/.bbk/agent`,
 /// used by older versions and by processes without a private runtime
 /// directory. `lock`, `logout`, `reset` and the sweep cover them all.
+fn caches() -> Vec<Cache> {
+    let mut out: Vec<Cache> = Cache::for_this_process().into_iter().collect();
+    if let Ok(home) = home_agent_dir() {
+        if !out.iter().any(|c| c.dir() == home) {
+            out.push(Cache::Sealed(home));
+        }
+    }
+    out
+}
+
+/// The directories of [`caches`].
 pub(crate) fn agent_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = [runtime_agent_dir(), home_agent_dir().ok()]
-        .into_iter()
-        .flatten()
-        .collect();
-    dirs.dedup();
-    dirs
+    caches().iter().map(|c| c.dir().to_path_buf()).collect()
 }
 
 /// A profile's cache file name: the profile name, if it is a valid one.
@@ -377,10 +572,6 @@ fn agent_file_name(profile: &str) -> Result<&str> {
             "{profile:?} can't be a profile name: {why}"
         ))),
     }
-}
-
-fn agent_path(profile: &str) -> Result<PathBuf> {
-    Ok(agent_dir()?.join(agent_file_name(profile)?))
 }
 
 /// Create the cache directory owner-only: `0700` on Unix from its creation.
@@ -435,59 +626,96 @@ pub fn unlock_ttl_secs(minutes: u64) -> std::result::Result<u64, String> {
 /// `now + MAX_AGENT_TTL_SECS` by this process's clock.
 const CLOCK_SLACK_SECS: u64 = 60;
 
-/// Whether a cache entry named `name` holding `bytes` may be used at `now`:
-/// named after a valid profile, readable, not expired, and not set to last
-/// longer than [`MAX_AGENT_TTL_SECS`] (plus [`CLOCK_SLACK_SECS`]) from now.
-fn entry_is_live(name: &str, bytes: &[u8], now: u64) -> bool {
+/// Whether an entry named `name` holding `bytes` may be used from `cache` at
+/// `now`: named after a valid profile, readable, of the form that belongs
+/// there, not expired, and not set to last longer than [`MAX_AGENT_TTL_SECS`]
+/// (plus [`CLOCK_SLACK_SECS`]) from now.
+fn entry_is_live(cache: &Cache, name: &str, bytes: &[u8], now: u64) -> bool {
     let latest = now.saturating_add(MAX_AGENT_TTL_SECS + CLOCK_SLACK_SECS);
     crate::client::local_profile_name_problem(name).is_none()
-        && serde_json::from_slice::<AgentEntry>(bytes)
-            .is_ok_and(|e| e.expires_at > now && e.expires_at <= latest)
+        && serde_json::from_slice::<CacheEntry>(bytes)
+            .is_ok_and(|e| e.kek.belongs_in(cache) && e.expires_at > now && e.expires_at <= latest)
 }
 
-/// Cache a derived KEK for `profile` for `ttl_secs` (at most
+/// Keep a derived KEK for `profile` for `ttl_secs` (at most
 /// [`MAX_AGENT_TTL_SECS`]). Only `bbk unlock` and `bbk login` call this.
 pub fn agent_store(profile: &str, kek: &[u8], ttl_secs: u64) -> Result<()> {
-    use base64::Engine as _;
     if ttl_secs == 0 || ttl_secs > MAX_AGENT_TTL_SECS {
         return Err(CredError::Invalid(format!(
             "an unlock lasts from 1 second to 24 hours, not {ttl_secs} seconds"
         )));
     }
-    let path = agent_path(profile)?;
-    if let Some(dir) = path.parent() {
-        make_private_dir(dir)?;
-    }
-    let entry = AgentEntry {
-        kek: base64::engine::general_purpose::STANDARD.encode(kek),
-        expires_at: now_secs() + ttl_secs,
+    agent_file_name(profile)?;
+    store_in(&Cache::for_this_process()?, profile, kek, ttl_secs)
+}
+
+fn store_in(cache: &Cache, profile: &str, kek: &[u8], ttl_secs: u64) -> Result<()> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let dir = cache.dir();
+    make_private_dir(dir)?;
+    let expires_at = now_secs() + ttl_secs;
+    let kek = match cache {
+        Cache::Runtime(_) => StoredKek::Kek(b64.encode(kek)),
+        Cache::Sealed(_) => {
+            StoredKek::Sealed(b64.encode(machine_seal(kek, &seal_context(profile, expires_at))?))
+        }
+        #[cfg(unix)]
+        Cache::Process(_) => {
+            return crate::unlock_agent::start(dir, profile, kek, expires_at)
+                .map_err(CredError::Io);
+        }
     };
+    let mut entry = CacheEntry { kek, expires_at };
     let bytes = Zeroizing::new(serde_json::to_vec(&entry)?);
-    let mut entry = entry;
-    zeroize::Zeroize::zeroize(&mut entry.kek);
-    write_private(&path, &bytes)?;
+    if let StoredKek::Kek(k) = &mut entry.kek {
+        zeroize::Zeroize::zeroize(k);
+    }
+    write_private(&dir.join(agent_file_name(profile)?), &bytes)?;
     Ok(())
 }
 
-/// Fetch a still-valid cached KEK for `profile`, if any. An entry that isn't
-/// live (see [`entry_is_live`]) is securely removed and treated as absent. The
-/// KEK is returned [`Zeroizing`] so the caller's copy is wiped after it opens
-/// the profile.
+/// Fetch a still-valid KEK kept for `profile`, if any. A file that isn't live
+/// (see [`entry_is_live`]) is securely removed and treated as absent. The KEK
+/// is returned [`Zeroizing`] so the caller's copy is wiped after it opens the
+/// profile.
 pub fn agent_get(profile: &str) -> Option<Zeroizing<[u8; 32]>> {
+    agent_file_name(profile).ok()?;
+    get_from(&Cache::for_this_process().ok()?, profile)
+}
+
+fn get_from(cache: &Cache, profile: &str) -> Option<Zeroizing<[u8; 32]>> {
     use base64::Engine as _;
-    let path = agent_path(profile).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    #[cfg(unix)]
+    if let Cache::Process(dir) = cache {
+        return crate::unlock_agent::get(dir, profile);
+    }
+    let path = cache.dir().join(agent_file_name(profile).ok()?);
     let bytes = Zeroizing::new(std::fs::read(&path).ok()?);
-    if !entry_is_live(profile, &bytes, now_secs()) {
+    if !entry_is_live(cache, profile, &bytes, now_secs()) {
         let _ = secure_delete(&path);
         return None;
     }
-    let mut entry: AgentEntry = serde_json::from_slice(&bytes).ok()?;
-    let raw = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(&entry.kek)
-            .ok()?,
-    );
-    zeroize::Zeroize::zeroize(&mut entry.kek);
+    let entry: CacheEntry = serde_json::from_slice(&bytes).ok()?;
+    let raw = match entry.kek {
+        StoredKek::Kek(k) => {
+            let k = Zeroizing::new(k);
+            Zeroizing::new(b64.decode(k.as_bytes()).ok()?)
+        }
+        StoredKek::Sealed(s) => {
+            let opened = b64
+                .decode(s)
+                .ok()
+                .and_then(|s| machine_open(&s, &seal_context(profile, entry.expires_at)).ok());
+            // From before a reboot, another machine, or altered: no use to anyone.
+            let Some(opened) = opened else {
+                let _ = secure_delete(&path);
+                return None;
+            };
+            opened
+        }
+    };
     if raw.len() != 32 {
         return None;
     }
@@ -496,15 +724,20 @@ pub fn agent_get(profile: &str) -> Option<Zeroizing<[u8; 32]>> {
     Some(out)
 }
 
-/// Remove any cached KEK for `profile`, overwriting it first, wherever it is
-/// (see [`agent_dirs`]). Returns whether something was removed.
+/// Forget any KEK kept for `profile`, wherever it is (see [`caches`]): files
+/// are overwritten first, and a background process is told to exit. Returns
+/// whether there was one.
 pub fn agent_clear(profile: &str) -> bool {
     let Ok(name) = agent_file_name(profile) else {
         return false;
     };
     let mut removed = false;
-    for dir in agent_dirs() {
-        let p = dir.join(name);
+    for cache in caches() {
+        #[cfg(unix)]
+        {
+            removed |= crate::unlock_agent::stop(cache.dir(), profile);
+        }
+        let p = cache.dir().join(name);
         if p.symlink_metadata().is_ok() && secure_delete_no_follow(&p).is_ok() {
             removed = true;
         }
@@ -512,22 +745,31 @@ pub fn agent_clear(profile: &str) -> bool {
     removed
 }
 
-/// Remove every cache entry that can't be used (see [`entry_is_live`]), and
+/// Tell every background process holding a KEK to exit, whatever its profile:
+/// for `bbk reset`, which then deletes what's left of the caches.
+pub fn agent_stop_all() {
+    #[cfg(unix)]
+    for cache in caches() {
+        crate::unlock_agent::stop_all(cache.dir());
+    }
+}
+
+/// Remove every cache file that can't be used (see [`entry_is_live`]), and
 /// the temporary files of writes that died, from every cache directory. Run
 /// at every start, so an expired key doesn't wait on disk for a read that may
 /// never come. Best effort: it never fails the command.
 pub fn agent_sweep() {
     let now = now_secs();
-    for dir in agent_dirs() {
-        sweep_dir(&dir, now);
+    for cache in caches() {
+        sweep(&cache, now);
     }
 }
 
-/// [`agent_sweep`] for one directory. Leaves directories and symlinks alone,
-/// and a temporary file younger than a minute (a write in progress). Returns
-/// how many files it removed.
-fn sweep_dir(dir: &Path, now: u64) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// [`agent_sweep`] for one cache. Leaves directories, symlinks and sockets
+/// alone, and a temporary file younger than a minute (a write in progress).
+/// Returns how many files it removed.
+fn sweep(cache: &Cache, now: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache.dir()) else {
         return 0;
     };
     let mut removed = 0;
@@ -547,7 +789,7 @@ fn sweep_dir(dir: &Path, now: u64) -> usize {
         } else {
             std::fs::read(&path)
                 .map(Zeroizing::new)
-                .is_ok_and(|bytes| entry_is_live(&name, &bytes, now))
+                .is_ok_and(|bytes| entry_is_live(cache, &name, &bytes, now))
         };
         if !keep && secure_delete(&path).is_ok() {
             removed += 1;
@@ -685,13 +927,23 @@ mod tests {
         d
     }
 
+    /// An entry as a private runtime directory holds it.
     fn entry(expires_at: u64) -> Vec<u8> {
-        serde_json::to_vec(&AgentEntry {
-            kek: "AAAA".into(),
+        serde_json::to_vec(&CacheEntry {
+            kek: StoredKek::Kek("AAAA".into()),
             expires_at,
         })
         .unwrap()
     }
+
+    fn runtime() -> Cache {
+        Cache::Runtime(PathBuf::from("unused"))
+    }
+
+    /// Whether this machine can seal a cached key: Windows and Linux can.
+    /// macOS never needs to (it has neither a runtime directory nor
+    /// containers, so the key stays in a process).
+    const CAN_SEAL: bool = cfg!(any(windows, target_os = "linux"));
 
     #[test]
     fn unlock_ttl_is_capped_at_a_day() {
@@ -727,32 +979,26 @@ mod tests {
     #[test]
     fn live_entries() {
         let now = 1_000_000;
-        assert!(entry_is_live("alice", &entry(now + 60), now));
-        assert!(entry_is_live(
-            "alice",
-            &entry(now + MAX_AGENT_TTL_SECS),
-            now
-        ));
-        assert!(!entry_is_live("alice", &entry(now), now), "expired");
-        assert!(!entry_is_live("alice", &entry(1), now), "expired");
+        let live = |name: &str, bytes: &[u8], now| entry_is_live(&runtime(), name, bytes, now);
+        assert!(live("alice", &entry(now + 60), now));
+        assert!(live("alice", &entry(now + MAX_AGENT_TTL_SECS), now));
+        assert!(!live("alice", &entry(now), now), "expired");
+        assert!(!live("alice", &entry(1), now), "expired");
         assert!(
-            entry_is_live("alice", &entry(now + MAX_AGENT_TTL_SECS + 5), now),
+            live("alice", &entry(now + MAX_AGENT_TTL_SECS + 5), now),
             "written a moment later by another process"
         );
         assert!(
-            !entry_is_live(
+            !live(
                 "alice",
                 &entry(now + MAX_AGENT_TTL_SECS + CLOCK_SLACK_SECS + 1),
                 now
             ),
             "outlasts the cap"
         );
-        assert!(!entry_is_live("alice", &entry(u64::MAX), now), "unbounded");
-        assert!(
-            !entry_is_live("../alice", &entry(now + 60), now),
-            "bad name"
-        );
-        assert!(!entry_is_live("alice", b"not json", now), "unreadable");
+        assert!(!live("alice", &entry(u64::MAX), now), "unbounded");
+        assert!(!live("../alice", &entry(now + 60), now), "bad name");
+        assert!(!live("alice", b"not json", now), "unreadable");
     }
 
     #[test]
@@ -775,7 +1021,8 @@ mod tests {
             .unwrap();
         std::fs::create_dir(dir.join("subdir")).unwrap();
 
-        assert_eq!(sweep_dir(&dir, now), 5);
+        let cache = Cache::Runtime(dir.clone());
+        assert_eq!(sweep(&cache, now), 5);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -783,7 +1030,67 @@ mod tests {
         left.sort();
         assert_eq!(left, [".live.1.0.tmp", "live", "subdir"]);
         // A missing directory is no error.
-        assert_eq!(sweep_dir(&dir.join("absent"), now), 0);
+        assert_eq!(sweep(&Cache::Runtime(dir.join("absent")), now), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What older versions left in `~/.bbk/agent`: the key itself, in a file.
+    /// It's never used from there, however fresh, and the sweep deletes it.
+    #[test]
+    fn a_key_stored_as_it_is_under_bbk_is_swept_not_used() {
+        let dir = scratch_dir("plain-kek");
+        let now = now_secs();
+        let cache = Cache::Sealed(dir.clone());
+        std::fs::write(dir.join("alice"), entry(now + 600)).unwrap();
+        assert!(get_from(&cache, "alice").is_none());
+        assert!(!dir.join("alice").exists());
+        std::fs::write(dir.join("alice"), entry(now + 600)).unwrap();
+        assert_eq!(sweep(&cache, now), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sealed_key_comes_back_and_is_bound_to_its_profile_and_expiry() {
+        if !CAN_SEAL {
+            return;
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let dir = scratch_dir("sealed");
+        let cache = Cache::Sealed(dir.clone());
+        let kek = [0x5a; 32];
+        store_in(&cache, "alice", &kek, 600).unwrap();
+        let path = dir.join("alice");
+        let written = std::fs::read(&path).unwrap();
+        // The file doesn't hold the key in any form that opens the profile.
+        let text = String::from_utf8(written.clone()).unwrap();
+        assert!(
+            text.contains("\"sealed\"") && !text.contains("\"kek\""),
+            "{text}"
+        );
+        assert!(!text.contains(&b64.encode(kek)), "{text}");
+        assert_eq!(get_from(&cache, "alice").map(|k| *k), Some(kek));
+        assert_eq!(sweep(&cache, now_secs()), 0, "it's live");
+
+        // Passed off as another profile's, it doesn't open, and is deleted.
+        std::fs::write(dir.join("bob"), &written).unwrap();
+        assert!(get_from(&cache, "bob").is_none());
+        assert!(!dir.join("bob").exists());
+        // Nor does it with a later expiry.
+        let mut e: CacheEntry = serde_json::from_slice(&written).unwrap();
+        e.expires_at += 60;
+        std::fs::write(&path, serde_json::to_vec(&e).unwrap()).unwrap();
+        assert!(get_from(&cache, "alice").is_none());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_directory_holds_the_key_as_it_is() {
+        let dir = scratch_dir("runtime");
+        let cache = Cache::Runtime(dir.clone());
+        store_in(&cache, "alice", &[9; 32], 600).unwrap();
+        assert_eq!(get_from(&cache, "alice").map(|k| *k), Some([9; 32]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

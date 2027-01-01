@@ -107,6 +107,11 @@ reqwest-websocket = "0.4"
 # hash-chain-verifiable file on the data volume so the live chain stays bounded.
 flate2 = "1"
 
+# DPAPI, which encrypts a cached unlock key (credstore.rs) under the Windows
+# user's logon credentials. Already in the tree through tokio and others.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
 # Lints. CI and scripts/check.sh run `cargo clippy --all-targets -- -D warnings`,
 # so any warning not allowed here fails the build.
 [lints.rust]
